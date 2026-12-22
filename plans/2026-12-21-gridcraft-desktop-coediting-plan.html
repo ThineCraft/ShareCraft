@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-editing between desktop GridCraft and the browser: implementation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:940px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.86em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-editing between desktop GridCraft and the browser: implementation plan</h1>
+<p class="sub">Plan, 21 December 2026. <b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this out task by task. Steps use checkbox (<code>[ ]</code>) form.</p>
+
+<div class="note">
+<p><b>Goal.</b> Desktop GridCraft, opened from ShareCraft through DriveCraft, joins the browser&rsquo;s live room, so edits reach each side within about a second, whoever opened first.</p>
+<p><b>Architecture.</b> GridCraft&rsquo;s engine computes the same bits on desktop and browser (one maths library); the live seat moves to a shared crate; the join names the engine commit. ShareCraft issues 5-minute room passes on the sync API and accepts them on the room routes. DriveCraft serves a per-user named pipe that hands GridCraft a pass and holds the file from upload while GridCraft is live. GridCraft desktop gets a native live host (WebSocket + HTTP) behind the existing <code>LiveLink</code> hook.</p>
+<p><b>Tech stack.</b> Rust everywhere. ShareCraft: axum, PostgreSQL 18. GridCraft: egui, <code>libm</code>, <code>tungstenite</code> (blocking, rustls), <code>ureq</code> (already present). DriveCraft: Tauri 2, tokio named pipes, reqwest.</p>
+<p><b>Spec.</b> <code>plans/2026-12-21-gridcraft-desktop-coediting-design.html</code> (D433&ndash;D445), committed at <code>1f9680f</code>.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Room pass lifetime: <b>5 minutes</b> (300 s) (D436). One document, one person, one device key. Never logged, never on a command line, never stored in clear.</li>
+<li>The apps never receive the device key, a password or a refresh token (D434).</li>
+<li>Pipe name <code>\\.\pipe\io.thinecraft.drivecraft.&lt;windows-user-name&gt;</code>, access for the signed-in Windows user only, remote clients refused (D438). GridCraft waits up to <b>10 seconds</b> for DriveCraft.</li>
+<li>Launch form for GridCraft kinds from a ShareCraft library: <code>gridcraft.exe --sharecraft &lt;server&gt;/&lt;library&gt;/&lt;item&gt; -- &lt;path&gt;</code>, always (D443). <code>&lt;server&gt;</code> is the URL origin without a trailing slash; library and item are the sync API&rsquo;s ids.</li>
+<li>Live format stays <code>gridcraft/1</code>. A room admits only members whose <code>engine</code> equals the room&rsquo;s (D445).</li>
+<li>Texts, exactly: &ldquo;Live in ShareCraft&rdquo;; &ldquo;Live in ShareCraft &mdash; view only&rdquo;; &ldquo;Not live: this file is edited one person at a time.&rdquo;; &ldquo;Not connected &mdash; trying again.&rdquo; (button &ldquo;Retry&rdquo;); &ldquo;This GridCraft can&rsquo;t join live editing on this server. Install the newer ThineCraft desktop.&rdquo;; &ldquo;Saved to ShareCraft&rdquo;; &ldquo;Joining live editing&hellip;&rdquo;.</li>
+<li>All GridCraft desktop live code is behind the <code>thinecraft-bundle</code> feature; upstream builds are unchanged. <code>unsafe</code> is forbidden in GridCraft.</li>
+<li>Builds on J: only: <code>J:\cargo-target\sharecraft-desktop</code>, <code>J:\cargo-target\gridcraft-fork</code>, <code>J:\cargo-target\drivecraft-bundle</code>. If J: is missing, stop. <code>CARGO_BUILD_JOBS=6</code>.</li>
+<li>Workers: PowerShell only, never Bash or Monitor; never dispatch subagents; commits end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>, message written without BOM; never push.</li>
+</ul>
+
+<h2>Rulings made while planning</h2>
+<ul class="band">
+<li><b>P1.</b> The design said passes are signed and not stored. ShareCraft has no signing key, so passes are random secrets stored hashed (SHA-256) with their document, person, device key and expiry, like device codes. Same guarantees: unguessable, short-lived, never stored in clear. Cost if wrong: one small table.</li>
+<li><b>P2.</b> The design said edits made before joining are replayed into the room. Replaying edits made on a possibly different base is the riskiest part of the whole change, so the window shows the local copy <b>read-only</b> with &ldquo;Joining live editing&hellip;&rdquo; until it joins or gives up (at most 15 s), then becomes editable, live or not. Cost if wrong: a few seconds without typing on open.</li>
+<li><b>P3.</b> The design said Open in desktop stops warning when the person has a live-capable ThineCraft desktop. The web page cannot know the installed version, so the warning (D431) is dropped for GridCraft kinds and kept for other kinds. Cost if wrong: someone on 0.2.0 gets no warning and their save is held, as today.</li>
+<li><b>P4.</b> Files opened through Windows &ldquo;Open with&rdquo; start GridCraft without <code>--sharecraft</code> and are not live; they keep 0.2.0 behaviour. Cost if wrong: a later step adds a path lookup on the pipe.</li>
+<li><b>P5.</b> GridCraft builds against the local ShareCraft checkout through an uncommitted <code>[patch]</code> in <code>.cargo/config.toml</code> until Task 10, when ShareCraft is pushed (owner&rsquo;s yes) and the git rev in <code>Cargo.toml</code> is moved. The browser editor is rebuilt from the same GridCraft commit in Task 10.</li>
+<li><b>P6.</b> Maths: every calculation crate calls one module, <code>gridcraft_maths</code>, built on <code>libm</code>; <code>powi</code> is our own square-and-multiply. <code>sqrt</code> stays (correctly rounded everywhere). Drawing code (<code>chart</code> rendering, <code>cmd/print</code>, <code>cmd/draw</code>, <code>chart_svg</code>) is exempt because it never reaches cell values or checkpoints. A workspace clippy rule bans the platform methods outside the exempt files.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li><b>DriveCraft uploads over the room.</b> After GridCraft leaves (closes, crashes, loses the pipe), DriveCraft must refresh the local copy from the server before its watcher can upload the stale local file. Test in Task 8: <code>released_hold_downloads_before_any_upload</code>.</li>
+<li><b>A pass used for a different document, after expiry, after the key is removed, or by a person who lost access.</b> Each is refused, and an open connection closes when the key is removed. Tests in Task 5.</li>
+<li><b>GridCraft killed or the PC sleeping mid-session.</b> Unsent entries are on disk (crash notes) and are sent on the next open through the returning-client path. Test in Task 7: <code>unsent_entries_survive_restart_and_return</code>.</li>
+<li><b>Two GridCraft windows on the same file</b> (second open handed to the running instance). The hand-off must not start a second live seat for the same document; it focuses the existing window. Test in Task 7: <code>second_open_of_a_live_file_focuses_existing_window</code>.</li>
+<li><b>Browser on the old engine while the desktop has the new one</b> (melli not yet upgraded). The desktop must show the version text, not loop reconnecting. Test in Task 7: <code>engine_mismatch_shows_version_text_and_stops</code>.</li>
+</ol>
+
+<h2>Branches and order</h2>
+<div class="scroll"><table>
+<thead><tr><th>Repository</th><th>Worktree</th><th>Branch (from)</th><th>Tasks</th></tr></thead>
+<tbody>
+<tr><td>GridCraft fork</td><td><code>H:\Source\repos\ThineCraft\GridCraft-desktop</code></td><td><code>desktop-coediting</code> (from <code>sharecraft</code> 9b16c5b3)</td><td>1, 2, 6, 7</td></tr>
+<tr><td>ShareCraft</td><td><code>H:\Source\repos\ThineCraft\ShareCraft-desktop</code></td><td><code>gridcraft-desktop-coediting</code> (1f9680f, on main 206775f)</td><td>3, 4, 5, 9</td></tr>
+<tr><td>DriveCraft</td><td><code>H:\Source\repos\ThineCraft\DriveCraft-desktop</code></td><td><code>desktop-coediting</code> (from main 899d0af)</td><td>8, 9</td></tr>
+</tbody>
+</table></div>
+<p>Order: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10. Tasks 1&ndash;2 and 3&ndash;5 touch different repositories and may run side by side.</p>
+
+<h2>Task 1: One maths library for desktop and browser (GridCraft)</h2>
+<p><b>Files.</b> Create <code>crates/maths/</code> (package <code>gridcraft-maths</code>, <code>src/lib.rs</code>). Modify every non-exempt call site listed by the survey (about 320 calls in 32 files under <code>crates/functions</code>, <code>crates/engine</code> (not exempt files), <code>crates/dax</code>, <code>crates/calc</code>, <code>crates/numfmt</code>, <code>crates/chart/src/trend.rs</code> &mdash; trend lines feed values). Add workspace <code>clippy.toml</code> <code>disallowed-methods</code>. Regenerate fixtures under <code>crates/engine/tests/fixtures/coauthor-maths/</code>.</p>
+<p><b>Interfaces.</b> Produces <code>gridcraft_maths::{sin, cos, tan, asin, acos, atan, atan2, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp_m1, exp2, ln, ln_1p, log10, log2, powf, powi, cbrt, hypot, erf, erfc, lgamma, tgamma}</code>, each <code>fn(f64[, f64|i32]) -&gt; f64</code>.</p>
+<ol class="band">
+<li>[ ] Write <code>crates/maths/tests/agree.rs</code>: <code>powi_matches_repeated_multiplication</code> (<code>powi(1.1, 7)</code> equals the product of seven 1.1 multiplications done in the same order as square-and-multiply; <code>powi(2.0,-3) == 0.125</code>; <code>powi(x,0) == 1.0</code> for x = 0, NaN, inf), and <code>wrappers_are_libm</code> (<code>sin(0.5).to_bits() == libm::sin(0.5).to_bits()</code> for each wrapper).</li>
+<li>[ ] Run <code>cargo test -p gridcraft-maths</code>; expect failure (crate missing).</li>
+<li>[ ] Create the crate: thin <code>#[inline]</code> wrappers over <code>libm</code> 0.2.16; <code>powi(base: f64, exp: i32) -&gt; f64</code> by binary exponentiation, reciprocal of the positive power for negative exponents.</li>
+<li>[ ] Replace call sites (<code>x.sin()</code> &rarr; <code>gridcraft_maths::sin(x)</code>, etc.). Add to <code>clippy.toml</code>: <code>disallowed-methods</code> for <code>f64::{sin,cos,tan,asin,acos,atan,atan2,sinh,cosh,tanh,asinh,acosh,atanh,exp,exp_m1,exp2,ln,ln_1p,log,log10,log2,powf,powi,cbrt,hypot}</code> and the <code>f32</code> twins, with reason &ldquo;use gridcraft_maths so desktop and browser agree&rdquo;. Exempt files carry <code>#![allow(clippy::disallowed_methods)]</code> at module top with a comment &ldquo;drawing only, never reaches cell values&rdquo;.</li>
+<li>[ ] Regenerate native fixtures with the ignored writers (<code>write_native_digests</code>, <code>write_native_maths</code>). Empty <code>allowed-differences.json</code> and <code>allowed-text-differences.json</code> to <code>[]</code>. Change <code>native_and_wasm_checkpoint_agree_on_entered_content</code> to also assert equal checkpoint SHA-256 (rename to <code>native_and_wasm_checkpoints_are_identical</code>).</li>
+<li>[ ] Run: <code>cargo test -p gridcraft-engine --test wasm_replay</code>, <code>cargo test -p gridcraft-functions</code>, <code>cargo clippy --workspace --all-targets -- -D warnings</code>, and the wasm run <code>cargo test --target wasm32-unknown-unknown -p gridcraft-engine --test wasm_replay</code> with <code>CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner</code>. Expect all pass with zero allowed differences. If the wasm runner is missing, report it; do not install anything.</li>
+<li>[ ] Commit: &ldquo;Compute maths with one library on desktop and browser&rdquo;.</li>
+</ol>
+
+<h2>Task 2: The live seat in a shared crate (GridCraft)</h2>
+<p><b>Files.</b> Create <code>crates/live-seat/</code> (package <code>gridcraft-live-seat</code>). Move from <code>apps/gridcraft-web/src/live.rs</code> everything except <code>pub mod web</code> (<code>LiveSeat</code>, <code>LiveCore</code>, <code>LivePageMsg</code>, <code>LiveEditorMsg</code>, <code>parse_page_msg</code>, <code>CrashNotes</code>, <code>OtherPlace</code> conversion, their tests). <code>apps/gridcraft-web</code> keeps <code>web</code> and imports the rest.</p>
+<p><b>Interfaces.</b> Produces <code>gridcraft_live_seat::{LiveSeat, LiveCore, LivePageMsg, LiveEditorMsg, PageBase, PagePerson, CrashNotes, Refused}</code> with today&rsquo;s signatures unchanged.</p>
+<ol class="band">
+<li>[ ] Move code and tests unchanged (pure move; no behaviour edits). Keep wire names <code>gridcraft:live-*</code>.</li>
+<li>[ ] Run <code>cargo test -p gridcraft-live-seat</code>, <code>cargo test -p gridcraft-web</code>, <code>cargo xtask layers</code>, clippy. Same test count as before the move (report both numbers).</li>
+<li>[ ] Commit: &ldquo;Move the live seat into its own crate for desktop and browser&rdquo;.</li>
+</ol>
+
+<h2>Task 3: Engine identity in the join; desktop allowed (ShareCraft)</h2>
+<p><b>Files.</b> <code>crates/protocol/src/live.rs</code>; <code>crates/server/src/live_room.rs</code>; <code>crates/server/src/live_room/notices.rs</code>; <code>crates/server/src/ws.rs</code>; tests in <code>crates/server/tests/</code> using <code>tests/common/live.rs</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>LiveClientMsg::LiveJoin</code> gains <code>#[serde(default)] engine: Option&lt;String&gt;</code>; new <code>LiveServerMsg::EngineMismatch { room_engine: String }</code> (wire tag <code>engine_mismatch</code>); <code>LIVE_PROTOCOL</code> stays 3.</p>
+<ol class="band">
+<li>[ ] Tests (server): <code>desktop_build_joins_gridcraft_room</code> (a <code>LiveBuild::Desktop</code> join with the room&rsquo;s engine is admitted); <code>engine_mismatch_is_refused_with_room_engine</code> (first member engine &ldquo;a&rdquo;, second &ldquo;b&rdquo; gets <code>EngineMismatch{room_engine:"a"}</code> and no entries); <code>missing_engine_joins_only_a_room_without_one</code>; <code>desktop_checkpoint_is_verified_by_browser_member</code> (<code>verifier_for</code> picks a member of the other build when engines match). Update <code>live_message_tags_are_pinned</code> for the new tag.</li>
+<li>[ ] Run <code>cargo test -j 3 -p server --test &lt;live test file&gt; -- --test-threads=1</code>; expect failures.</li>
+<li>[ ] Implement: the room stores the first member&rsquo;s engine (<code>Option&lt;String&gt;</code>); a join whose engine differs (including <code>None</code> vs <code>Some</code>) gets <code>EngineMismatch</code> and is closed. Remove the <code>build_refused</code> refusal for <code>gridcraft/</code> formats (keep the function for other prefixes if any use it; delete if none). <code>verifier_for</code>, <code>ticket_candidates</code>, <code>sole_base_build</code>, <code>other_capable_present</code>: when the room has an engine, treat all members as one build.</li>
+<li>[ ] Run the live tests, <code>cargo test -p protocol</code>, clippy on <code>records</code> and <code>server</code>. Pass.</li>
+<li>[ ] Commit: &ldquo;Let desktop GridCraft into live rooms on the same engine&rdquo;.</li>
+</ol>
+
+<h2>Task 4: Room passes (ShareCraft)</h2>
+<p><b>Files.</b> New migration (next number) creating <code>room_passes(hash bytea primary key, doc uuid, user_id, device_key uuid references device_keys on delete cascade, expires_at timestamptz)</code>; <code>crates/records/src/sync.rs</code>; <code>crates/server/src/api/sync.rs</code>; <code>crates/server/src/sync.rs</code>; new test file <code>crates/server/tests/room_pass.rs</code>; <code>docs/sync-api.html</code>.</p>
+<p><b>Interfaces.</b> Produces:</p>
+<ul class="band">
+<li>Route <code>POST /api/sync/v1/libraries/{library}/items/{id}/room-pass</code> (caller <code>SyncCaller</code>, extended with <code>key: Uuid</code>). 200 body <code>{"pass": "rp_…", "room_url": "wss://…/ws/docs/{doc}", "base_url": "https://…/api/docs/{doc}/live-base", "checkpoint_url": "https://…/api/docs/{doc}/live-checkpoint", "expires_at": "&lt;RFC 3339&gt;", "can_edit": bool}</code>; 409 <code>{"error":"not_live"}</code> when <code>ws::room_kind_of</code> is not live; 403 when the person cannot read; 404 unknown item.</li>
+<li><code>Db::add_room_pass(&amp;self, doc, user, device_key: Uuid, now) -&gt; Result&lt;String, DbError&gt;</code> (returns the clear pass; stores the hash; expiry now + 300 s) and <code>Db::room_pass(&amp;self, pass: &amp;str, now) -&gt; Result&lt;Option&lt;RoomPass&gt;, DbError&gt;</code>, <code>RoomPass { doc, user, device_key: Uuid, expires_at }</code>. Reuse the private <code>new_secret</code>/<code>secret_hash</code>.</li>
+</ul>
+<ol class="band">
+<li>[ ] Tests in <code>room_pass.rs</code> (helpers <code>key_for</code>, <code>sync</code>, <code>spawn_server</code>, <code>enable_live_gridcraft</code>): <code>pass_is_issued_for_a_live_item</code> (fields present; <code>expires_at</code> 300 s &plusmn; 5 s ahead); <code>pass_refused_when_live_editing_is_off</code> (409 <code>not_live</code>); <code>pass_refused_without_read_access</code> (403); <code>read_only_person_gets_can_edit_false</code>; <code>pass_is_not_logged</code> (captured log lines contain no <code>rp_</code>).</li>
+<li>[ ] Run <code>cargo test -j 3 -p server --test room_pass -- --test-threads=1</code>; fails.</li>
+<li>[ ] Implement migration, records functions, route (registered in <code>api/sync.rs</code> <code>router()</code>).</li>
+<li>[ ] Run the tests and <code>cargo test -p records</code>; pass.</li>
+<li>[ ] Document the route in <code>docs/sync-api.html</code>: a row in &ldquo;2. Every route&rdquo; and a new section &ldquo;10. Live editing from a desktop app&rdquo; after &ldquo;9. Sync runs&rdquo; (renumber the later sections), with the 409 reason in &ldquo;Errors&rdquo;.</li>
+<li>[ ] Commit: &ldquo;Issue room passes for desktop live editing&rdquo;.</li>
+</ol>
+
+<h2>Task 5: Passes on the room routes; closing on key removal (ShareCraft)</h2>
+<p><b>Files.</b> <code>crates/server/src/ws.rs</code>, <code>crates/server/src/auth.rs</code> (new extractor), <code>crates/server/src/api/content.rs</code> (<code>live_base</code>, <code>live_checkpoint</code>, <code>live_checkpoint_hash</code>), <code>crates/server/src/live_room.rs</code> (<code>LivePlace.sign_in</code>), <code>crates/server/src/room.rs</code> (<code>AccessChange</code>), <code>crates/server/src/api/sync.rs</code> (<code>remove</code>), <code>crates/records/src/accounts.rs</code> (<code>remove_device_keys</code> callers); tests in <code>room_pass.rs</code> and the live tests.</p>
+<p><b>Interfaces.</b> Produces:</p>
+<ul class="band">
+<li><code>pub enum SignIn { Session(SessionId), DeviceKey(Uuid) }</code> in <code>auth.rs</code>; <code>Visitor.session</code> becomes <code>Visitor.sign_in: SignIn</code>; <code>LivePlace.sign_in: Option&lt;SignIn&gt;</code>; <code>JoinRequest.sign_in: SignIn</code>.</li>
+<li><code>pub struct RoomCaller { user: records::User, sign_in: SignIn, pass_doc: Option&lt;Uuid&gt; }</code> extractor: cookie session (as <code>Signed</code>) or <code>Authorization: Bearer rp_…</code> (valid, unexpired, key still present). A pass is good only for its own document: handlers reject <code>pass_doc != Some(doc)</code> with 403.</li>
+<li><code>AccessChange::EndDeviceKey { key: Uuid }</code>, sent after a key is removed (all three removal routes and <code>remove_device_keys</code>).</li>
+</ul>
+<ol class="band">
+<li>[ ] Tests: <code>pass_opens_the_room_socket_without_origin</code> (WebSocket with bearer pass, no cookie, no Origin, receives the join answer); <code>pass_for_another_document_is_refused</code> (403); <code>expired_pass_is_refused</code> (clock moved 301 s; 401); <code>pass_fetches_live_base_and_writes_checkpoint</code>; <code>removing_the_key_closes_its_room_connection</code> (socket receives close / <code>Removed</code> within 2 s); <code>cookie_socket_still_needs_same_origin</code> (unchanged rule); <code>pass_member_loses_edit_when_access_drops_to_read</code>.</li>
+<li>[ ] Run; fails.</li>
+<li>[ ] Implement: <code>ws::upgrade</code> and the three content handlers take <code>RoomCaller</code>; the origin check applies to session callers only; <code>recheck_after_join</code> rechecks a device-key member by key presence (<code>Db::device_key_by_id</code>, add if missing); <code>relay</code> deadline for a pass member is the key&rsquo;s life, not the pass&rsquo;s (the pass only admits); <code>EndDeviceKey</code> matches places whose <code>sign_in</code> is that key.</li>
+<li>[ ] Run room_pass, live, <code>sync_keys</code>, <code>desktop</code> tests and clippy; pass.</li>
+<li>[ ] Commit: &ldquo;Accept room passes on live room routes&rdquo;.</li>
+</ol>
+
+<h2>Task 6: Engine identity sent by GridCraft; local ShareCraft patch (GridCraft)</h2>
+<p><b>Files.</b> <code>.cargo/config.toml</code> (uncommitted patch, P5); <code>crates/engine/build.rs</code>; <code>crates/engine/src/coauthor/mod.rs</code>; <code>crates/live-seat</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 3&rsquo;s <code>engine</code> field and <code>EngineMismatch</code>. Produces <code>gridcraft_engine::coauthor::ENGINE_ID: &amp;str</code> = <code>env!("GRIDCRAFT_ENGINE_ID")</code>, set by <code>build.rs</code> from <code>GRIDCRAFT_BUILD_SHA</code> if set, else <code>git rev-parse HEAD</code>, else <code>"unknown"</code>; <code>LiveEditorMsg::Notice</code> carries <code>{"kind":"engine_mismatch"}</code> for the seat&rsquo;s host.</p>
+<ol class="band">
+<li>[ ] Add to <code>.cargo/config.toml</code>, not committed: <code>[patch."https://github.com/ThineCraft/ShareCraft"]</code> for <code>collab-core</code>, <code>collab-live</code>, <code>protocol</code> pointing at <code>H:/Source/repos/ThineCraft/ShareCraft-desktop/crates/…</code>. Note it in the report.</li>
+<li>[ ] Tests: <code>join_carries_engine_id</code> (the join frame from <code>GridCoauthor::connected</code> has <code>"engine": ENGINE_ID</code>); <code>engine_mismatch_stops_the_seat</code> (seat receives <code>engine_mismatch</code>, ends without reconnect requests, emits the notice).</li>
+<li>[ ] Implement; run <code>cargo test -p gridcraft-engine --test it coauthor_</code>, <code>-p gridcraft-live-seat</code>, <code>-p gridcraft-web</code>, clippy.</li>
+<li>[ ] Commit (without <code>.cargo/config.toml</code>): &ldquo;Name the engine in the live join&rdquo;.</li>
+</ol>
+
+<h2>Task 7: Desktop live host (GridCraft)</h2>
+<p><b>Files.</b> Create <code>apps/gridcraft/src/live/</code>: <code>mod.rs</code> (<code>DesktopLink</code>), <code>pipe.rs</code> (DriveCraft client), <code>socket.rs</code> (WebSocket thread), <code>transfer.rs</code> (live-base and checkpoint over <code>ureq</code>), <code>notes.rs</code> (<code>CrashNotes</code> on disk under the app&rsquo;s data folder <code>live-notes/</code>), <code>strip.rs</code> (the live strip). Modify <code>apps/gridcraft/src/main.rs</code> (<code>desktop_args</code>: <code>--sharecraft &lt;address&gt;</code>; <code>may_hand_off</code>), <code>apps/gridcraft/Cargo.toml</code> (feature adds <code>dep:tungstenite</code> with <code>rustls-tls-native-roots</code>, <code>dep:gridcraft-live-seat</code>).</p>
+<p><b>Interfaces.</b></p>
+<ul class="band">
+<li>Pipe protocol (newline-delimited JSON, shared with Task 8): request <code>{"room_pass":{"address":"&lt;server&gt;/&lt;library&gt;/&lt;item&gt;"}}</code>; answer <code>{"ok":{"pass":…,"room_url":…,"base_url":…,"checkpoint_url":…,"expires_at":…,"can_edit":bool}}</code> or <code>{"error":{"reason":"not_live"|"not_signed_in"|"unknown_file"|"offline"|"other","detail":String}}</code>. The connection stays open while GridCraft is live; DriveCraft holds the file from upload for as long as it is open. A second <code>room_pass</code> on the same connection renews the pass for reconnects.</li>
+<li><code>pub fn connect_drivecraft(timeout: Duration) -&gt; Result&lt;PipeClient, PipeError&gt;</code> (opens <code>\\.\pipe\io.thinecraft.drivecraft.&lt;USERNAME&gt;</code> with <code>std::fs::OpenOptions</code>; if absent, starts <code>drivecraft-app.exe</code> from the exe&rsquo;s own folder and retries until 10 s).</li>
+<li><code>pub struct DesktopLink</code> implementing <code>gridcraft_ui_egui::live::LiveLink</code>, driving a <code>LiveSeat</code> with frames from the socket thread (channel) and calling <code>egui::Context::request_repaint</code> on each frame; ticks every 250 ms and while minimised.</li>
+<li><code>pub enum LiveState { Joining, Live { view_only: bool }, NotLive, Retrying, WrongVersion }</code>, shown by the strip with the exact texts in Global constraints.</li>
+</ul>
+<ol class="band">
+<li>[ ] Tests (unit, with a fake pipe and a fake socket): <code>sharecraft_address_is_parsed_before_double_dash</code>; <code>window_is_read_only_until_joined</code> (P2); <code>gives_up_joining_after_15_seconds_and_unlocks</code>; <code>not_live_answer_shows_not_live_text</code>; <code>socket_drop_shows_retrying_and_renews_pass</code>; <code>engine_mismatch_shows_version_text_and_stops</code>; <code>save_while_live_requests_checkpoint_and_shows_saved_to_sharecraft</code>; <code>unsent_entries_survive_restart_and_return</code> (notes file written, read on next start, sent with <code>returning_through</code>); <code>second_open_of_a_live_file_focuses_existing_window</code>; <code>pass_never_appears_in_logs_or_args</code>.</li>
+<li>[ ] Run <code>cargo test -p gridcraft --features thinecraft-bundle</code>; fails.</li>
+<li>[ ] Implement. The socket thread sends <code>Authorization: Bearer &lt;pass&gt;</code> on the upgrade; reconnect backoff 1, 2, 4, 8, 15 s, then every 15 s; stop after 5 consecutive server refusals (the browser&rsquo;s rule in <code>web/live-host.js:18</code>). Base and checkpoint use <code>base_url</code>/<code>checkpoint_url</code> with the same bearer. Without <code>--sharecraft</code>, nothing changes.</li>
+<li>[ ] Run the tests, clippy with <code>--features thinecraft-bundle</code>, and <code>cargo build --release -p gridcraft --features thinecraft-bundle</code>.</li>
+<li>[ ] Commit: &ldquo;Join ShareCraft live rooms from desktop GridCraft&rdquo;.</li>
+</ol>
+
+<h2>Task 8: DriveCraft pipe, launch and hold (DriveCraft)</h2>
+<p><b>Files.</b> Create <code>src/pipe.rs</code> (protocol types and handler, platform-neutral) and <code>app/src/pipe_server.rs</code> (tokio named pipe server, Windows). Modify <code>src/opener.rs</code> (<code>Opened</code> gains <code>address: Option&lt;String&gt;</code>; <code>launch_args</code> gains it), <code>src/sharecraft.rs</code> (<code>room_pass</code>), <code>src/engine.rs</code> (skip held files), <code>app/src/main.rs</code> (start the server in <code>.setup</code>), tests in <code>tests/pipe.rs</code> and <code>tests/sharecraft.rs</code>.</p>
+<p><b>Interfaces.</b></p>
+<ul class="band">
+<li><code>pub fn launch_args(app: CraftApp, path: &amp;Path, read_only: bool, address: Option&lt;&amp;str&gt;) -&gt; Vec&lt;OsString&gt;</code>: GridCraft with an address gives <code>["--sharecraft", address, "--", path]</code>; others unchanged.</li>
+<li><code>impl ShareCraftRemote { pub async fn room_pass(&amp;self, library: &amp;str, item: &amp;str) -&gt; RemoteResult&lt;RoomPass&gt; }</code> (Task 4&rsquo;s route; 409 <code>not_live</code> maps to <code>RemoteError::NotLive</code>).</li>
+<li><code>pub struct Holds</code> (shared, <code>Arc&lt;Mutex&lt;…&gt;&gt;</code>): <code>hold(conn_id, item_id) -&gt; HoldGuard</code>; <code>is_held(conn_id, item_id) -&gt; bool</code>; dropping the last guard queues a refresh (download) of that item before the next upload pass.</li>
+<li>Pipe security: DACL granting only the current user&rsquo;s SID; <code>reject_remote_clients(true)</code>; one task per connection; requests over 64 KiB refused.</li>
+</ul>
+<ol class="band">
+<li>[ ] Tests: <code>launch_args_add_sharecraft_address_for_gridcraft_only</code>; <code>room_pass_request_for_unknown_address_is_unknown_file</code>; <code>room_pass_request_returns_pass_from_server</code> (wiremock); <code>not_live_from_server_is_passed_on</code>; <code>held_file_is_not_uploaded</code> (engine run with a held item and a changed local file uploads nothing); <code>released_hold_downloads_before_any_upload</code>; <code>pass_is_never_logged</code>.</li>
+<li>[ ] Run <code>cargo test -p drivecraft</code>; fails.</li>
+<li>[ ] Implement; the address is built in <code>open_link</code> from the <code>OpenLink</code> (<code>server</code> origin, <code>library</code>, <code>item</code>) and stored on <code>Opened</code>. The handler resolves the address to a connection by <code>web_url</code> origin and <code>drive_id</code>, and to an item present in that connection&rsquo;s catalog; anything else is <code>unknown_file</code>.</li>
+<li>[ ] Run tests, clippy (new code clean; do not fix pre-existing warnings), <code>cargo check -p drivecraft-app</code> with placeholders as in <code>getting-started.html</code>.</li>
+<li>[ ] Commit: &ldquo;Hand desktop GridCraft a room pass over a local pipe&rdquo;.</li>
+</ol>
+
+<h2>Task 9: Open in desktop warning and documents (ShareCraft, DriveCraft)</h2>
+<ol class="band">
+<li>[ ] ShareCraft <code>web/file.js</code> (~870): <code>live</code> passed to Open in desktop is false for GridCraft kinds (P3). Test in <code>web/open-desktop.test.mjs</code>: <code>gridcraft_kind_opens_without_live_warning</code>; <code>docx_still_warns_when_live</code>.</li>
+<li>[ ] ShareCraft design doc: status line under section 7; <code>editors.html</code> notes that desktop GridCraft co-edits live from ThineCraft desktop 0.3.0.</li>
+<li>[ ] DriveCraft <code>getting-started.html</code>: the pipe, the <code>--sharecraft</code> launch, and that files open in GridCraft from ShareCraft are saved by the live room.</li>
+<li>[ ] Commit in each repository.</li>
+</ol>
+
+<h2>Task 10: Pins, GitHub build and hands-on check (controller, with the owner)</h2>
+<ol class="band">
+<li>[ ] Owner&rsquo;s yes to push ShareCraft <code>gridcraft-desktop-coediting</code>. Then GridCraft <code>Cargo.toml</code> rev for the three ShareCraft crates moves to that commit; remove the local patch; rebuild and run GridCraft tests; commit.</li>
+<li>[ ] ShareCraft <code>editors.toml</code> <code>[gridcraft] commit</code> moves to the new GridCraft commit; the browser editor is rebuilt with <code>GRIDCRAFT_BUILD_SHA</code> set to it. DriveCraft <code>bundle/apps.toml</code> GridCraft commit moves to the same commit; versions to 0.3.0.</li>
+<li>[ ] Final whole-branch review (Opus) across the three branches.</li>
+<li>[ ] Owner&rsquo;s yes to push the GridCraft and DriveCraft branches; run <code>release.yml</code> with release off; download to <code>J:\drivecraft-package</code>; check SHA-256.</li>
+<li>[ ] Owner&rsquo;s yes to upgrade melli to the ShareCraft branch build with <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code>.</li>
+<li>[ ] Install via WMI; hands-on with the owner: the checks in design section 8.</li>
+</ol>
+</main>
+</body>
+</html>
