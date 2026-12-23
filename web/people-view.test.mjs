@@ -92,6 +92,10 @@ test('the Microsoft actions of a person follow that state', () => {
   assert.deepEqual(microsoftActions({ microsoft: 'linked' }), [{ key: 'unlink', label: 'Remove Microsoft link' }]);
 });
 
+test('removing your own Microsoft link says it signs you out', () => {
+  assert.equal(removeMicrosoftText({ name: 'Ann', email: 'a@x', has_password: true }, true), 'Remove your own Microsoft link? If you are signed in with Microsoft you will be signed out at once.');
+});
+
 test('removing a Microsoft link warns those without a password', () => {
   const first = 'Ann will be signed out of sessions started with Microsoft.';
   assert.equal(removeMicrosoftText({ name: 'Ann', email: 'a@x', has_password: true }), first);

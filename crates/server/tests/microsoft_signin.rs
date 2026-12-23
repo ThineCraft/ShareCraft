@@ -1291,3 +1291,45 @@ async fn removing_the_link_closes_what_its_sessions_have_open() {
     assert_eq!(open.removed, Some(RemovedReason::SignedOut));
     assert_eq!(env.person(&id).await["microsoft"], Value::Null);
 }
+
+#[tokio::test]
+async fn connect_next_on_a_linked_account_is_refused() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let linked = env.me(&answer).await["id"].as_str().unwrap().to_owned();
+    let (status, body) = env.connect_next(Some(&env.admin), &linked, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "microsoft_already_linked");
+    assert_eq!(env.person(&linked).await["microsoft"], json!("linked"));
+}
+
+#[tokio::test]
+async fn removing_your_own_link_without_a_password_is_refused() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let id = env.me(&answer).await["id"].as_str().unwrap().to_owned();
+    let me = TestUser {
+        id: UserId(id.parse().unwrap()),
+        email: EMAIL.to_owned(),
+        cookie: answer.cookie(SESSION),
+    };
+    env.server
+        .records_db()
+        .set_admin(env.admin.id, me.id, true)
+        .await
+        .unwrap();
+
+    let (status, body) = env.unlink(Some(&me), &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "microsoft_only_sign_in");
+    assert_eq!(
+        body["message"],
+        "You have no password, so removing your own Microsoft link would lock you out. Give your account a password first."
+    );
+    assert_eq!(env.person(&id).await["microsoft"], json!("linked"));
+    env.me(&answer).await;
+
+    // Another administrator may still remove it.
+    let (status, body) = env.unlink(Some(&env.admin), &id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}

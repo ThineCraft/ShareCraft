@@ -97,6 +97,12 @@ a{color:var(--accent-ink)}
 .page h2{font-size:var(--text-lg);line-height:var(--leading-tight);font-weight:600;margin:var(--space-5) 0 var(--space-2)}
 @media (max-width:600px){.page h1{font-size:var(--text-xl)}}
 .stack{display:flex;flex-direction:column;gap:var(--space-3);max-width:420px}
+/* The sign-in page: Microsoft above the email and password form. */
+.signin-microsoft{display:flex;flex-direction:column;gap:var(--space-3);max-width:420px;margin-bottom:var(--space-3)}
+.ms-mark{display:grid;grid-template-columns:repeat(2,7px);grid-auto-rows:7px;gap:2px}
+.ms-mark>span{background:currentColor}
+.signin-or{display:flex;align-items:center;gap:var(--space-3);margin:0;color:var(--muted);font-size:var(--text-sm)}
+.signin-or::before,.signin-or::after{content:"";flex:1;border-top:1px solid var(--line)}
 .row{display:flex;flex-wrap:wrap;align-items:flex-end;gap:var(--space-2) var(--space-3)}
 .row .field{margin:0}
 .check{display:flex;align-items:center;gap:var(--space-2);font-size:var(--text-sm);color:var(--text)}

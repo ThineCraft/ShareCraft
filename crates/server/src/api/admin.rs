@@ -257,7 +257,8 @@ pub(crate) struct ConnectNext {
 }
 
 /// `PUT /api/admin/users/{id}/microsoft/connect-next {on}`: marks the account to be linked at
-/// the next Microsoft sign-in with its email, or takes the mark away. Administrators only.
+/// the next Microsoft sign-in with its email, or takes the mark away (`409
+/// microsoft_already_linked` for marking an account that is linked). Administrators only.
 pub(crate) async fn microsoft_connect_next(
     State(state): State<AppState>,
     signed: Signed,
@@ -274,7 +275,8 @@ pub(crate) async fn microsoft_connect_next(
 }
 
 /// `DELETE /api/admin/users/{id}/microsoft`: removes the account's Microsoft link and ends the
-/// sessions started with Microsoft (`404` when it has no link). Administrators only.
+/// sessions started with Microsoft (`404` when it has no link, `409 microsoft_only_sign_in` on
+/// the caller's own account when it has no password). Administrators only.
 pub(crate) async fn remove_microsoft_link(
     State(state): State<AppState>,
     signed: Signed,
@@ -283,6 +285,16 @@ pub(crate) async fn remove_microsoft_link(
     require_admin(&signed)?;
     let user = UserId(parse_id(&id)?);
     let actor = signed.session.user.id;
+    // A password is never taken away, so this cannot change before the link goes.
+    if user == actor
+        && !state
+            .db()
+            .has_password(actor)
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+    {
+        return Err(ApiError::MicrosoftOnlySignIn);
+    }
     // On its own task, so that what an ended session had open closes even if the request is
     // cancelled.
     to_completion(async move {

@@ -1,5 +1,6 @@
 import { api, messageFor, safeNext, showMessage, tooManyAttemptsMessage } from './common.js';
 import { leave, motionNow } from './flee.js';
+import { microsoftSentence, shouldTryQuietly, startHref } from './signin-microsoft.js';
 
 const form = document.getElementById('form');
 const email = document.getElementById('email');
@@ -9,6 +10,25 @@ const error = document.getElementById('error');
 
 // The page starts with the button off, so the form is never sent before this script handles it.
 submit.disabled = false;
+
+const query = new URLSearchParams(location.search);
+showMessage(error, microsoftSentence(query.get('microsoft')));
+offerMicrosoft();
+
+/** Shows the Microsoft button when this server offers it, or goes straight to Microsoft when
+ * this browser signed in that way before. */
+async function offerMicrosoft() {
+  const { data } = await api('GET', '/auth/microsoft');
+  if (!data?.enabled) return;
+  const next = query.get('next');
+  if (shouldTryQuietly(data, location.search)) {
+    // Replaced, so that Back does not come here and be sent away again.
+    location.replace(startHref(next, true));
+    return;
+  }
+  document.getElementById('microsoft-button').href = startHref(next, false);
+  document.getElementById('microsoft').hidden = false;
+}
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();

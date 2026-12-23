@@ -154,8 +154,9 @@ export function microsoftActions(person) {
   return [{ key: 'connect', label: 'Connect at next Microsoft sign-in' }];
 }
 
-/** What is asked before `person`'s Microsoft link is removed. */
-export function removeMicrosoftText(person) {
+/** What is asked before `person`'s Microsoft link is removed; `self` when it is your own. */
+export function removeMicrosoftText(person, self = false) {
+  if (self) return 'Remove your own Microsoft link? If you are signed in with Microsoft you will be signed out at once.';
   const text = `${person.name || person.email} will be signed out of sessions started with Microsoft.`;
   return person.has_password ? text : `${text} Without a password they can’t sign in until they have one.`;
 }

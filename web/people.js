@@ -322,7 +322,7 @@ async function runMicrosoft(person, key) {
   showMessage(error, '');
   const name = person.name || person.email;
   const path = `/admin/users/${seg(person.id)}/microsoft`;
-  if (key === 'unlink' && !(await confirmDialog(removeMicrosoftText(person), 'Remove Microsoft link'))) return;
+  if (key === 'unlink' && !(await confirmDialog(removeMicrosoftText(person, person.id === me.id), 'Remove Microsoft link'))) return;
   const result = key === 'unlink'
     ? await api('DELETE', path)
     : await api('PUT', `${path}/connect-next`, { on: key === 'connect' });

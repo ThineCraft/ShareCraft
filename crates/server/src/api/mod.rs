@@ -732,6 +732,11 @@ pub(crate) enum ApiError {
     IsHub,
     /// 409: one administrator must stay enabled.
     LastAdmin,
+    /// 409: the account is linked to a Microsoft account already.
+    MicrosoftAlreadyLinked,
+    /// 409: the caller has no password, so removing their own Microsoft link would leave them
+    /// no way to sign in.
+    MicrosoftOnlySignIn,
     /// 422: a well-formed request with a value that makes no sense, such as an unknown role or
     /// an id that is not an id.
     InvalidRequest,
@@ -1160,6 +1165,8 @@ impl ApiError {
             ApiError::NotAHub => (StatusCode::CONFLICT, "not_a_hub"),
             ApiError::IsHub => (StatusCode::CONFLICT, "is_hub"),
             ApiError::LastAdmin => (StatusCode::CONFLICT, "last_admin"),
+            ApiError::MicrosoftAlreadyLinked => (StatusCode::CONFLICT, "microsoft_already_linked"),
+            ApiError::MicrosoftOnlySignIn => (StatusCode::CONFLICT, "microsoft_only_sign_in"),
             ApiError::InvalidRequest => (StatusCode::UNPROCESSABLE_ENTITY, "invalid_request"),
             ApiError::InvalidSharePath(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_share_path")
@@ -1535,6 +1542,7 @@ impl From<AccountError> for ApiError {
             AccountError::NotFound => ApiError::NotFound,
             AccountError::Forbidden => ApiError::Forbidden,
             AccountError::LastAdmin => ApiError::LastAdmin,
+            AccountError::MicrosoftLinked => ApiError::MicrosoftAlreadyLinked,
             AccountError::Db(_) => ApiError::unavailable(&e),
         }
     }
@@ -1900,6 +1908,14 @@ impl IntoResponse for ApiError {
                 json!({ "error": code, "message": message })
             }
             ApiError::LibraryNotFound(message) => json!({ "error": code, "message": message }),
+            ApiError::MicrosoftAlreadyLinked => json!({
+                "error": code,
+                "message": "That account is already connected to a Microsoft account.",
+            }),
+            ApiError::MicrosoftOnlySignIn => json!({
+                "error": code,
+                "message": "You have no password, so removing your own Microsoft link would lock you out. Give your account a password first.",
+            }),
             ApiError::MicrosoftSigninIncomplete => json!({
                 "error": code,
                 "message": "Enter the client secret before turning Microsoft sign-in on.",

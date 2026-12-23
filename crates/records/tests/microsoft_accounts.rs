@@ -682,14 +682,47 @@ async fn existing_email_is_refused_until_marked() {
     );
 
     // A second identity with the same email is not let into a linked account, marked or not.
-    test.db
-        .set_microsoft_connect_next(root, ann, true)
-        .await
-        .unwrap();
+    leave_a_mark(&test, ann).await;
     assert_eq!(
         refused(&test, &person("ann@x.test")).await,
         MicrosoftSignInError::AccountExists
     );
+}
+
+/// A mark on a linked account, which can no longer be asked for but must still do no harm.
+async fn leave_a_mark(test: &TestDb, user: UserId) {
+    sqlx::query("update users set microsoft_connect_next = true where id = $1")
+        .bind(user.0)
+        .execute(test.db.test_pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_linked_account_cannot_be_marked_to_connect() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let (ann, _) = enter(&test, &person("ann@x.test")).await;
+    assert_eq!(
+        test.db.set_microsoft_connect_next(root, ann, true).await,
+        Err(AccountError::MicrosoftLinked)
+    );
+    assert!(
+        events(&test, "account.microsoft_connect_next")
+            .await
+            .is_empty()
+    );
+    let marked: bool = sqlx::query_scalar("select microsoft_connect_next from users where id = $1")
+        .bind(ann.0)
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+    assert!(!marked);
+    // Taking a mark away is still allowed.
+    test.db
+        .set_microsoft_connect_next(root, ann, false)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -774,10 +807,7 @@ async fn removing_the_link_ends_microsoft_sessions_only() {
     let who = person("ann@x.test");
     let (_, microsoft, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
     let (_, password) = test.db.sign_in("ann@x.test", PASSWORD).await.unwrap();
-    test.db
-        .set_microsoft_connect_next(root, ann, true)
-        .await
-        .unwrap();
+    leave_a_mark(&test, ann).await;
 
     let id = test.db.session(&microsoft).await.unwrap().unwrap().id;
     let ended = test.db.remove_microsoft_link(root, ann).await.unwrap();

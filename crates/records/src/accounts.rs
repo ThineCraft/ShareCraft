@@ -169,6 +169,8 @@ pub enum AccountError {
     Forbidden,
     #[error("at least one administrator must stay enabled")]
     LastAdmin,
+    #[error("that account is already connected to a Microsoft account")]
+    MicrosoftLinked,
     #[error(transparent)]
     Db(#[from] DbError),
 }

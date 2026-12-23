@@ -2412,3 +2412,8 @@ test('signin_shows_wait_time', () => {
     assert.equal(tooManyAttemptsMessage(unknown), messageFor('too_many_attempts'));
   }
 });
+
+test('the refusals about Microsoft links have their own sentences', () => {
+  assert.equal(messageFor('microsoft_only_sign_in'), 'You have no password, so removing your own Microsoft link would lock you out. Give your account a password first.');
+  assert.equal(messageFor('microsoft_already_linked'), 'That account is already connected to a Microsoft account.');
+});

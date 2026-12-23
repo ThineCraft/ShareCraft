@@ -36,6 +36,9 @@ const MESSAGES = {
   group_in_use: 'That group still has access somewhere. Remove those entries first, then delete it.',
   site_group: 'A site always keeps its Owners, Members and Visitors groups.',
   last_admin: 'At least one administrator must stay enabled.',
+  microsoft_already_linked: 'That account is already connected to a Microsoft account.',
+  microsoft_only_sign_in:
+    'You have no password, so removing your own Microsoft link would lock you out. Give your account a password first.',
   email_taken: 'An account with that email address already exists.',
   invalid_email: 'That is not a usable email address.',
   invalid_name:

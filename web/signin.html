@@ -12,6 +12,11 @@
 <body>
 <main class="page signin">
  <h1>Sign in to ShareCraft</h1>
+ <!-- Shown by signin.js when this server offers Microsoft sign-in. -->
+ <div id="microsoft" class="signin-microsoft" hidden>
+  <a id="microsoft-button" class="button secondary" href="/api/auth/microsoft/start?next=%2F"><span class="ms-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>Sign in with Microsoft</a>
+  <p class="signin-or">or</p>
+ </div>
  <!-- POST and a button that starts disabled: until signin.js has loaded, the browser can
       never submit the form the default way, which would put the email and password in the
       page address (and so in history and proxy logs). -->

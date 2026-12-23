@@ -631,7 +631,8 @@ impl Db {
 
     /// Marks an account to be linked at the next Microsoft sign-in with its email, or takes
     /// the mark away, recorded as `account.microsoft_connect_next`. `actor` must be an
-    /// enabled administrator.
+    /// enabled administrator. An account that is linked already cannot be marked
+    /// ([`AccountError::MicrosoftLinked`]).
     pub async fn set_microsoft_connect_next(
         &self,
         actor: UserId,
@@ -640,15 +641,30 @@ impl Db {
     ) -> Result<(), AccountError> {
         let mut tx = self.pool().begin().await?;
         require_admin(&mut tx, actor).await?;
-        let updated = sqlx::query("update users set microsoft_connect_next = $2 where id = $1")
+        // The account before the link, as a sign-in locks them.
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("select id from users where id = $1 for no key update")
+                .bind(user.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Err(AccountError::NotFound);
+        }
+        if on {
+            let linked: bool =
+                sqlx::query_scalar("select exists (select 1 from entra_links where user_id = $1)")
+                    .bind(user.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if linked {
+                return Err(AccountError::MicrosoftLinked);
+            }
+        }
+        sqlx::query("update users set microsoft_connect_next = $2 where id = $1")
             .bind(user.0)
             .bind(on)
             .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if updated == 0 {
-            return Err(AccountError::NotFound);
-        }
+            .await?;
         account_event(
             &mut tx,
             "account.microsoft_connect_next",
