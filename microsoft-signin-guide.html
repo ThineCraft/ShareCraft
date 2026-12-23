@@ -40,7 +40,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <div class="scroll"><table>
 <thead><tr><th>You need</th><th>Why</th></tr></thead>
 <tbody>
-<tr><td>Someone who can register apps in Microsoft Entra. (Entra is Microsoft&rsquo;s service for managing your people and their sign-ins. It was called Azure Active Directory.)</td><td>For steps 1 to 5.</td></tr>
+<tr><td>Someone in IT with at least the Microsoft Entra role <b>Cloud Application Administrator</b> (or <b>Application Administrator</b>). (Entra is Microsoft&rsquo;s service for managing your people and their sign-ins. It was called Azure Active Directory.)</td><td>To do section 3: register the app, grant consent and choose who may use it.</td></tr>
 <tr><td>A ShareCraft administrator account with a password.</td><td>For step 6, and so someone can still get in if Microsoft sign-in stops working.</td></tr>
 <tr><td>The address people use to open ShareCraft, starting with <code>https://</code>.</td><td>Microsoft sends people back to it.</td></tr>
 <tr><td>A ShareCraft server that can reach <code>https://login.microsoftonline.com</code>.</td><td>ShareCraft talks to Microsoft during each sign-in.</td></tr>
@@ -65,14 +65,16 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h2>3. Set up Microsoft Entra (your IT department)</h2>
 <p>Do these six steps in order. Microsoft sometimes moves or renames things in its admin centre. The names below are the ones to look for.</p>
 <ol class="band">
-<li><b>Register the app.</b> Entra admin centre &rsaquo; <b>App registrations</b> &rsaquo; <b>New registration</b>.
+<li><b>Register the app.</b> Entra admin centre &rsaquo; <b>Entra ID</b> &rsaquo; <b>App registrations</b> &rsaquo; <b>New registration</b>.
 <ul class="band">
 <li>Name: <code>ShareCraft</code>.</li>
-<li>Supported account types: <b>Accounts in this organizational directory only</b>.</li>
+<li>Supported account types: <b>Single tenant only - <i>your organisation</i></b>. Older screens call it <b>Accounts in this organizational directory only</b>.</li>
 <li>Redirect URI: platform <b>Web</b>, then paste the redirect address from section 2.</li>
+<li>Press <b>Register</b>.</li>
 </ul></li>
 <li><b>Make a client secret.</b> (A client secret is a password that ShareCraft itself uses to prove to Microsoft who it is.) In the app registration: <b>Certificates &amp; secrets</b> &rsaquo; <b>New client secret</b>.
 <ul class="band">
+<li>Type a description, for example <code>ShareCraft</code>, and choose how long it lasts under <b>Expires</b>. The longest is 24 months. Microsoft recommends less than 12 months. Then press <b>Add</b>.</li>
 <li>Copy the <b>Value</b> at once. Do not copy the &ldquo;Secret ID&rdquo;. Microsoft shows the value only once.</li>
 <li>Write down the <b>expiry date</b> Microsoft shows.</li>
 </ul></li>
@@ -82,12 +84,20 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>Allowed member types: <b>Users/Groups</b>.</li>
 <li>Value: <code>ShareCraft.User</code>, spelled exactly like this.</li>
 <li>Description: any short text, for example &ldquo;Can use ShareCraft&rdquo;. Keep the role enabled.</li>
+<li>Press <b>Apply</b>.</li>
 </ul></li>
-<li><b>Add no other permissions.</b> ShareCraft only asks to sign the person in and read their name and email (<code>openid</code>, <code>profile</code>, <code>email</code>). It needs no other API permission and no extra admin consent.</li>
-<li><b>Choose who may use it.</b> Entra admin centre &rsaquo; <b>Enterprise applications</b> &rsaquo; <b>ShareCraft</b>.
+<li><b>Give admin consent.</b> (Consent is your organisation&rsquo;s approval for the app to sign people in.) Because only assigned people may use the app (next step), people cannot give this approval themselves. An administrator must give it for everyone. In the app registration: <b>API permissions</b>.
 <ul class="band">
-<li><b>Properties:</b> set <b>Assignment required?</b> to <b>Yes</b>.</li>
-<li><b>Users and groups:</b> add each person, or a group, with the role <b>ShareCraft user</b>. A person who is added without this role cannot sign in.</li>
+<li>Press <b>Add a permission</b> &rsaquo; <b>Microsoft Graph</b> &rsaquo; <b>Delegated permissions</b>.</li>
+<li>Tick <code>openid</code>, <code>profile</code> and <code>email</code>, then press <b>Add permissions</b>.</li>
+<li>Press <b>Grant admin consent for <i>your organisation</i></b> and confirm.</li>
+<li>Check that the <b>Status</b> column says granted for each permission.</li>
+<li>Add no <b>Application permissions</b>. ShareCraft needs none.</li>
+</ul></li>
+<li><b>Choose who may use it.</b> Entra admin centre &rsaquo; <b>Entra ID</b> &rsaquo; <b>Enterprise apps</b> &rsaquo; <b>All applications</b> &rsaquo; <b>ShareCraft</b>.
+<ul class="band">
+<li><b>Properties:</b> set <b>Assignment required?</b> to <b>Yes</b>, then press <b>Save</b>.</li>
+<li><b>Users and groups:</b> press <b>Add user/group</b>. Pick each person, or a group. Under <b>Select a role</b>, choose <b>ShareCraft user</b>. Then press <b>Assign</b>. A person who is added without this role cannot sign in.</li>
 <li>If you use a group: Microsoft needs a paid Entra ID plan (P1 or higher) to assign groups, and people in a group inside that group are not included.</li>
 </ul></li>
 <li><b>Send four things to the ShareCraft administrator</b>, by a safe route (not ordinary email if you can avoid it):
@@ -115,14 +125,14 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>Fill in the fields and turn the switch on.</li>
 <li>Press <b>Save</b>. When the switch is on, ShareCraft first asks Microsoft whether the tenant ID exists. If Microsoft does not know it, nothing is saved.</li>
 <li>Open the ShareCraft sign-in page in a private window. You should see <b>Sign in with Microsoft</b>.</li>
-<li>Test with one person who is assigned, and one who is not.</li>
+<li>Test with one person who is assigned, and one who is not. For the second, use an ordinary user: &ldquo;Assignment required&rdquo; does not apply to Global Administrators, so Microsoft would not stop them (ShareCraft still refuses them without the role).</li>
 </ol>
 <p>You can turn Microsoft sign-in off at any time. Turning it off always saves, even if Microsoft cannot be reached.</p>
 <p>The check when you turn it on only proves the tenant ID. A wrong client ID or secret shows up at the first sign-in, so always test.</p>
 
 <h2>5. What people see</h2>
 <ul class="band">
-<li>They press <b>Sign in with Microsoft</b> and land on the page they wanted. The first time, ShareCraft makes their account with their name and work email. They are not an administrator.</li>
+<li>They press <b>Sign in with Microsoft</b> and land on the page they wanted. The first time, ShareCraft makes their account with their name and work email (or, with no email address, their Microsoft sign-in name). They are not an administrator.</li>
 <li>A new account sees only what has been shared with it. Add people to sites and groups in ShareCraft as usual.</li>
 <li>After the session length (12 hours by default) they are asked to sign in again. Usually Microsoft does this without asking for anything.</li>
 <li>If they press <b>Sign out</b>, they stay signed out of ShareCraft. They stay signed in to Microsoft, so on a shared computer they must also sign out of Microsoft.</li>
@@ -137,7 +147,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <p>ShareCraft never joins an existing account to a Microsoft account just because the email is the same. This protects existing accounts. The person sees &ldquo;An account with this email already exists in ShareCraft.&rdquo;</p>
 <ol class="band">
 <li>The administrator opens <b>People</b>.</li>
-<li>Check that the email on the ShareCraft account is the same as the person&rsquo;s Microsoft work email. Capital letters do not matter. If it is different, ShareCraft will make a second, new account.</li>
+<li>Check that the email on the ShareCraft account is the same as the person&rsquo;s Microsoft work email. Capital letters do not matter. If it is different, ShareCraft will make a second, new account. If the person has no email address in Microsoft, ShareCraft uses their sign-in name (it looks like <code>name@yourorganisation.example</code>), so the ShareCraft email must match that.</li>
 <li>In that person&rsquo;s actions menu, choose <b>Connect at next Microsoft sign-in</b>. (Choose <b>Don&rsquo;t connect</b> to undo this before they sign in.)</li>
 <li>Ask the person to press <b>Sign in with Microsoft</b>. The list then marks them <b>Microsoft</b>.</li>
 </ol>
@@ -159,7 +169,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h2>8. Renew the secret before it expires</h2>
 <p>When the secret expires, Microsoft sign-in stops working for everyone. From 30 days before the date you entered, the ShareCraft admin overview shows &ldquo;The Microsoft sign-in secret runs out on &hellip;&rdquo;.</p>
 <ol class="band">
-<li>IT: Entra admin centre &rsaquo; <b>App registrations</b> &rsaquo; <b>ShareCraft</b> &rsaquo; <b>Certificates &amp; secrets</b> &rsaquo; <b>New client secret</b>. Copy the <b>Value</b> and note the new date.</li>
+<li>IT: Entra admin centre &rsaquo; <b>Entra ID</b> &rsaquo; <b>App registrations</b> &rsaquo; <b>ShareCraft</b> &rsaquo; <b>Certificates &amp; secrets</b> &rsaquo; <b>New client secret</b>. Type a description, choose <b>Expires</b> (the longest is 24 months; Microsoft recommends less than 12) and press <b>Add</b>. Copy the <b>Value</b> and note the new date.</li>
 <li>ShareCraft administrator: in the <b>Microsoft sign-in</b> section, paste the new value into <b>Client secret</b>, change <b>Secret expires on</b>, and press <b>Save</b>.</li>
 <li>Test a Microsoft sign-in in a private window.</li>
 <li>IT: delete the old secret in Entra.</li>
@@ -170,13 +180,14 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <div class="scroll"><table>
 <thead><tr><th>What you see</th><th>Likely cause and fix</th></tr></thead>
 <tbody>
+<tr><td>Microsoft&rsquo;s page saying <b>Need admin approval</b></td><td>Admin consent has not been granted. Do step 4 of section 3 and check the Status column says granted.</td></tr>
 <tr><td>Microsoft&rsquo;s page with <code>AADSTS50105</code></td><td>The person is not assigned. Assign them (section 3, step 5).</td></tr>
 <tr><td>&ldquo;Your Microsoft account isn&rsquo;t set up to use this ShareCraft. Ask your IT department to give you access.&rdquo; (<code>not_allowed</code>)</td><td>They do not have the role <code>ShareCraft.User</code>, or they are a guest, or they belong to another organisation. Check the role assignment.</td></tr>
 <tr><td>&ldquo;An account with this email already exists in ShareCraft. Ask an administrator to connect it to your Microsoft account.&rdquo; (<code>account_exists</code>)</td><td>Follow section 6. If the account is already marked <b>Microsoft</b>, the person was probably deleted and made again in Entra: remove the Microsoft link, then choose <b>Connect at next Microsoft sign-in</b>.</td></tr>
 <tr><td>&ldquo;This account is turned off. Ask an administrator.&rdquo; (<code>disabled</code>)</td><td>The account is disabled in ShareCraft. Enable it on the People page if that was a mistake.</td></tr>
 <tr><td>&ldquo;The sign-in took too long. Try again.&rdquo; (<code>expired</code>)</td><td>They waited more than 10 minutes, pressed Back or refreshed, or the browser blocks cookies. Try again.</td></tr>
 <tr><td>&ldquo;Signing in with Microsoft didn&rsquo;t work. Try again, or ask an administrator.&rdquo; (<code>failed</code>)</td><td>Check: the secret has not expired and is the <b>Value</b>; the client ID is right; the redirect address in Entra matches exactly; the server can reach Microsoft. It also appears when too many sign-ins came from one address (below).</td></tr>
-<tr><td>Microsoft&rsquo;s page saying the redirect URI does not match</td><td>Copy the redirect address from ShareCraft again into the app registration.</td></tr>
+<tr><td>Microsoft&rsquo;s page saying the redirect URI does not match</td><td>In the app registration, open <b>Authentication</b>. Under platform <b>Web</b>, replace the redirect URI with the one copied from ShareCraft, and save.</td></tr>
 <tr><td>On <b>Save</b>: &ldquo;Microsoft does not know that tenant ID. Check it in the Entra admin centre.&rdquo;</td><td>The tenant ID is wrong, or the server cannot reach <code>login.microsoftonline.com</code>.</td></tr>
 <tr><td>On <b>Save</b>: &ldquo;Enter the client secret before turning Microsoft sign-in on.&rdquo;</td><td>No secret is saved yet. Enter it.</td></tr>
 </tbody></table></div>

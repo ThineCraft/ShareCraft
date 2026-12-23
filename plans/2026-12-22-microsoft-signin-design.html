@@ -143,7 +143,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>Entra admin centre &rsaquo; App registrations &rsaquo; New registration: name &ldquo;ShareCraft&rdquo;, <b>Accounts in this organizational directory only</b>, platform <b>Web</b>, redirect URI as above.</li>
 <li>Certificates &amp; secrets &rsaquo; New client secret; note the value and its expiry date (step 6).</li>
 <li>App roles &rsaquo; Create app role: display name &ldquo;ShareCraft user&rdquo;, allowed member types <b>Users/Groups</b>, value <code>ShareCraft.User</code>.</li>
-<li>No API permissions beyond the default sign-in (<code>openid</code>, <code>profile</code>, <code>email</code>); no admin consent needed beyond that.</li>
+<li>API permissions &rsaquo; Microsoft Graph &rsaquo; Delegated permissions: <code>openid</code>, <code>profile</code>, <code>email</code>, then <b>Grant admin consent</b> for the organisation (with assignment required, people cannot consent for themselves). No application permissions. (Corrected 23 December 2026: see section 11.)</li>
 <li>Enterprise applications &rsaquo; ShareCraft &rsaquo; Properties: <b>Assignment required = Yes</b>. Users and groups: add the people or a group who may use ShareCraft, with the &ldquo;ShareCraft user&rdquo; role.</li>
 <li>Give the ShareCraft administrator the tenant ID, client ID, secret value and its expiry date, to enter on the Microsoft sign-in page.</li>
 </ol>
@@ -210,6 +210,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <tr><td>D467</td><td>Sign-out clears the &ldquo;last sign-in was Microsoft&rdquo; cookie; quiet return is only after a session runs out.</td><td>Claude&rsquo;s call</td></tr>
 <tr><td>D468</td><td>DriveCraft device keys of Microsoft accounts are not tied to Microsoft sign-ins; disabling the account in ShareCraft is how a removed person&rsquo;s DriveCraft is stopped.</td><td>Owner, 22 Dec (&ldquo;Disabling is enough&rdquo;)</td></tr>
 </tbody></table></div>
+<p><b>Correction, 23 December 2026.</b> Section 7, step 4 first said that no admin consent was needed. That was wrong: Microsoft Learn says that when assignment is required, users cannot consent, so an administrator must grant tenant-wide admin consent. The step now says so. No decision changes.</p>
 
 <h2>12. Open questions for the owner</h2>
 <p>None. Q1 (a paired DriveCraft after removal in Entra) was answered on 22 December 2026: &ldquo;Disabling is enough&rdquo; (D468). The guide tells the customer to ask the ShareCraft administrator to disable an account when they remove someone who uses DriveCraft.</p>
