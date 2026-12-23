@@ -25,6 +25,7 @@ use rsa::PublicKey as RsaPublicKey;
 use rsa::pkcs1v15::{Signature, VerifyingKey};
 use rsa::sha2::Sha256;
 use rsa::signature::Verifier as _;
+use rsa::traits::PublicKeyParts as _;
 use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -46,8 +47,11 @@ const CLOCK_ALLOWANCE: i64 = 5 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a tenant's keys are kept.
 const KEYS_LAST: Duration = Duration::from_secs(24 * 60 * 60);
-/// The least time between two fetches made because a key was not among those kept.
+/// The least time between two fetches made because the keys kept would not do: they were too
+/// old, or the key asked for was not among them.
 const REFETCH_GAP: Duration = Duration::from_secs(60);
+/// The smallest RSA modulus a signing key may have, in bits.
+const MIN_KEY_BITS: u32 = 2048;
 
 /// What a sign-in's ID token must say.
 pub(crate) struct Expected {
@@ -67,11 +71,14 @@ pub(crate) enum Refusal {
 }
 
 /// The issuer of the tenant's ID tokens: `{login}{tenant}/v2.0`, the tenant in lower case as
-/// Microsoft writes it. Empty, which no token matches, if the address cannot be built.
-pub(crate) fn issuer(bases: &GraphBases, tenant: &str) -> String {
+/// Microsoft writes it.
+///
+/// # Errors
+/// `Failed` when the address cannot be built.
+pub(crate) fn issuer(bases: &GraphBases, tenant: &str) -> Result<String, Refusal> {
     join(&bases.login, &[&tenant.to_ascii_lowercase(), "v2.0"])
         .map(String::from)
-        .unwrap_or_default()
+        .map_err(|_| Refusal::Failed)
 }
 
 /// Microsoft's sign-in page, which sends the browser back to `redirect` with a code. `quiet`
@@ -175,10 +182,11 @@ fn decode_json(part: &str) -> Result<Value, Refusal> {
     parse_body(bytes).ok_or(Refusal::Failed)
 }
 
-/// The header of a token signed with RS256. Every other algorithm, `none` included, is refused.
+/// The header of a token signed with RS256. Every other algorithm, `none` included, is refused,
+/// and so is a header with `crit`: it names rules that must be understood, and none are.
 fn rs256_header(part: &str) -> Result<Value, Refusal> {
     let header = decode_json(part)?;
-    if header.get("alg").and_then(Value::as_str) != Some("RS256") {
+    if header.get("alg").and_then(Value::as_str) != Some("RS256") || header.get("crit").is_some() {
         return Err(Refusal::Failed);
     }
     Ok(header)
@@ -286,7 +294,7 @@ fn check_claims(
 struct TenantKeys {
     keys: HashMap<String, RsaPublicKey>,
     fetched: Instant,
-    /// When a key that was not among them last made them be fetched again.
+    /// When these were last asked for again, being too old or without the key wanted.
     refetched: Option<Instant>,
 }
 
@@ -295,14 +303,14 @@ enum Kept {
     Key(RsaPublicKey),
     /// Not among them, and asking again is too soon.
     Refused,
-    /// They must be fetched; `again` when only because the `kid` is unknown.
-    Fetch {
-        again: bool,
-    },
+    /// They must be fetched.
+    Fetch,
 }
 
 /// Each tenant's signing keys, kept for 24 hours. A token signed with a key that is not among
-/// them (Microsoft changes its keys) has them fetched again, at most once a minute.
+/// them (Microsoft changes its keys) has them fetched again, at most once a minute. Keys past
+/// their 24 hours are asked for again no more often than that, and are still used for the keys
+/// they hold while Microsoft cannot be reached.
 pub(crate) struct EntraKeys {
     ttl: Duration,
     gap: Duration,
@@ -334,16 +342,15 @@ impl EntraKeys {
 
     fn kept(&self, tenant: &str, kid: &str) -> Kept {
         let tenants = self.lock();
-        let Some(kept) = tenants
-            .get(tenant)
-            .filter(|kept| kept.fetched.elapsed() < self.ttl)
-        else {
-            return Kept::Fetch { again: false };
+        let Some(kept) = tenants.get(tenant) else {
+            return Kept::Fetch;
         };
+        let asked_lately = kept.refetched.is_some_and(|at| at.elapsed() < self.gap);
+        let current = kept.fetched.elapsed() < self.ttl;
         match kept.keys.get(kid) {
-            Some(key) => Kept::Key(key.clone()),
-            None if kept.refetched.is_some_and(|at| at.elapsed() < self.gap) => Kept::Refused,
-            None => Kept::Fetch { again: true },
+            Some(key) if current || asked_lately => Kept::Key(key.clone()),
+            None if asked_lately => Kept::Refused,
+            _ => Kept::Fetch,
         }
     }
 
@@ -359,26 +366,33 @@ impl EntraKeys {
         kid: &str,
     ) -> Result<RsaPublicKey, Refusal> {
         let tenant = tenant.to_ascii_lowercase();
-        match self.kept(&tenant, kid) {
-            Kept::Key(key) => return Ok(key),
-            Kept::Refused => return Err(Refusal::Failed),
-            Kept::Fetch { .. } => {}
+        if let Kept::Key(key) = self.kept(&tenant, kid) {
+            return Ok(key);
         }
         let _fetching = self.fetching.lock().await;
         // Another sign-in may have fetched while this one waited.
-        let again = match self.kept(&tenant, kid) {
+        match self.kept(&tenant, kid) {
             Kept::Key(key) => return Ok(key),
             Kept::Refused => return Err(Refusal::Failed),
-            Kept::Fetch { again } => again,
-        };
+            Kept::Fetch => {}
+        }
         // Noted before asking, so a fetch that fails counts too.
-        if again && let Some(kept) = self.lock().get_mut(&tenant) {
+        if let Some(kept) = self.lock().get_mut(&tenant) {
             kept.refetched = Some(Instant::now());
         }
-        let keys = fetch_keys(client, bases, &tenant).await?;
-        let key = keys.get(kid).cloned();
-        self.keep(tenant, keys);
-        key.ok_or(Refusal::Failed)
+        match fetch_keys(client, bases, &tenant).await {
+            Ok(keys) => {
+                let key = keys.get(kid).cloned();
+                self.keep(tenant, keys);
+                key.ok_or(Refusal::Failed)
+            }
+            // Only keys too old can hold `kid` here: they serve until new ones are had.
+            Err(refusal) => self
+                .lock()
+                .get(&tenant)
+                .and_then(|kept| kept.keys.get(kid).cloned())
+                .ok_or(refusal),
+        }
     }
 
     /// Fetches the tenant's keys once, to learn that Microsoft knows the tenant.
@@ -412,7 +426,7 @@ impl EntraKeys {
     }
 }
 
-/// The RSA keys the tenant publishes, by `kid`; entries of any other kind are skipped.
+/// The RSA signing keys the tenant publishes, by `kid`; other entries are skipped.
 async fn fetch_keys(
     client: &reqwest::Client,
     bases: &GraphBases,
@@ -444,19 +458,27 @@ async fn fetch_keys(
     Ok(keys)
 }
 
-/// One entry of the key set, if it is an RSA key with a `kid`.
+/// One entry of the key set, if it is an RSA key with a `kid`, not marked for anything but
+/// signing, of at least [`MIN_KEY_BITS`].
 fn rsa_key(entry: &Value) -> Option<(String, RsaPublicKey)> {
     let text = |name: &str| entry.get(name).and_then(Value::as_str);
     let number = |name: &str| {
         let bytes = URL_SAFE_NO_PAD.decode(text(name)?).ok()?;
         Some(BoxedUint::from_be_slice_vartime(&bytes))
     };
-    if text("kty")? != "RSA" {
+    let for_signing = entry
+        .get("use")
+        .is_none_or(|purpose| purpose.as_str() == Some("sig"));
+    if text("kty")? != "RSA" || !for_signing {
         return None;
     }
     let key = RsaPublicKey::new(number("n")?, number("e")?).ok()?;
+    if key.n().bit_width_vartime() < MIN_KEY_BITS {
+        return None;
+    }
     Some((text("kid")?.to_owned(), key))
 }
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
@@ -506,7 +528,7 @@ mod tests {
 
     fn expected() -> Expected {
         Expected {
-            issuer: issuer(&GraphBases::production().unwrap(), TENANT),
+            issuer: issuer(&GraphBases::production().unwrap(), TENANT).unwrap(),
             client_id: CLIENT.to_owned(),
             tenant_id: TENANT.to_owned(),
             nonce: Wiped::new(NONCE.to_owned()),
@@ -571,7 +593,7 @@ mod tests {
         // Microsoft's issuer is lower-case, however the tenant was written.
         let bases = GraphBases::production().unwrap();
         assert_eq!(
-            issuer(&bases, &TENANT.to_ascii_uppercase()),
+            issuer(&bases, &TENANT.to_ascii_uppercase()).unwrap(),
             expected().issuer
         );
         let identity = check(&token(&claims())).unwrap();
@@ -777,6 +799,80 @@ mod tests {
             }),
         );
         (serve(app).await, count)
+    }
+
+    #[test]
+    fn an_issuer_that_cannot_be_built_is_refused() {
+        let mut bases = GraphBases::production().unwrap();
+        bases.login = Url::parse("mailto:nobody@invalid.test").unwrap();
+        assert_eq!(issuer(&bases, TENANT).unwrap_err(), Refusal::Failed);
+    }
+
+    #[test]
+    fn a_header_with_crit_is_refused() {
+        let token = signed(
+            &json!({"alg": "RS256", "kid": "a", "crit": ["b64"], "b64": true}),
+            &claims(),
+        );
+        assert_eq!(token_kid(&token).unwrap_err(), Refusal::Failed);
+        assert_eq!(check(&token).unwrap_err(), Refusal::Failed);
+    }
+
+    #[test]
+    fn keys_not_for_signing_or_too_small_are_skipped() {
+        let key = public_key();
+        let n = key.n().to_be_bytes_trimmed_vartime();
+        let e = URL_SAFE_NO_PAD.encode(key.e().to_be_bytes_trimmed_vartime());
+        let entry =
+            |n: &[u8]| json!({"kty": "RSA", "kid": "a", "n": URL_SAFE_NO_PAD.encode(n), "e": e});
+        let with_use = |value: Value| {
+            let mut entry = entry(&n);
+            entry["use"] = value;
+            entry
+        };
+        assert!(rsa_key(&entry(&n)).is_some());
+        assert!(rsa_key(&with_use(json!("sig"))).is_some());
+        assert!(rsa_key(&with_use(json!("enc"))).is_none());
+        assert!(rsa_key(&with_use(json!(1))).is_none());
+
+        // An odd number of 2,040 bits is a well-formed public key, and too small.
+        let mut small = n[..255].to_vec();
+        small[0] |= 0x80;
+        small[254] |= 1;
+        assert!(rsa_key(&entry(&small)).is_none());
+        // Leading zeros do not make it bigger.
+        let mut padded = vec![0];
+        padded.extend_from_slice(&small);
+        assert!(rsa_key(&entry(&padded)).is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_keys_are_asked_for_once_a_gap_and_kept_while_microsoft_is_away() {
+        // The second set has no usable key, so that fetch and every later one fails.
+        let (bases, count) = keys_server(&[&["a"], &[]]).await;
+        let client = crate::graph::http_client().unwrap();
+        let keys = EntraKeys::with_timing(Duration::ZERO, REFETCH_GAP);
+        for _ in 0..4 {
+            assert_eq!(
+                keys.key(&client, &bases, TENANT, "a").await.unwrap(),
+                public_key()
+            );
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2, "once a minute");
+        assert_eq!(
+            keys.key(&client, &bases, TENANT, "c").await.unwrap_err(),
+            Refusal::Failed
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // Once the gap has passed it asks again, and still has the old keys.
+        let (bases, count) = keys_server(&[&["a"], &[]]).await;
+        let keys = EntraKeys::with_timing(Duration::ZERO, Duration::ZERO);
+        for _ in 0..3 {
+            assert!(keys.key(&client, &bases, TENANT, "a").await.is_ok());
+        }
+        assert!(keys.key(&client, &bases, TENANT, "c").await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
