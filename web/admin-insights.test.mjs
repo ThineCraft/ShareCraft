@@ -152,3 +152,10 @@ test('storageTile sums connected libraries for the Overview, or is left out', ()
   assert.deepEqual(storageTile({ sources: { total: 3, failing: 0, waiting: 0 } }), { href: '/storage.html', value: '3', detail: 'All in step' });
   assert.deepEqual(storageTile({ sources: { total: 3, failing: 1, waiting: 2 } }), { href: '/storage.html?show=attention', value: '3', detail: '1 not in step · 2 waiting' });
 });
+test('attentionItems: the Microsoft sign-in secret running out is named with its date', () => {
+  const items = attentionItems({ scanner: true, microsoft_signin_secret: { expires: '2027-01-31' } });
+  const item = items.find((entry) => entry.key === 'microsoft-signin-secret');
+  assert.equal(`${item.title} ${item.text}`, 'The Microsoft sign-in secret runs out on 2027-01-31. Make a new one in Entra and enter it on the Microsoft sign-in settings.');
+  assert.equal(item.href, '/sharing.html#microsoft-signin');
+  assert.equal(attentionItems({ scanner: true, microsoft_signin_secret: null }).some((entry) => entry.key === 'microsoft-signin-secret'), false);
+});

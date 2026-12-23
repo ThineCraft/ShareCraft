@@ -473,7 +473,8 @@ const OVERVIEW_TOP_SITES: usize = 5;
 /// bytes used, live or archived, as `{id, name, used, quota}`), `quarantine` (files held),
 /// `sharing` (`anyone_links`, `anyone_link_max_days`), `scanner` (whether one is set) and
 /// `sign_ins`: one row per day for the last fourteen days, oldest first, as `{day, sign_ins,
-/// failed, locked}`, and `sources`: `{total, failing, waiting}` for the connected libraries in live
+/// failed, locked}`, `microsoft_signin_secret` (`{expires}` while that secret has run out or
+/// does within 30 days, else null), and `sources`: `{total, failing, waiting}` for the connected libraries in live
 /// sites. Administrators only.
 pub(crate) async fn overview(
     State(state): State<AppState>,
@@ -556,6 +557,14 @@ pub(crate) async fn overview(
         })
         .collect();
 
+    // The Microsoft sign-in secret, when it has run out or soon will.
+    let microsoft_signin_secret = db
+        .microsoft_signin_settings()
+        .await
+        .map_err(unavailable)?
+        .and_then(|settings| super::microsoft_signin::expiring(&settings, today))
+        .map(|date| json!({ "expires": date.to_string() }));
+
     let count = |wanted: &str| sites.iter().filter(|site| site.state == wanted).count();
     let mut live: Vec<&SiteRow> = sites
         .iter()
@@ -606,6 +615,7 @@ pub(crate) async fn overview(
         "sign_ins": sign_ins,
         "sources": { "total": connected.len(), "failing": failing, "waiting": waiting },
         "secrets": secrets,
+        "microsoft_signin_secret": microsoft_signin_secret,
         "microsoft365_connections": tenants.len(),
     })))
 }

@@ -70,6 +70,16 @@ export function attentionItems(overview) {
       action: 'Renew it',
     });
   }
+  if (o.microsoft_signin_secret) {
+    items.push({
+      key: 'microsoft-signin-secret',
+      tone: 'warn',
+      title: `The Microsoft sign-in secret runs out on ${o.microsoft_signin_secret.expires}.`,
+      text: 'Make a new one in Entra and enter it on the Microsoft sign-in settings.',
+      href: '/sharing.html#microsoft-signin',
+      action: 'Renew it',
+    });
+  }
   const waitingSources = Number(o.sources?.waiting) || 0;
   if (waitingSources > 0) {
     items.push({

@@ -20,6 +20,7 @@ mod list_schema;
 mod list_structure;
 mod lists;
 mod looks;
+pub(crate) mod microsoft_signin;
 mod navigation;
 pub(crate) mod nodes;
 mod quarantine;
@@ -273,6 +274,11 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/settings/s3", get(settings::s3).put(settings::change_s3))
         .route("/s3/endpoints", get(settings::s3_names))
         .route("/sharepoint/libraries", get(sources::approved_names))
+        .route(
+            "/settings/microsoft-signin",
+            get(microsoft_signin::show).put(microsoft_signin::change),
+        )
+        .route("/auth/microsoft", get(microsoft_signin::offered))
         .route("/settings/microsoft365", get(settings::microsoft365))
         .route(
             "/settings/microsoft365/tenants/{id}",
@@ -974,6 +980,12 @@ pub(crate) enum ApiError {
     /// 422: Microsoft 365 did not accept the app's sign-in, or the address is not one it can use;
     /// the sentence says what to check.
     TenantSignInFailed(String),
+    /// 400: a Microsoft sign-in setting is not one that can be saved.
+    MicrosoftSigninInvalid,
+    /// 422: Microsoft sign-in cannot be turned on without a client secret.
+    MicrosoftSigninIncomplete,
+    /// 422: Microsoft has no signing keys for that tenant ID.
+    MicrosoftSigninCheckFailed,
     /// 409: an approved library uses the tenant.
     TenantInUse,
     /// 409: a tenant for that SharePoint address is recorded already.
@@ -1282,6 +1294,15 @@ impl ApiError {
             ApiError::TenantSignInFailed(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "tenant_sign_in_failed")
             }
+            ApiError::MicrosoftSigninInvalid => (StatusCode::BAD_REQUEST, "invalid_request"),
+            ApiError::MicrosoftSigninIncomplete => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "microsoft_signin_incomplete",
+            ),
+            ApiError::MicrosoftSigninCheckFailed => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "microsoft_signin_check_failed",
+            ),
             ApiError::TenantInUse => (StatusCode::CONFLICT, "tenant_in_use"),
             ApiError::TenantExists => (StatusCode::CONFLICT, "tenant_exists"),
             ApiError::LibraryNotFound(_) => (StatusCode::UNPROCESSABLE_ENTITY, "library_not_found"),
@@ -1868,6 +1889,14 @@ impl IntoResponse for ApiError {
                 json!({ "error": code, "message": message })
             }
             ApiError::LibraryNotFound(message) => json!({ "error": code, "message": message }),
+            ApiError::MicrosoftSigninIncomplete => json!({
+                "error": code,
+                "message": "Enter the client secret before turning Microsoft sign-in on.",
+            }),
+            ApiError::MicrosoftSigninCheckFailed => json!({
+                "error": code,
+                "message": "Microsoft does not know that tenant ID. Check it in the Entra admin centre.",
+            }),
             ApiError::SigninUnavailable => json!({
                 "error": code,
                 "message": "Signing in to Microsoft to set things up is not available here. Set it up by hand.",

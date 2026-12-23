@@ -120,6 +120,16 @@ impl Deployment {
         }
     }
 
+    /// The name of another cookie of this server: `__Host-{base}` in production mode, `base`
+    /// itself in development mode.
+    #[must_use]
+    pub fn named_cookie(&self, base: &'static str) -> String {
+        match self {
+            Deployment::Development => base.to_owned(),
+            Deployment::Production(_) => format!("__Host-{base}"),
+        }
+    }
+
     /// The attributes after the cookie's value, before `Max-Age`.
     #[must_use]
     pub fn cookie_attributes(&self) -> &'static str {
@@ -997,5 +1007,10 @@ mod tests {
             "https://share.example.com"
         );
         assert_eq!(production().cookie_name(), "__Host-sharecraft_session");
+        assert_eq!(d.named_cookie("sharecraft_ms"), "sharecraft_ms");
+        assert_eq!(
+            production().named_cookie("sharecraft_ms"),
+            "__Host-sharecraft_ms"
+        );
     }
 }

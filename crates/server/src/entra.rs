@@ -66,10 +66,10 @@ pub(crate) enum Refusal {
     Failed,
 }
 
-/// The issuer of the tenant's ID tokens: `{login}{tenant}/v2.0`. Empty, which no token matches,
-/// if the address cannot be built.
+/// The issuer of the tenant's ID tokens: `{login}{tenant}/v2.0`, the tenant in lower case as
+/// Microsoft writes it. Empty, which no token matches, if the address cannot be built.
 pub(crate) fn issuer(bases: &GraphBases, tenant: &str) -> String {
-    join(&bases.login, &[tenant, "v2.0"])
+    join(&bases.login, &[&tenant.to_ascii_lowercase(), "v2.0"])
         .map(String::from)
         .unwrap_or_default()
 }
@@ -567,6 +567,12 @@ mod tests {
         assert_eq!(
             expected().issuer,
             format!("https://login.microsoftonline.com/{TENANT}/v2.0")
+        );
+        // Microsoft's issuer is lower-case, however the tenant was written.
+        let bases = GraphBases::production().unwrap();
+        assert_eq!(
+            issuer(&bases, &TENANT.to_ascii_uppercase()),
+            expected().issuer
         );
         let identity = check(&token(&claims())).unwrap();
         assert_eq!(identity.tenant_id.to_string(), TENANT);

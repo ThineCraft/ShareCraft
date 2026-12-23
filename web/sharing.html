@@ -61,6 +61,42 @@
    <p id="regional-msg" role="alert" class="msg"></p>
   </form>
  </section>
+ <section id="microsoft-signin" aria-labelledby="microsoft-signin-heading" hidden>
+  <h2 id="microsoft-signin-heading">Microsoft sign-in</h2>
+  <p class="meta">People sign in with their work or school Microsoft account. Register ShareCraft as an app in Microsoft Entra, then enter its details here.</p>
+  <p class="meta">Add this as a Web redirect address of the app:</p>
+  <div class="cmd-row"><pre class="cmd" id="ms-redirect" tabindex="0"></pre><button type="button" class="plain" data-copy="ms-redirect" aria-label="Copy the redirect address">Copy</button></div>
+  <p class="meta">Create an app role with this value, and give it to the people who may use ShareCraft:</p>
+  <div class="cmd-row"><pre class="cmd" id="ms-role" tabindex="0"></pre><button type="button" class="plain" data-copy="ms-role" aria-label="Copy the app role value">Copy</button></div>
+  <form id="ms-form" class="stack" aria-labelledby="microsoft-signin-heading" autocomplete="off">
+   <label class="check"><input type="checkbox" id="ms-enabled" role="switch"> Sign in with Microsoft is on</label>
+   <div class="field">
+    <label for="ms-tenant">Directory (tenant) ID</label>
+    <input type="text" id="ms-tenant" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
+   </div>
+   <div class="field">
+    <label for="ms-client">Application (client) ID</label>
+    <input type="text" id="ms-client" autocomplete="off" spellcheck="false" placeholder="00000000-0000-0000-0000-000000000000">
+   </div>
+   <div class="field">
+    <label for="ms-secret">Client secret</label>
+    <input type="password" id="ms-secret" autocomplete="new-password" maxlength="512" aria-describedby="ms-secret-note">
+    <small id="ms-secret-note" class="meta"></small>
+   </div>
+   <div class="field">
+    <label for="ms-expires">Secret expires on</label>
+    <input type="date" id="ms-expires" aria-describedby="ms-expires-note">
+    <small id="ms-expires-note" class="meta">The date Entra shows for the secret. ShareCraft warns you 30 days before it.</small>
+   </div>
+   <div class="field">
+    <label for="ms-hours">Session length (hours, 1 to 720)</label>
+    <input type="text" id="ms-hours" inputmode="numeric" autocomplete="off">
+   </div>
+   <p class="meta" id="ms-outcome"></p>
+   <div><button type="submit">Save</button></div>
+   <p id="ms-msg" role="alert" class="msg" tabindex="-1"></p>
+  </form>
+ </section>
  </div>
  <div class="settings-panel" role="tabpanel" id="panel-safety" aria-labelledby="tab-safety" tabindex="0" hidden>
  <section id="files" aria-labelledby="files-heading" hidden>

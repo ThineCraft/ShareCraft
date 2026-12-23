@@ -16,6 +16,7 @@ export const ADMIN_SETTINGS = Object.freeze([
   { key: 'shares', label: 'File shares', section: 'Connected storage', href: '/sharing.html#shares', keywords: 'smb unc network folder windows server nas' },
   { key: 'logins', label: 'Logins for file servers', section: 'Connected storage', href: '/sharing.html#logins-heading', keywords: 'smb credentials password username share account' },
   { key: 'm365', label: 'Microsoft 365 and SharePoint', section: 'Connected storage', href: '/sharing.html#m365', keywords: 'sharepoint office onedrive microsoft graph tenant entra azure' },
+  { key: 'microsoft-signin', label: 'Microsoft sign-in (single sign-on)', section: 'Sharing settings', href: '/sharing.html#microsoft-signin', keywords: 'entra azure sso single sign-on work school account tenant' },
   { key: 'global-nav', label: 'Global navigation', section: 'Sharing settings', href: '/sharing.html#global', keywords: 'menu top bar links header navigation' },
   { key: 'add-person', label: 'Add a person', section: 'People', href: '/people.html', keywords: 'new user account invite create' },
   { key: 'disabled-people', label: 'Disabled accounts', section: 'People', href: '/people.html?show=disabled', keywords: 'blocked suspended users' },

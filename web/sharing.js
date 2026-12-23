@@ -260,6 +260,7 @@ if (!me.is_admin) {
     showMessage(error, messageFor(result.error));
   }
   await showRegional();
+  await showMicrosoftSignin();
   await showFiles();
   await showScanner();
   await showS3Storage();
@@ -830,6 +831,66 @@ async function showMicrosoft365() {
   resumeSignin();
   $('m365').hidden = false;
 }
+
+// ---- Microsoft sign-in (people signing in with their work or school account) ----
+
+/** Fills the section from the server's answer. The secret field is always emptied. */
+function drawMicrosoftSignin(answer) {
+  $('ms-enabled').checked = answer.enabled;
+  $('ms-tenant').value = answer.tenant_id ?? '';
+  $('ms-client').value = answer.client_id ?? '';
+  $('ms-secret').value = '';
+  $('ms-secret-note').textContent = answer.secret_saved ? 'Saved. Type a new one only to replace it.' : 'No secret is saved yet.';
+  $('ms-expires').value = answer.secret_expires ?? '';
+  $('ms-hours').value = String(answer.session_hours);
+  $('ms-redirect').textContent = answer.redirect_uri;
+  $('ms-role').textContent = answer.app_role;
+  const when = answer.last_outcome_at ? formatDate(answer.last_outcome_at) : '';
+  let outcome = 'Nobody has signed in with Microsoft yet.';
+  if (answer.last_outcome === 'ok') outcome = `Last Microsoft sign-in: succeeded, ${when}.`;
+  else if (answer.last_outcome) outcome = `Last Microsoft sign-in: refused (${answer.last_outcome}), ${when}.`;
+  $('ms-outcome').textContent = outcome;
+}
+
+async function showMicrosoftSignin() {
+  const result = await api('GET', '/settings/microsoft-signin');
+  $('microsoft-signin').hidden = false;
+  if (!result.ok) return noteIn('ms-msg', messageFor(result.error));
+  drawMicrosoftSignin(result.data);
+}
+
+$('microsoft-signin').addEventListener('click', copyBeside);
+
+$('ms-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  noteIn('ms-msg', '');
+  const fail = (text, field) => {
+    noteIn('ms-msg', text);
+    field.focus();
+  };
+  const tenant = $('ms-tenant').value.trim();
+  const client = $('ms-client').value.trim();
+  const secret = $('ms-secret').value;
+  const hours = Number($('ms-hours').value.trim());
+  const expires = expiryOf($('ms-expires').value);
+  if (!validClientId(tenant)) return fail('Enter the directory (tenant) ID, like 00000000-0000-0000-0000-000000000000.', $('ms-tenant'));
+  if (!validClientId(client)) return fail('Enter the application (client) ID, like 00000000-0000-0000-0000-000000000000.', $('ms-client'));
+  if (!Number.isInteger(hours) || hours < 1 || hours > 720) return fail('Enter a session length from 1 to 720 hours.', $('ms-hours'));
+  if (expires === null) return fail('Enter the day the secret expires as a date.', $('ms-expires'));
+  const body = { enabled: $('ms-enabled').checked, tenant_id: tenant, client_id: client, session_hours: hours };
+  if (secret !== '') body.client_secret = secret;
+  if (expires !== '') body.secret_expires = expires;
+  $('ms-secret').value = ''; // the secret is read once and never put back
+  const result = await api('PUT', '/settings/microsoft-signin', body);
+  delete body.client_secret;
+  if (!result.ok) {
+    const text = result.data?.message || messageFor(result.error);
+    noteIn('ms-msg', `${text}${secret !== '' ? ' Retype the client secret before trying again.' : ''}`);
+    return $('ms-msg').focus();
+  }
+  drawMicrosoftSignin(result.data);
+  noteIn('ms-msg', 'Saved.', true);
+});
 
 /** Puts the form back to adding a connection; the secret field is always emptied. */
 function resetTenantForm() {
@@ -1656,7 +1717,8 @@ async function makeCommand() {
 $('m365-command-make').addEventListener('click', makeCommand);
 $('m365-command-again').addEventListener('click', makeCommand);
 
-$('m365-command-panel').addEventListener('click', async (event) => {
+/** A Copy button beside a `pre.cmd`: copies it, or selects it when there is no clipboard. */
+async function copyBeside(event) {
   const button = event.target.closest('button[data-copy]');
   if (!button) return;
   const source = $(button.dataset.copy);
@@ -1674,7 +1736,9 @@ $('m365-command-panel').addEventListener('click', async (event) => {
     selection?.removeAllRanges();
     selection?.addRange(range);
   }
-});
+}
+
+$('m365-command-panel').addEventListener('click', copyBeside);
 
 $('m365-grant-start').addEventListener('click', async () => {
   if (!m365Grant || !m365Answer) return;

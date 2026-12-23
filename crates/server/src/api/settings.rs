@@ -1522,7 +1522,7 @@ pub(crate) async fn microsoft365(
     Ok(Json(microsoft365_out(&state).await?))
 }
 
-fn parse_expiry(text: Option<&str>) -> Result<Option<Date>, ApiError> {
+pub(super) fn parse_expiry(text: Option<&str>) -> Result<Option<Date>, ApiError> {
     match text.map(str::trim) {
         None | Some("") => Ok(None),
         Some(text) => Date::parse(text, &time::format_description::well_known::Iso8601::DATE)

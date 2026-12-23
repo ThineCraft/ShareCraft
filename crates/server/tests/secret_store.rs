@@ -59,3 +59,16 @@ async fn an_unknown_id_is_none() {
     let id = SecretId(uuid::Uuid::new_v4());
     assert!(matches!(store.get(&db.db, id, b"ctx").await, Ok(None)));
 }
+
+#[tokio::test]
+async fn seal_local_opens_only_for_its_context() {
+    let (store, _db, _dir) = store().await;
+    let sealed = store.seal_local(b"verifier", b"ctx:one").unwrap();
+    assert!(!sealed.ciphertext.windows(8).any(|w| w == b"verifier"));
+    let opened = store.open_local(&sealed, b"ctx:one").unwrap();
+    assert_eq!(opened, b"verifier");
+    assert!(matches!(
+        store.open_local(&sealed, b"ctx:two"),
+        Err(SecretError::WrongKey)
+    ));
+}

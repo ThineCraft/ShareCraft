@@ -137,20 +137,41 @@ impl SecretStore {
         Ok(id)
     }
 
+    /// Seals `plain` for `context` under the key file, never with the provider: for rows that
+    /// live only a few minutes, which the caller keeps itself.
+    ///
+    /// # Errors
+    /// `Failed` when it could not be sealed.
+    pub fn seal_local(&self, plain: &[u8], context: &[u8]) -> Result<SealedRow, SecretError> {
+        let sealed = self.sealer.seal(plain, context)?;
+        Ok(SealedRow {
+            key_id: sealed.key_id,
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext,
+        })
+    }
+
+    /// Opens what [`SecretStore::seal_local`] sealed for `context`.
+    ///
+    /// # Errors
+    /// `WrongKey` or `Corrupt` when it does not open.
+    pub fn open_local(&self, sealed: &SealedRow, context: &[u8]) -> Result<Vec<u8>, SecretError> {
+        let sealed = Sealed {
+            key_id: sealed.key_id,
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext.clone(),
+        };
+        self.sealer.unseal(&sealed, context)
+    }
+
     async fn put_local(
         &self,
         db: &Db,
         plain: &[u8],
         context: &[u8],
     ) -> Result<SecretId, SecretError> {
-        let sealed = self.sealer.seal(plain, context)?;
-        db.put_secret(&SealedRow {
-            key_id: sealed.key_id,
-            nonce: sealed.nonce,
-            ciphertext: sealed.ciphertext,
-        })
-        .await
-        .map_err(|e| {
+        let sealed = self.seal_local(plain, context)?;
+        db.put_secret(&sealed).await.map_err(|e| {
             eprintln!("sharecraft-server: a sealed secret could not be stored: {e}");
             unavailable()
         })
