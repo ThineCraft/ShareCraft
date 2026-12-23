@@ -28,6 +28,7 @@ mod list_shown;
 mod list_tables;
 mod list_views;
 mod live;
+mod microsoft;
 mod navigation;
 pub mod policies;
 mod quotas;
@@ -55,7 +56,7 @@ mod uploads;
 pub use ::revisions::BlobRef;
 pub use accounts::{
     AccountError, NewUser, SESSION_LIFETIME, Session, SessionToken, SignInError, SignInFailure,
-    SignedOut, User,
+    SignInMethod, SignedOut, User,
 };
 pub use adoption::{Adoption, Unplaced};
 pub use bin::{BIN_DAYS, BinCursor, BinEntry, BinStage, BinState};
@@ -115,6 +116,7 @@ pub use live::{
     LiveReturnTombstoneRow, LiveSessionDataRow, LiveSessionRow, LiveSwept,
     MAX_UNVERIFIED_CHECKPOINTS, NewLiveCancel, NewLiveChange, NewLiveCheckpoint,
 };
+pub use microsoft::{MicrosoftSigninSettings, PendingMicrosoftSignin};
 pub use navigation::{NavViewer, ResolvedItem, ResolvedTarget, SitesMirror};
 pub use policies::{
     BLOCKED_FILE_TYPES, FileType, OrgPolicy, PolicyError, check_name, check_size,

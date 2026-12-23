@@ -127,6 +127,23 @@ impl fmt::Debug for SessionToken {
     }
 }
 
+/// How a session was signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInMethod {
+    Password,
+    Microsoft,
+}
+
+impl SignInMethod {
+    /// The value the `sessions` table stores.
+    fn as_str(self) -> &'static str {
+        match self {
+            SignInMethod::Password => "password",
+            SignInMethod::Microsoft => "microsoft",
+        }
+    }
+}
+
 /// A live sign-in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
@@ -761,15 +778,21 @@ impl Db {
             return Err(SignInFailure::invalid(None));
         };
         let user = user_from_row(&row)?;
-        let hash: String = row.try_get("password_hash")?;
-        let matches = if too_long {
-            verify_password("", dummy).await?;
-            false
-        } else {
-            verify_password(password, hash).await?
+        let hash: Option<String> = row.try_get("password_hash")?;
+        let has_password = hash.is_some();
+        // An account without a password costs the same as a wrong password, and never matches,
+        // whatever the dummy hash says.
+        let matches = match hash {
+            Some(hash) if !too_long => verify_password(password, hash).await?,
+            _ => {
+                verify_password(if too_long { "" } else { password }, dummy).await?;
+                false
+            }
         };
         if !matches || user.disabled {
-            let reason = if matches {
+            let reason = if !has_password {
+                "no_password"
+            } else if matches {
                 "disabled"
             } else {
                 "wrong_password"
@@ -784,28 +807,53 @@ impl Db {
             })));
         }
 
+        // The account may have been disabled while the password was being checked.
+        match self
+            .start_session(user.id, SESSION_LIFETIME, SignInMethod::Password)
+            .await?
+        {
+            Some(signed_in) => Ok(signed_in),
+            None => Err(SignInFailure::invalid(None)),
+        }
+    }
+
+    /// Starts a session lasting `lifetime` for an account that has just proved itself by
+    /// `method`, and records `session.started`. `None` if the account is disabled or gone.
+    pub async fn start_session(
+        &self,
+        user: UserId,
+        lifetime: Duration,
+        method: SignInMethod,
+    ) -> Result<Option<(Session, SessionToken)>, DbError> {
         let token = SessionToken::generate()
             .map_err(|e| DbError::new(format!("no randomness for a session token: {e}")))?;
         let id = SessionId(Uuid::new_v4());
-        let wanted_expiry = OffsetDateTime::now_utc() + SESSION_LIFETIME;
+        let wanted_expiry = OffsetDateTime::now_utc() + lifetime;
         let mut tx = self.pool().begin().await?;
-        // The account may have been disabled while the password was being checked. Sharing its
-        // row lock makes a concurrent disable either finish first (no row is inserted) or wait
-        // and then end this session too.
-        let expires_at: Option<OffsetDateTime> = sqlx::query_scalar(
-            "insert into sessions (id, token_hash, user_id, expires_at) \
-             select $1::uuid, $2::bytea, u.id, $4::timestamptz from users u where u.id = $3 and u.disabled_at is null \
-             for share of u returning expires_at",
+        // Sharing the account's row lock makes a concurrent disable either finish first (no
+        // row is inserted) or wait and then end this session too.
+        let sql = format!(
+            "select {USER_COLUMNS} from users where id = $1 and disabled_at is null for share"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(user.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let user = user_from_row(&row)?;
+        let expires_at: OffsetDateTime = sqlx::query_scalar(
+            "insert into sessions (id, token_hash, user_id, expires_at, signed_in_with) \
+             values ($1, $2, $3, $4, $5) returning expires_at",
         )
         .bind(id.0)
         .bind(token.digest())
         .bind(user.id.0)
         .bind(wanted_expiry)
-        .fetch_optional(&mut *tx)
+        .bind(method.as_str())
+        .fetch_one(&mut *tx)
         .await?;
-        let Some(expires_at) = expires_at else {
-            return Err(SignInFailure::invalid(None));
-        };
         record(
             &mut tx,
             NewEvent {
@@ -819,14 +867,24 @@ impl Db {
         )
         .await?;
         tx.commit().await?;
-        Ok((
+        Ok(Some((
             Session {
                 id,
                 user,
                 expires_at,
             },
             token,
-        ))
+        )))
+    }
+
+    /// Whether the account has a password; `false` for no such account.
+    pub async fn has_password(&self, user: UserId) -> Result<bool, DbError> {
+        let has: Option<bool> =
+            sqlx::query_scalar("select password_hash is not null from users where id = $1")
+                .bind(user.0)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(has.unwrap_or(false))
     }
 
     /// The live session for this token; `None` if unknown, ended or expired, or if the account
