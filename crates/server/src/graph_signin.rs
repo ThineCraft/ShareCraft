@@ -426,7 +426,7 @@ impl Drop for AdminTokens {
 // ---- the browser sign-in -----------------------------------------------------------------------
 
 /// 32 random bytes as base64url without padding, or `None` when the system has no randomness.
-fn random_text() -> Option<String> {
+pub(crate) fn random_text() -> Option<String> {
     let mut bytes = [0u8; RANDOM_BYTES];
     getrandom::fill(&mut bytes).ok()?;
     let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
@@ -435,7 +435,7 @@ fn random_text() -> Option<String> {
 }
 
 /// The SHA-256 of `text`, as base64url without padding.
-fn s256(text: &str) -> String {
+pub(crate) fn s256(text: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
 }
 
@@ -703,7 +703,7 @@ async fn exchange(
 
 /// The body of an answer in one buffer this module owns, at most [`MAX_BODY`] bytes. The
 /// buffer is made at full size first, so growing it leaves no unwiped copy behind.
-async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, SigninFailure> {
+pub(crate) async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, SigninFailure> {
     let mut body = Vec::with_capacity(MAX_BODY);
     loop {
         match response.chunk().await {
@@ -724,14 +724,14 @@ async fn read_body(mut response: reqwest::Response) -> Result<Vec<u8>, SigninFai
 }
 
 /// `body` as JSON, wiped once it is parsed.
-fn parse_body(mut body: Vec<u8>) -> Option<Value> {
+pub(crate) fn parse_body(mut body: Vec<u8>) -> Option<Value> {
     let value = serde_json::from_slice(&body).ok();
     wipe_bytes(&mut body);
     value
 }
 
 /// The numeric `error_codes` of a refusal.
-fn error_codes(value: &Value) -> Vec<u64> {
+pub(crate) fn error_codes(value: &Value) -> Vec<u64> {
     value
         .get("error_codes")
         .and_then(Value::as_array)

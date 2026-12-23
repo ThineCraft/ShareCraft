@@ -18,6 +18,9 @@ pub mod config;
 pub mod deployment;
 pub mod disk;
 pub mod editors;
+// Used by the Microsoft sign-in routes, which come next.
+#[allow(dead_code)]
+mod entra;
 mod events;
 pub mod external;
 pub mod fast_check;
@@ -194,6 +197,8 @@ struct Shared {
     graphs: graph::Graphs,
     /// The administrator sign-ins waiting for Microsoft to send the browser back.
     pending_signins: graph_signin::PendingSignins,
+    /// Microsoft's signing keys, for checking ID tokens.
+    entra_keys: entra::EntraKeys,
     /// The sync worker's wakes, turns and back-off.
     sources: source_sync::Sources,
     /// The per-library event hub that live library pages watch.
@@ -277,6 +282,7 @@ impl AppState {
                 s3: Arc::new(s3),
                 graphs,
                 pending_signins: graph_signin::PendingSignins::default(),
+                entra_keys: entra::EntraKeys::default(),
                 sources: source_sync::Sources::default(),
                 library_events,
                 writes: source_write::SourceWrites::default(),
@@ -354,6 +360,12 @@ impl AppState {
     /// The administrator sign-ins waiting for Microsoft to send the browser back (D118).
     pub(crate) fn pending_signins(&self) -> &graph_signin::PendingSignins {
         &self.shared.pending_signins
+    }
+
+    /// Microsoft's signing keys, for checking ID tokens.
+    #[allow(dead_code)]
+    pub(crate) fn entra_keys(&self) -> &entra::EntraKeys {
+        &self.shared.entra_keys
     }
 
     /// The settings the server runs with.

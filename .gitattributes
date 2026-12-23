@@ -9,3 +9,6 @@ crates/server/tests/fixtures/images/** binary
 # The Windows scripts run on Windows only: cmd needs CRLF, and PowerShell reads either.
 packaging/windows/**/*.cmd text eol=crlf
 packaging/windows/**/*.ps1 text eol=crlf
+
+# The made-up signing key of the sign-in tests stays byte for byte.
+crates/server/tests/data/*.pem text eol=lf
