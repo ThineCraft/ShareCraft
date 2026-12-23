@@ -11,6 +11,7 @@
 use collab_core::ids::UserId;
 use records::test_support::TestDb;
 use records::{
+    AccountError, AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError,
     MicrosoftSigninSettings, NewUser, PendingMicrosoftSignin, SESSION_LIFETIME, SealedRow,
     SecretId, SignInError, SignInMethod,
 };
@@ -224,6 +225,14 @@ async fn settings_row_round_trips_and_reports_the_replaced_secret() {
     .await
     .unwrap();
     assert_eq!(details.len(), 3);
+    let changed: Vec<bool> = details
+        .iter()
+        .map(|detail| {
+            let detail: serde_json::Value = serde_json::from_str(detail).unwrap();
+            detail["secret_changed"].as_bool().unwrap()
+        })
+        .collect();
+    assert_eq!(changed, [true, false, true]);
     for detail in details {
         assert!(!detail.contains(&first.0.to_string()), "{detail}");
         assert!(!detail.contains(&second.0.to_string()), "{detail}");
@@ -317,4 +326,407 @@ async fn pending_sign_ins_are_capped_at_1000() {
         .await
         .unwrap();
     assert!(last.is_some());
+}
+
+#[tokio::test]
+async fn a_lifetime_past_the_end_of_time_is_an_error() {
+    let test = TestDb::create().await;
+    let ann = user(&test, "ann@x.test", false).await;
+    let started = test
+        .db
+        .start_session(ann, Duration::MAX, SignInMethod::Microsoft)
+        .await;
+    assert!(started.is_err());
+}
+
+#[tokio::test]
+async fn keeping_a_sign_in_drops_the_expired_ones() {
+    let test = TestDb::create().await;
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from microsoft_signins")
+            .fetch_one(test.db.test_pool())
+            .await
+            .unwrap()
+    };
+    test.db
+        .put_microsoft_signin(&pending(1, in_seconds(-1)))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 1);
+    test.db
+        .put_microsoft_signin(&pending(2, in_seconds(600)))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 1);
+}
+const HOURS: Duration = Duration::hours(12);
+
+fn person(email: &str) -> EntraIdentity {
+    EntraIdentity {
+        tenant_id: Uuid::from_u128(1),
+        object_id: Uuid::new_v4(),
+        email: email.to_owned(),
+        name: "Ann Example".to_owned(),
+    }
+}
+
+async fn enter(test: &TestDb, who: &EntraIdentity) -> (UserId, AccountOutcome) {
+    let (session, _, outcome) = test.db.sign_in_microsoft(who, HOURS).await.unwrap();
+    (session.user.id, outcome)
+}
+
+async fn refused(test: &TestDb, who: &EntraIdentity) -> MicrosoftSignInError {
+    test.db.sign_in_microsoft(who, HOURS).await.unwrap_err()
+}
+
+async fn number(test: &TestDb, table: &'static str) -> i64 {
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap()
+}
+
+/// The actor and detail of every event of this kind, oldest first.
+async fn events(test: &TestDb, kind: &str) -> Vec<(Option<Uuid>, serde_json::Value)> {
+    let rows: Vec<(Option<Uuid>, String)> =
+        sqlx::query_as("select actor, detail::text from events where kind = $1 order by id")
+            .bind(kind)
+            .fetch_all(test.db.test_pool())
+            .await
+            .unwrap();
+    rows.into_iter()
+        .map(|(actor, detail)| (actor, serde_json::from_str(&detail).unwrap()))
+        .collect()
+}
+
+#[tokio::test]
+async fn first_sign_in_creates_an_account_without_a_password() {
+    let test = TestDb::create().await;
+    let mut who = person(" New@X.Test ");
+    who.name = "é".repeat(61);
+    let (session, token, outcome) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    assert_eq!(outcome, AccountOutcome::Created);
+    assert_eq!(session.user.email, "New@X.Test");
+    assert_eq!(session.user.name, "é".repeat(60));
+    assert!(!session.user.is_admin);
+    assert!(about(session.expires_at, HOURS), "{session:?}");
+    let id = session.user.id;
+    assert!(!test.db.has_password(id).await.unwrap());
+    assert_eq!(test.db.session(&token).await.unwrap(), Some(session));
+    assert_eq!(signed_in_with(&test, id).await, "microsoft");
+
+    let created = events(&test, "user.created").await;
+    assert_eq!(
+        created,
+        [(
+            None,
+            serde_json::json!({ "is_admin": false, "via": "microsoft" })
+        )]
+    );
+    let signed_in = events(&test, "sign_in.microsoft").await;
+    assert_eq!(
+        signed_in,
+        [(Some(id.0), serde_json::json!({ "account": "created" }))]
+    );
+    assert_eq!(
+        test.db.microsoft_links().await.unwrap().get(&id),
+        Some(&MicrosoftLink::Linked)
+    );
+}
+
+#[tokio::test]
+async fn a_name_an_account_may_not_have_is_cleaned() {
+    let test = TestDb::create().await;
+    let mut who = person("a@x.test");
+    who.name = " <Ann>\u{7} ".to_owned();
+    let (session, _, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    assert_eq!(session.user.name, "Ann");
+    let mut who = person("b@x.test");
+    who.name = "  ".to_owned();
+    let (session, _, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    assert_eq!(session.user.name, "b@x.test");
+}
+
+#[tokio::test]
+async fn an_address_that_is_not_one_makes_no_account() {
+    let test = TestDb::create().await;
+    for email in ["", "ann", "a b@x.test", "a\0@x.test"] {
+        let error = refused(&test, &person(email)).await;
+        assert_eq!(error, MicrosoftSignInError::InvalidEmail, "{email:?}");
+    }
+    assert_eq!(number(&test, "users").await, 0);
+    // A linked account keeps its address.
+    let mut who = person("ann@x.test");
+    let (id, _) = enter(&test, &who).await;
+    who.email = "not an address".to_owned();
+    assert_eq!(enter(&test, &who).await, (id, AccountOutcome::Existing));
+    assert_eq!(test.db.user(id).await.unwrap().unwrap().email, "ann@x.test");
+}
+
+#[tokio::test]
+async fn second_sign_in_finds_the_same_account_by_object_id() {
+    let test = TestDb::create().await;
+    let mut who = person("ann@x.test");
+    let (id, _) = enter(&test, &who).await;
+    assert_eq!(enter(&test, &who).await, (id, AccountOutcome::Existing));
+    assert!(
+        events(&test, "account.microsoft_details_changed")
+            .await
+            .is_empty()
+    );
+
+    who.email = "ann.married@x.test".to_owned();
+    who.name = "Ann Married".to_owned();
+    assert_eq!(enter(&test, &who).await, (id, AccountOutcome::Existing));
+    let user = test.db.user(id).await.unwrap().unwrap();
+    assert_eq!(user.email, "ann.married@x.test");
+    assert_eq!(user.name, "Ann Married");
+    assert_eq!(number(&test, "users").await, 1);
+    assert_eq!(
+        events(&test, "account.microsoft_details_changed").await,
+        [(
+            Some(id.0),
+            serde_json::json!({ "changed": ["name", "email"] })
+        )]
+    );
+    let stamped: bool = sqlx::query_scalar(
+        "select last_sign_in_at > linked_at from entra_links where user_id = $1",
+    )
+    .bind(id.0)
+    .fetch_one(test.db.test_pool())
+    .await
+    .unwrap();
+    assert!(stamped);
+}
+
+#[tokio::test]
+async fn email_of_another_account_is_not_taken() {
+    let test = TestDb::create().await;
+    user(&test, "root@x.test", true).await;
+    let mut who = person("ann@x.test");
+    let (id, _) = enter(&test, &who).await;
+    who.email = "ROOT@x.test".to_owned();
+    assert_eq!(enter(&test, &who).await, (id, AccountOutcome::Existing));
+    assert_eq!(test.db.user(id).await.unwrap().unwrap().email, "ann@x.test");
+    assert_eq!(
+        events(&test, "account.microsoft_details_changed").await,
+        [(Some(id.0), serde_json::json!({ "email_kept": true }))]
+    );
+}
+
+#[tokio::test]
+async fn existing_email_is_refused_until_marked() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let ann = user(&test, "ann@x.test", false).await;
+    let who = person("ann@x.test");
+    assert_eq!(
+        refused(&test, &who).await,
+        MicrosoftSignInError::AccountExists
+    );
+    assert_eq!(number(&test, "sessions").await, 0);
+    assert_eq!(number(&test, "entra_links").await, 0);
+
+    test.db
+        .set_microsoft_connect_next(root, ann, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        test.db.microsoft_links().await.unwrap().get(&ann),
+        Some(&MicrosoftLink::ConnectNext)
+    );
+    assert_eq!(enter(&test, &who).await, (ann, AccountOutcome::Linked));
+    assert!(test.db.has_password(ann).await.unwrap());
+    assert_eq!(
+        test.db.microsoft_links().await.unwrap(),
+        [(ann, MicrosoftLink::Linked)].into()
+    );
+    let marked: bool = sqlx::query_scalar("select microsoft_connect_next from users where id = $1")
+        .bind(ann.0)
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+    assert!(!marked);
+    assert_eq!(
+        events(&test, "account.microsoft_linked").await,
+        [(Some(ann.0), serde_json::json!({ "by": "connect_next" }))]
+    );
+    assert_eq!(
+        events(&test, "account.microsoft_connect_next").await,
+        [(Some(root.0), serde_json::json!({ "on": true }))]
+    );
+
+    // A second identity with the same email is not let into a linked account, marked or not.
+    test.db
+        .set_microsoft_connect_next(root, ann, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        refused(&test, &person("ann@x.test")).await,
+        MicrosoftSignInError::AccountExists
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawn_mark_links_nothing() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let ann = user(&test, "ann@x.test", false).await;
+    for on in [true, false] {
+        test.db
+            .set_microsoft_connect_next(root, ann, on)
+            .await
+            .unwrap();
+    }
+    assert!(test.db.microsoft_links().await.unwrap().is_empty());
+    assert_eq!(
+        refused(&test, &person("ann@x.test")).await,
+        MicrosoftSignInError::AccountExists
+    );
+}
+
+#[tokio::test]
+async fn email_match_ignores_case_and_spaces() {
+    let test = TestDb::create().await;
+    user(&test, "ann@x.test", false).await;
+    assert_eq!(
+        refused(&test, &person(" Ann@X.Test ")).await,
+        MicrosoftSignInError::AccountExists
+    );
+    assert_eq!(number(&test, "users").await, 1);
+}
+
+#[tokio::test]
+async fn disabled_account_is_refused() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let who = person("ann@x.test");
+    let (linked, _) = enter(&test, &who).await;
+    let marked = user(&test, "bob@x.test", false).await;
+    test.db
+        .set_microsoft_connect_next(root, marked, true)
+        .await
+        .unwrap();
+    for id in [linked, marked] {
+        test.db.set_disabled(root, id, true).await.unwrap();
+    }
+    let sessions = number(&test, "sessions").await;
+    assert_eq!(refused(&test, &who).await, MicrosoftSignInError::Disabled);
+    assert_eq!(
+        refused(&test, &person("bob@x.test")).await,
+        MicrosoftSignInError::Disabled
+    );
+    assert_eq!(number(&test, "sessions").await, sessions);
+    assert_eq!(number(&test, "entra_links").await, 1);
+}
+
+#[tokio::test]
+async fn another_tenant_same_object_id_is_another_person() {
+    let test = TestDb::create().await;
+    let first = person("ann@x.test");
+    let (ann, _) = enter(&test, &first).await;
+    let second = EntraIdentity {
+        tenant_id: Uuid::from_u128(2),
+        email: "other@y.test".to_owned(),
+        ..first
+    };
+    let (other, outcome) = enter(&test, &second).await;
+    assert_eq!(outcome, AccountOutcome::Created);
+    assert_ne!(ann, other);
+    assert_eq!(number(&test, "users").await, 2);
+}
+
+#[tokio::test]
+async fn removing_the_link_ends_microsoft_sessions_only() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let ann = user(&test, "ann@x.test", false).await;
+    // A mark left on a linked account must not undo the removal.
+    test.db
+        .set_microsoft_connect_next(root, ann, true)
+        .await
+        .unwrap();
+    let who = person("ann@x.test");
+    let (_, microsoft, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    let (_, password) = test.db.sign_in("ann@x.test", PASSWORD).await.unwrap();
+    test.db
+        .set_microsoft_connect_next(root, ann, true)
+        .await
+        .unwrap();
+
+    assert!(test.db.remove_microsoft_link(root, ann).await.unwrap());
+    assert_eq!(test.db.session(&microsoft).await.unwrap(), None);
+    assert!(test.db.session(&password).await.unwrap().is_some());
+    assert!(test.db.microsoft_links().await.unwrap().is_empty());
+    assert_eq!(
+        events(&test, "account.microsoft_unlinked").await,
+        [(Some(root.0), serde_json::json!({ "sessions_ended": 1 }))]
+    );
+    assert_eq!(
+        refused(&test, &who).await,
+        MicrosoftSignInError::AccountExists
+    );
+
+    assert!(!test.db.remove_microsoft_link(root, ann).await.unwrap());
+    assert_eq!(events(&test, "account.microsoft_unlinked").await.len(), 1);
+}
+
+#[tokio::test]
+async fn only_administrators_may_mark_or_unlink() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let gone = user(&test, "gone@x.test", true).await;
+    let ann = user(&test, "ann@x.test", false).await;
+    test.db.set_disabled(root, gone, true).await.unwrap();
+    for actor in [ann, gone] {
+        assert_eq!(
+            test.db.set_microsoft_connect_next(actor, ann, true).await,
+            Err(AccountError::Forbidden)
+        );
+        assert_eq!(
+            test.db.remove_microsoft_link(actor, ann).await,
+            Err(AccountError::Forbidden)
+        );
+    }
+    let nobody = UserId(Uuid::new_v4());
+    assert_eq!(
+        test.db.set_microsoft_connect_next(root, nobody, true).await,
+        Err(AccountError::NotFound)
+    );
+    assert_eq!(
+        test.db.remove_microsoft_link(root, nobody).await,
+        Err(AccountError::NotFound)
+    );
+    assert!(
+        events(&test, "account.microsoft_connect_next")
+            .await
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn sign_ins_of_one_person_at_once_make_one_account() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    for round in 0..10 {
+        let email = format!("p{round}@x.test");
+        // Half the rounds create the account, half link a marked one.
+        if round % 2 == 1 {
+            let id = user(&test, &email, false).await;
+            test.db
+                .set_microsoft_connect_next(root, id, true)
+                .await
+                .unwrap();
+        }
+        let who = person(&email);
+        let (a, b, c) = tokio::join!(
+            test.db.sign_in_microsoft(&who, HOURS),
+            test.db.sign_in_microsoft(&who, HOURS),
+            test.db.sign_in_microsoft(&who, HOURS),
+        );
+        let ids = [a, b, c].map(|signed_in| signed_in.unwrap().0.user.id);
+        assert!(ids.iter().all(|id| *id == ids[0]), "round {round}: {ids:?}");
+    }
+    assert_eq!(number(&test, "users").await, 11);
+    assert_eq!(number(&test, "entra_links").await, 10);
 }

@@ -22,10 +22,10 @@ use crate::{Db, DbError};
 pub const SESSION_LIFETIME: Duration = Duration::days(30);
 
 const MAX_EMAIL_CHARS: usize = 254;
-const MAX_NAME_CHARS: usize = 60;
+pub(crate) const MAX_NAME_CHARS: usize = 60;
 const MIN_PASSWORD_CHARS: usize = 10;
 const MAX_PASSWORD_CHARS: usize = 256;
-const UNIQUE_VIOLATION: &str = "23505";
+pub(crate) const UNIQUE_VIOLATION: &str = "23505";
 const USER_COLUMNS: &str = "id, email, name, is_admin, (disabled_at is not null) as disabled";
 
 /// An account, without its password.
@@ -229,7 +229,7 @@ impl From<sqlx::Error> for SignInFailure {
     }
 }
 
-fn validate_email(email: &str) -> Result<&str, AccountError> {
+pub(crate) fn validate_email(email: &str) -> Result<&str, AccountError> {
     let email = email.trim();
     let bad_char = |c: char| c.is_whitespace() || c.is_control();
     let well_formed = email.chars().count() <= MAX_EMAIL_CHARS
@@ -344,6 +344,64 @@ fn session_from_row(row: &PgRow) -> Result<Session, DbError> {
     })
 }
 
+/// [`Db::start_session`] inside the caller's transaction, on `conn`.
+pub(crate) async fn start_session_on(
+    conn: &mut PgConnection,
+    user: UserId,
+    lifetime: Duration,
+    method: SignInMethod,
+) -> Result<Option<(Session, SessionToken)>, DbError> {
+    let token = SessionToken::generate()
+        .map_err(|e| DbError::new(format!("no randomness for a session token: {e}")))?;
+    let id = SessionId(Uuid::new_v4());
+    let wanted_expiry = OffsetDateTime::now_utc()
+        .checked_add(lifetime)
+        .ok_or_else(|| DbError::new("the session would end past the last date there is"))?;
+    // Sharing the account's row lock makes a concurrent disable either finish first (no
+    // row is inserted) or wait and then end this session too.
+    let sql =
+        format!("select {USER_COLUMNS} from users where id = $1 and disabled_at is null for share");
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(user.0)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let user = user_from_row(&row)?;
+    let expires_at: OffsetDateTime = sqlx::query_scalar(
+        "insert into sessions (id, token_hash, user_id, expires_at, signed_in_with) \
+         values ($1, $2, $3, $4, $5) returning expires_at",
+    )
+    .bind(id.0)
+    .bind(token.digest())
+    .bind(user.id.0)
+    .bind(wanted_expiry)
+    .bind(method.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    record(
+        &mut *conn,
+        NewEvent {
+            kind: "session.started",
+            actor: Some(user.id),
+            subject: Some(user.id),
+            document: None,
+            node: None,
+            detail: json!({ "session": id }),
+        },
+    )
+    .await?;
+    Ok(Some((
+        Session {
+            id,
+            user,
+            expires_at,
+        },
+        token,
+    )))
+}
+
 /// What signing an account out everywhere ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedOut {
@@ -353,7 +411,6 @@ pub struct SignedOut {
     pub keys: Vec<Uuid>,
 }
 
-/// Fails with `Forbidden` unless `actor` is an enabled administrator.
 /// Ends every open session of `id` on `conn`, answering their ids.
 async fn end_sessions(conn: &mut PgConnection, id: UserId) -> Result<Vec<SessionId>, sqlx::Error> {
     let ended: Vec<Uuid> = sqlx::query_scalar(
@@ -396,7 +453,11 @@ async fn remove_device_keys(
     }
     Ok(removed.into_iter().map(|(key, _)| key).collect())
 }
-async fn require_admin(conn: &mut PgConnection, actor: UserId) -> Result<(), AccountError> {
+/// Fails with `Forbidden` unless `actor` is an enabled administrator.
+pub(crate) async fn require_admin(
+    conn: &mut PgConnection,
+    actor: UserId,
+) -> Result<(), AccountError> {
     let allowed: Option<bool> =
         sqlx::query_scalar("select is_admin and disabled_at is null from users where id = $1")
             .bind(actor.0)
@@ -825,56 +886,10 @@ impl Db {
         lifetime: Duration,
         method: SignInMethod,
     ) -> Result<Option<(Session, SessionToken)>, DbError> {
-        let token = SessionToken::generate()
-            .map_err(|e| DbError::new(format!("no randomness for a session token: {e}")))?;
-        let id = SessionId(Uuid::new_v4());
-        let wanted_expiry = OffsetDateTime::now_utc() + lifetime;
         let mut tx = self.pool().begin().await?;
-        // Sharing the account's row lock makes a concurrent disable either finish first (no
-        // row is inserted) or wait and then end this session too.
-        let sql = format!(
-            "select {USER_COLUMNS} from users where id = $1 and disabled_at is null for share"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(user.0)
-            .fetch_optional(&mut *tx)
-            .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let user = user_from_row(&row)?;
-        let expires_at: OffsetDateTime = sqlx::query_scalar(
-            "insert into sessions (id, token_hash, user_id, expires_at, signed_in_with) \
-             values ($1, $2, $3, $4, $5) returning expires_at",
-        )
-        .bind(id.0)
-        .bind(token.digest())
-        .bind(user.id.0)
-        .bind(wanted_expiry)
-        .bind(method.as_str())
-        .fetch_one(&mut *tx)
-        .await?;
-        record(
-            &mut tx,
-            NewEvent {
-                kind: "session.started",
-                actor: Some(user.id),
-                subject: Some(user.id),
-                document: None,
-                node: None,
-                detail: json!({ "session": id }),
-            },
-        )
-        .await?;
+        let started = start_session_on(&mut tx, user, lifetime, method).await?;
         tx.commit().await?;
-        Ok(Some((
-            Session {
-                id,
-                user,
-                expires_at,
-            },
-            token,
-        )))
+        Ok(started)
     }
 
     /// Whether the account has a password; `false` for no such account.

@@ -116,7 +116,10 @@ pub use live::{
     LiveReturnTombstoneRow, LiveSessionDataRow, LiveSessionRow, LiveSwept,
     MAX_UNVERIFIED_CHECKPOINTS, NewLiveCancel, NewLiveChange, NewLiveCheckpoint,
 };
-pub use microsoft::{MicrosoftSigninSettings, PendingMicrosoftSignin};
+pub use microsoft::{
+    AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError, MicrosoftSigninSettings,
+    PendingMicrosoftSignin,
+};
 pub use navigation::{NavViewer, ResolvedItem, ResolvedTarget, SitesMirror};
 pub use policies::{
     BLOCKED_FILE_TYPES, FileType, OrgPolicy, PolicyError, check_name, check_size,
