@@ -18,8 +18,6 @@ pub mod config;
 pub mod deployment;
 pub mod disk;
 pub mod editors;
-// Used by the Microsoft sign-in routes, which come next.
-#[allow(dead_code)]
 mod entra;
 mod events;
 pub mod external;
@@ -363,7 +361,6 @@ impl AppState {
     }
 
     /// Microsoft's signing keys, for checking ID tokens.
-    #[allow(dead_code)]
     pub(crate) fn entra_keys(&self) -> &entra::EntraKeys {
         &self.shared.entra_keys
     }

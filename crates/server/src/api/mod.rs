@@ -279,6 +279,9 @@ pub(crate) fn router() -> Router<AppState> {
             get(microsoft_signin::show).put(microsoft_signin::change),
         )
         .route("/auth/microsoft", get(microsoft_signin::offered))
+        // Navigated to: by the browser, then by Microsoft sending it back.
+        .route("/auth/microsoft/start", get(microsoft_signin::start))
+        .route("/auth/microsoft/callback", get(microsoft_signin::callback))
         .route("/settings/microsoft365", get(settings::microsoft365))
         .route(
             "/settings/microsoft365/tenants/{id}",

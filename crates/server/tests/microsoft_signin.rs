@@ -1,5 +1,6 @@
-//! The Microsoft sign-in settings: who may set them, what they refuse, that the client secret
-//! never comes back, and what the sign-in page is told. The fake Entra stands in for Microsoft.
+//! Microsoft sign-in. The settings: who may set them, what they refuse, that the client secret
+//! never comes back, and what the sign-in page is told. The flow: from `start` through Microsoft
+//! to `callback`, with the test playing the browser. The fake Entra stands in for Microsoft.
 //! Every id and secret here is made up.
 
 #![allow(
@@ -13,10 +14,10 @@ mod common;
 mod fake_entra;
 
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
-use fake_entra::FakeEntra;
+use fake_entra::{FakeEntra, Grant};
 use records::SecretId;
-use reqwest::header::COOKIE;
-use reqwest::{Method, StatusCode};
+use reqwest::header::{CACHE_CONTROL, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE};
+use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
@@ -358,4 +359,651 @@ async fn a_secret_about_to_run_out_is_named_in_the_overview() {
         assert_eq!(answer["secret_expiring"], json!(true), "{days}");
         assert_eq!(overview().await, json!({ "expires": day(days) }));
     }
+}
+
+// ---- the sign-in flow ------------------------------------------------------------------------
+
+const START: &str = "/api/auth/microsoft/start";
+const CALLBACK: &str = "/api/auth/microsoft/callback";
+const OID: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+const EMAIL: &str = "ann@contoso.test";
+const BINDING: &str = "sharecraft_ms_signin";
+const SESSION: &str = "sharecraft_session";
+
+/// A redirect (or refusal) as the browser sees it.
+struct Answer {
+    status: StatusCode,
+    location: String,
+    cookies: Vec<String>,
+    cache_control: String,
+    referrer_policy: String,
+    body: String,
+}
+
+impl Answer {
+    async fn of(response: reqwest::Response) -> Answer {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = |name| {
+            headers
+                .get(name)
+                .and_then(|value: &reqwest::header::HeaderValue| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        Answer {
+            status,
+            location: text(LOCATION),
+            cookies: headers
+                .get_all(SET_COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_owned())
+                .collect(),
+            cache_control: text(CACHE_CONTROL),
+            referrer_policy: text(REFERRER_POLICY),
+            body: response.text().await.unwrap(),
+        }
+    }
+
+    /// The whole `Set-Cookie` of the cookie `name`.
+    fn set(&self, name: &str) -> Option<&str> {
+        let start = format!("{name}=");
+        self.cookies
+            .iter()
+            .map(String::as_str)
+            .find(|cookie| cookie.starts_with(&start))
+    }
+
+    /// `name=value` as the browser would send it back.
+    fn cookie(&self, name: &str) -> String {
+        let set = self
+            .set(name)
+            .unwrap_or_else(|| panic!("no {name} cookie was set"));
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    fn assert_redirect(&self) {
+        assert_eq!(self.status, StatusCode::FOUND, "{}", self.body);
+        assert_eq!(self.cache_control, "no-store");
+        assert_eq!(self.referrer_policy, "no-referrer");
+    }
+}
+
+/// A sign-in that `start` has sent to Microsoft.
+struct Flow {
+    state: String,
+    nonce: String,
+    challenge: String,
+    redirect_uri: String,
+    /// The binding cookie, as `name=value`.
+    binding: String,
+    started: Answer,
+}
+
+/// A browser's navigation: no `Origin`, no followed redirects.
+fn browser() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap()
+}
+
+impl Env {
+    /// An environment with Microsoft sign-in on.
+    async fn on() -> Env {
+        let env = Env::new().await;
+        env.fake.expect_client(CLIENT, SECRET);
+        env.saved(body(true, Some(SECRET))).await;
+        env
+    }
+
+    /// What Microsoft says of the person, for the sign-in that sent `nonce`.
+    fn claims(&self, nonce: &str) -> Value {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let login = self.fake.bases().login;
+        json!({
+            "iss": format!("{login}{TENANT}/v2.0"),
+            "aud": CLIENT,
+            "exp": now + 3600,
+            "nbf": now,
+            "iat": now,
+            "nonce": nonce,
+            "oid": OID,
+            "tid": TENANT,
+            "roles": ["ShareCraft.User"],
+            "email": EMAIL,
+            "name": "Ann Example",
+        })
+    }
+
+    async fn navigate(&self, path: &str, query: &[(&str, &str)], cookie: Option<&str>) -> Answer {
+        let mut request = browser().get(self.server.url(path)).query(query);
+        if let Some(cookie) = cookie {
+            request = request.header(COOKIE, cookie);
+        }
+        Answer::of(request.send().await.unwrap()).await
+    }
+
+    async fn start(&self, query: &[(&str, &str)]) -> Flow {
+        let started = self.navigate(START, query, None).await;
+        started.assert_redirect();
+        let url = Url::parse(&started.location)
+            .unwrap_or_else(|_| panic!("not sent to Microsoft: {}", started.location));
+        let parameter = |name: &str| {
+            url.query_pairs()
+                .find(|(found, _)| found == name)
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_else(|| panic!("no {name} in the authorize address"))
+        };
+        Flow {
+            state: parameter("state"),
+            nonce: parameter("nonce"),
+            challenge: parameter("code_challenge"),
+            redirect_uri: parameter("redirect_uri"),
+            binding: started.cookie(BINDING),
+            started,
+        }
+    }
+
+    /// Microsoft's side: a code worth a token of `claims` for this sign-in.
+    fn grant(&self, flow: &Flow, code: &str, claims: Value) {
+        self.fake.grant(
+            code,
+            Grant {
+                claims,
+                challenge: flow.challenge.clone(),
+                redirect_uri: flow.redirect_uri.clone(),
+            },
+        );
+    }
+
+    async fn callback(&self, flow: &Flow, code: &str, cookie: Option<&str>) -> Answer {
+        let query = [("code", code), ("state", flow.state.as_str())];
+        let answer = self.navigate(CALLBACK, &query, cookie).await;
+        answer.assert_redirect();
+        answer
+    }
+
+    /// A whole sign-in from `start?...`, with the claims changed by `edit`.
+    async fn sign_in_from(&self, query: &[(&str, &str)], edit: impl FnOnce(&mut Value)) -> Answer {
+        let flow = self.start(query).await;
+        let mut claims = self.claims(&flow.nonce);
+        edit(&mut claims);
+        self.grant(&flow, "a-code", claims);
+        self.callback(&flow, "a-code", Some(&flow.binding)).await
+    }
+
+    async fn sign_in(&self, edit: impl FnOnce(&mut Value)) -> Answer {
+        self.sign_in_from(&[], edit).await
+    }
+
+    /// `GET /api/me` with the session cookie of `answer`.
+    async fn me(&self, answer: &Answer) -> Value {
+        let response = self
+            .server
+            .http(None)
+            .get(self.server.url("/api/me"))
+            .header(COOKIE, answer.cookie(SESSION))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.json().await.unwrap()
+    }
+
+    async fn microsoft_sessions(&self) -> i64 {
+        sqlx::query_scalar("select count(*) from sessions where signed_in_with = 'microsoft'")
+            .fetch_one(self.server.records_db().test_pool())
+            .await
+            .unwrap()
+    }
+
+    /// The details of the events of `kind`, once there are at least `count`.
+    async fn events(&self, kind: &str, count: usize) -> Vec<Value> {
+        let db = self.server.records_db();
+        for _ in 0..200 {
+            let rows: Vec<(String,)> =
+                sqlx::query_as("select detail::text from events where kind = $1 order by at")
+                    .bind(kind)
+                    .fetch_all(db.test_pool())
+                    .await
+                    .unwrap();
+            if rows.len() >= count {
+                return rows
+                    .iter()
+                    .map(|(detail,)| serde_json::from_str(detail).unwrap())
+                    .collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("fewer than {count} {kind} events");
+    }
+
+    /// The answer is a refusal for `reason`: no session, an event and the noted outcome.
+    async fn assert_refused(&self, answer: &Answer, reason: &str) {
+        assert_eq!(
+            answer.location,
+            format!("/signin.html?microsoft={reason}&next=%2F")
+        );
+        assert!(answer.set(SESSION).is_none());
+        assert!(answer.set("sharecraft_ms").is_none());
+        assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+        assert_eq!(
+            self.events("sign_in.microsoft_refused", 1).await.pop(),
+            Some(json!({ "reason": reason, "address": "127.0.0.1" }))
+        );
+        assert_eq!(self.get().await["last_outcome"], json!(reason));
+    }
+}
+
+#[tokio::test]
+async fn first_sign_in_lands_signed_in_on_next() {
+    let env = Env::on().await;
+    let flow = env.start(&[("next", "/sites/x?y=1")]).await;
+    let authorize = &flow.started.location;
+    let login = env.fake.bases().login;
+    assert!(
+        authorize.starts_with(&format!("{login}{TENANT}/oauth2/v2.0/authorize?")),
+        "{authorize}"
+    );
+    assert!(!authorize.contains("prompt="), "{authorize}");
+    assert!(!authorize.contains(SECRET), "{authorize}");
+    let binding = flow.started.set(BINDING).unwrap();
+    assert!(
+        binding.ends_with("; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"),
+        "{binding}"
+    );
+
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    let answer = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/sites/x?y=1");
+    assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+    assert_eq!(
+        answer.set("sharecraft_ms"),
+        Some("sharecraft_ms=1; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000")
+    );
+    let me = env.me(&answer).await;
+    assert_eq!(me["email"], json!(EMAIL));
+    assert_eq!(me["name"], json!("Ann Example"));
+    assert_eq!(me["is_admin"], json!(false));
+    assert_eq!(
+        env.events("sign_in.microsoft", 1).await,
+        vec![json!({ "account": "created" })]
+    );
+    assert_eq!(env.get().await["last_outcome"], json!("ok"));
+}
+
+#[tokio::test]
+async fn session_lasts_the_configured_hours() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let session = answer.set(SESSION).unwrap();
+    assert!(session.ends_with("; Max-Age=43200"), "{session}");
+    let seconds: i64 = sqlx::query_scalar(
+        "select extract(epoch from expires_at - now())::bigint from sessions \
+         where signed_in_with = 'microsoft'",
+    )
+    .fetch_one(env.server.records_db().test_pool())
+    .await
+    .unwrap();
+    assert!((43_100..=43_200).contains(&seconds), "{seconds}");
+
+    env.saved(with(body(true, None), "session_hours", json!(2)))
+        .await;
+    let answer = env.sign_in(|_| {}).await;
+    let session = answer.set(SESSION).unwrap();
+    assert!(session.ends_with("; Max-Age=7200"), "{session}");
+}
+
+#[tokio::test]
+async fn not_assigned_role_missing_is_not_allowed() {
+    let env = Env::on().await;
+    let answer = env
+        .sign_in(|claims| claims["roles"] = json!(["Other"]))
+        .await;
+    env.assert_refused(&answer, "not_allowed").await;
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn guest_is_not_allowed() {
+    let env = Env::on().await;
+    let answer = env
+        .sign_in(|claims| claims["idp"] = json!("https://sts.windows.net/elsewhere/"))
+        .await;
+    env.assert_refused(&answer, "not_allowed").await;
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn a_token_that_fails_a_check_is_failed() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|claims| claims["nonce"] = json!("other")).await;
+    env.assert_refused(&answer, "failed").await;
+
+    // A code Microsoft does not know, and an answer with neither code nor error.
+    let flow = env.start(&[]).await;
+    let answer = env.callback(&flow, "unknown", Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=failed&next=%2F");
+    let flow = env.start(&[]).await;
+    let query = [("state", flow.state.as_str())];
+    let answer = env.navigate(CALLBACK, &query, Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=failed&next=%2F");
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn sign_in_off_is_failed() {
+    let env = Env::new().await;
+    let answer = env.navigate(START, &[], None).await;
+    answer.assert_redirect();
+    assert_eq!(answer.location, "/signin.html?microsoft=failed");
+    assert!(answer.cookies.is_empty());
+
+    // Turned off while a person was at Microsoft.
+    env.fake.expect_client(CLIENT, SECRET);
+    env.saved(body(true, Some(SECRET))).await;
+    let flow = env.start(&[]).await;
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    env.saved(body(false, None)).await;
+    let answer = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=failed&next=%2F");
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn existing_email_gives_account_exists_then_mark_links() {
+    let env = Env::on().await;
+    let email = env.member.email.clone();
+    let answer = env.sign_in(|claims| claims["email"] = json!(email)).await;
+    env.assert_refused(&answer, "account_exists").await;
+
+    env.server
+        .records_db()
+        .set_microsoft_connect_next(env.admin.id, env.member.id, true)
+        .await
+        .unwrap();
+    let answer = env.sign_in(|claims| claims["email"] = json!(email)).await;
+    assert_eq!(answer.location, "/");
+    assert_eq!(
+        env.me(&answer).await["id"],
+        json!(env.member.id.0.to_string())
+    );
+    assert_eq!(
+        env.events("sign_in.microsoft", 1).await,
+        vec![json!({ "account": "linked" })]
+    );
+}
+
+#[tokio::test]
+async fn disabled_account_is_refused() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let id = env.me(&answer).await["id"].as_str().unwrap().to_owned();
+    let (status, body) = env
+        .call(
+            Some(&env.admin),
+            Method::POST,
+            &format!("/api/admin/users/{id}/disable"),
+            None,
+        )
+        .await;
+    assert!(status.is_success(), "{body}");
+    let answer = env.sign_in(|_| {}).await;
+    env.assert_refused(&answer, "disabled").await;
+    assert_eq!(env.microsoft_sessions().await, 1);
+}
+
+#[tokio::test]
+async fn a_callback_works_once() {
+    let env = Env::on().await;
+    let flow = env.start(&[]).await;
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    let first = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(first.location, "/");
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    let again = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(again.location, "/signin.html?microsoft=expired");
+    assert!(again.set(SESSION).is_none());
+    assert_eq!(env.microsoft_sessions().await, 1);
+    env.me(&first).await;
+}
+
+#[tokio::test]
+async fn missing_or_wrong_binding_cookie_is_expired() {
+    let env = Env::on().await;
+    let flow = env.start(&[]).await;
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    let answer = env.callback(&flow, "a-code", None).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    // The sign-in was taken: the right cookie is too late.
+    let answer = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+
+    let other = env.start(&[]).await;
+    let flow = env.start(&[]).await;
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    let answer = env.callback(&flow, "a-code", Some(&other.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn expired_state_is_expired() {
+    let env = Env::on().await;
+    let flow = env.start(&[]).await;
+    env.grant(&flow, "a-code", env.claims(&flow.nonce));
+    sqlx::query("update microsoft_signins set expires_at = now() - interval '1 second'")
+        .execute(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    let answer = env.callback(&flow, "a-code", Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    assert_eq!(env.microsoft_sessions().await, 0);
+}
+
+#[tokio::test]
+async fn quiet_attempt_error_returns_quietly() {
+    let env = Env::on().await;
+    let refused = |quiet: bool| {
+        let env = &env;
+        async move {
+            let mut query = vec![("next", "/sites/x")];
+            if quiet {
+                query.push(("prompt", "none"));
+            }
+            let flow = env.start(&query).await;
+            assert_eq!(
+                flow.started.location.contains("&prompt=none"),
+                quiet,
+                "{}",
+                flow.started.location
+            );
+            let query = [
+                ("error", "login_required"),
+                ("error_description", "AADSTS50058: do-not-echo"),
+                ("state", flow.state.as_str()),
+            ];
+            let answer = env.navigate(CALLBACK, &query, Some(&flow.binding)).await;
+            answer.assert_redirect();
+            assert!(!answer.body.contains("do-not-echo"));
+            answer.location
+        }
+    };
+    // More than the address may fail: none of these counts.
+    for _ in 0..31 {
+        assert_eq!(
+            refused(true).await,
+            "/signin.html?microsoft=quiet&next=%2Fsites%2Fx"
+        );
+    }
+    assert_eq!(
+        refused(false).await,
+        "/signin.html?microsoft=failed&next=%2Fsites%2Fx"
+    );
+    // Any other `prompt` is ignored.
+    let flow = env.start(&[("prompt", "login")]).await;
+    assert!(!flow.started.location.contains("prompt="));
+}
+
+#[tokio::test]
+async fn sign_out_clears_the_quiet_cookie() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let response = env
+        .server
+        .http(None)
+        .delete(env.server.url("/api/session"))
+        .header(COOKIE, answer.cookie(SESSION))
+        .send()
+        .await
+        .unwrap();
+    let out = Answer::of(response).await;
+    assert_eq!(out.status, StatusCode::NO_CONTENT);
+    assert!(out.set(SESSION).unwrap().ends_with("Max-Age=0"));
+    assert_eq!(
+        out.set("sharecraft_ms"),
+        Some("sharecraft_ms=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+    );
+}
+
+#[tokio::test]
+async fn quiet_flag_follows_the_cookie() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let told = env
+        .navigate(PUBLIC, &[], Some(&answer.cookie("sharecraft_ms")))
+        .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&told.body).unwrap(),
+        json!({"enabled": true, "quiet": true})
+    );
+    assert_eq!(env.public().await, json!({"enabled": true, "quiet": false}));
+}
+
+#[tokio::test]
+async fn next_is_a_same_site_path_only() {
+    let env = Env::on().await;
+    let long = format!("/{}", "a".repeat(2048));
+    for (next, lands) in [
+        ("//evil.example", "/"),
+        ("/\\evil.example", "/"),
+        ("https://evil.example", "/"),
+        ("/%2F%2Fevil", "/"),
+        ("/%5Cevil", "/"),
+        ("/a\u{7}", "/"),
+        (long.as_str(), "/"),
+        ("/sites/x?y=1", "/sites/x?y=1"),
+        ("/sites/\u{17d}o \u{eb}", "/sites/%C5%BDo%20%C3%AB"),
+    ] {
+        let answer = env.sign_in_from(&[("next", next)], |_| {}).await;
+        assert_eq!(answer.location, lands, "{next}");
+    }
+}
+
+#[tokio::test]
+async fn refused_callbacks_count_against_the_address() {
+    let env = Env::on().await;
+    for _ in 0..30 {
+        let answer = env
+            .navigate(CALLBACK, &[("code", "c"), ("state", "unknown")], None)
+            .await;
+        assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    }
+    let answer = env.navigate(START, &[], None).await;
+    answer.assert_redirect();
+    assert_eq!(answer.location, "/signin.html?microsoft=failed");
+    assert!(answer.cookies.is_empty());
+    let answer = env
+        .navigate(CALLBACK, &[("code", "c"), ("state", "unknown")], None)
+        .await;
+    assert_eq!(answer.location, "/signin.html?microsoft=failed");
+    assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+    let locked = env.events("sign_in.locked", 1).await;
+    assert_eq!(locked.len(), 1);
+    assert_eq!(locked[0]["by"], json!("address"));
+}
+
+const SECRETS_FILE: &str = "SHARECRAFT_TEST_SECRETS_FILE";
+const DONE: &str = "secrets scenario done";
+
+/// Runs [`secrets_scenario`] in a child process of this test binary, so the server's log lines
+/// are captured, and looks in everything the child wrote for each secret it used.
+#[test]
+fn no_secret_in_any_answer_event_or_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("secrets.txt");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "secrets_scenario",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(SECRETS_FILE, &list)
+        .output()
+        .unwrap();
+    let mut written = String::from_utf8_lossy(&output.stdout).into_owned();
+    written.push_str(&String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success() && written.contains(DONE),
+        "the scenario failed:\n{written}"
+    );
+    let secrets = std::fs::read_to_string(list).unwrap();
+    assert!(secrets.lines().count() >= 6, "too few secrets listed");
+    for secret in secrets.lines() {
+        assert!(!written.contains(secret), "a secret is in the output");
+    }
+}
+
+/// Sign-ins that succeed and fail. Run only by [`no_secret_in_any_answer_event_or_log`].
+#[tokio::test]
+#[ignore = "run in a child process by no_secret_in_any_answer_event_or_log"]
+async fn secrets_scenario() {
+    let env = Env::on().await;
+    let mut answers = Vec::new();
+    let mut secrets = vec![SECRET.to_owned()];
+    for (code, role) in [
+        ("code-that-works-71", "ShareCraft.User"),
+        ("code-refused-72", "Other"),
+    ] {
+        let flow = env.start(&[]).await;
+        let mut claims = env.claims(&flow.nonce);
+        claims["roles"] = json!([role]);
+        env.grant(&flow, code, claims);
+        let answer = env.callback(&flow, code, Some(&flow.binding)).await;
+        secrets.push(code.to_owned());
+        secrets.push(flow.binding.split_once('=').unwrap().1.to_owned());
+        answers.push(flow.started);
+        answers.push(answer);
+    }
+    // A code Microsoft refuses.
+    let flow = env.start(&[]).await;
+    answers.push(
+        env.callback(&flow, "code-unknown-73", Some(&flow.binding))
+            .await,
+    );
+    secrets.push("code-unknown-73".to_owned());
+    secrets.extend(env.fake.seen());
+
+    env.events("sign_in.microsoft_refused", 2).await;
+    let events: Vec<(String,)> = sqlx::query_as("select detail::text from events")
+        .fetch_all(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    for secret in &secrets {
+        assert!(!secret.is_empty());
+        for answer in &answers {
+            // The binding value is in its own cookie, and nowhere else.
+            assert!(!answer.body.contains(secret), "in a body");
+            assert!(!answer.location.contains(secret), "in a Location");
+        }
+        for (detail,) in &events {
+            assert!(!detail.contains(secret), "in an event");
+        }
+    }
+    std::fs::write(std::env::var(SECRETS_FILE).unwrap(), secrets.join("\n")).unwrap();
+    println!("{DONE}");
 }

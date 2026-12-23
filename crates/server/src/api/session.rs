@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::http::header::{RETRY_AFTER, SET_COOKIE};
-use axum::response::{IntoResponse, Response};
+use axum::response::{AppendHeaders, IntoResponse, Response};
 use axum::{Extension, Json};
 use records::{NewEvent, SignInError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
 
+use super::microsoft_signin::cleared_quiet_cookie;
 use super::{ApiError, JsonBody, after_sign_out, to_completion};
 use crate::AppState;
 use crate::auth::{PASSWORD_WAIT, Signed, Throttle, WINDOW, cleared_cookie, session_cookie};
@@ -80,7 +81,10 @@ pub(crate) async fn sign_in(
             drop(by_address);
             Ok((
                 StatusCode::NO_CONTENT,
-                [(SET_COOKIE, session_cookie(state.deployment(), &token))],
+                [(
+                    SET_COOKIE,
+                    session_cookie(state.deployment(), &token, records::SESSION_LIFETIME),
+                )],
             )
                 .into_response())
         }
@@ -128,7 +132,7 @@ fn busy() -> Response {
 }
 
 /// Records `sign_in.locked`, once, when an account's or an address's failures reach the limit.
-fn record_lock(
+pub(super) fn record_lock(
     state: &AppState,
     by: &str,
     subject: Option<collab_core::ids::UserId>,
@@ -148,13 +152,17 @@ fn record_lock(
     });
 }
 
-/// `DELETE /api/session`: ends the caller's session and clears the cookie.
+/// `DELETE /api/session`: ends the caller's session and clears the cookie, and the one that
+/// would sign the browser in again quietly with Microsoft.
 pub(crate) async fn sign_out(
     State(state): State<AppState>,
     signed: Signed,
 ) -> Result<Response, ApiError> {
     let session = signed.session.id;
-    let cleared = cleared_cookie(state.deployment());
+    let cleared = AppendHeaders([
+        (SET_COOKIE, cleared_cookie(state.deployment())),
+        (SET_COOKIE, cleared_quiet_cookie(state.deployment())),
+    ]);
     // On its own task, so that the session's connections close even if the request is
     // cancelled once the session has ended.
     to_completion(async move {
@@ -167,7 +175,7 @@ pub(crate) async fn sign_out(
         Ok(())
     })
     .await?;
-    Ok((StatusCode::NO_CONTENT, [(SET_COOKIE, cleared)]).into_response())
+    Ok((StatusCode::NO_CONTENT, cleared).into_response())
 }
 
 /// `GET /api/me`: the signed-in account, and how many open requests for access it may decide.

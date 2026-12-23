@@ -163,15 +163,19 @@ pub(crate) fn session_token(headers: &HeaderMap, cookie: &str) -> Option<Session
         .find_map(|(_, value)| SessionToken::parse(value.trim()))
 }
 
-/// The `Set-Cookie` value that stores `token` for the session's lifetime: in production mode
+/// The `Set-Cookie` value that stores `token` for `lifetime`, the session's: in production mode
 /// `__Host-sharecraft_session`, `Secure`.
-pub(crate) fn session_cookie(deployment: &Deployment, token: &SessionToken) -> String {
+pub(crate) fn session_cookie(
+    deployment: &Deployment,
+    token: &SessionToken,
+    lifetime: time::Duration,
+) -> String {
     format!(
         "{}={}; {}; Max-Age={}",
         deployment.cookie_name(),
         token.as_cookie_value(),
         deployment.cookie_attributes(),
-        records::SESSION_LIFETIME.whole_seconds()
+        lifetime.whole_seconds()
     )
 }
 

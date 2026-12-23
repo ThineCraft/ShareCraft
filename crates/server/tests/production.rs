@@ -294,10 +294,14 @@ async fn production_cookie_attributes() {
     let signed_out = send(proxied(Some(&pair)).delete(server.url("/api/session"))).await;
     assert_eq!(signed_out.status(), StatusCode::NO_CONTENT);
     let cleared = set_cookies(&signed_out);
-    assert_eq!(cleared.len(), 1);
+    // The session cookie, and the one that asks for a quiet Microsoft sign-in.
+    assert_eq!(cleared.len(), 2);
     assert!(cleared[0].starts_with(&format!("{COOKIE_NAME}=;")));
-    assert!(cleared[0].contains("Secure"));
-    assert!(cleared[0].contains("Max-Age=0"));
+    assert!(cleared[1].starts_with("__Host-sharecraft_ms=;"));
+    for cookie in &cleared {
+        assert!(cookie.contains("Secure"));
+        assert!(cookie.contains("Max-Age=0"));
+    }
 }
 
 #[tokio::test]
