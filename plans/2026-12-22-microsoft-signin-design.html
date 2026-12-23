@@ -117,7 +117,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 
 <h2>6. Sessions, sign-out and getting back in</h2>
 <ul class="band">
-<li><b>A Microsoft session lasts 12 hours</b> (password sessions keep their 30 days). After that the person goes through Microsoft again; with a live Microsoft session that is a couple of redirects and no password. This is how removing someone in Entra takes effect within a working day. (Claude&rsquo;s call; the length is a setting, <code>SHARECRAFT_ENTRA_SESSION_HOURS</code>, 1 to 720, default 12.) The session row records which way it was signed in.</li>
+<li><b>A Microsoft session lasts 12 hours</b> (password sessions keep their 30 days). After that the person goes through Microsoft again; with a live Microsoft session that is a couple of redirects and no password. This is how removing someone in Entra takes effect within a working day. (Claude&rsquo;s call; the length is the &ldquo;Session length&rdquo; field of the Microsoft sign-in page, 1 to 720 hours, default 12: section 7.) The session row records which way it was signed in.</li>
 <li><b>Going back to Microsoft quietly.</b> A Microsoft sign-in also sets a long-lived, non-secret cookie saying the last sign-in on this browser was Microsoft. When such a browser reaches the sign-in page with no session (typically because the 12 hours ran out), it goes straight to <code>/api/auth/microsoft/start</code> with <code>prompt=none</code> first; if Microsoft answers <code>login_required</code>, <code>interaction_required</code> or any other error, the sign-in page is shown normally with no failure sentence.</li>
 <li><b>Sign-out</b> ends the ShareCraft session and clears the session cookie as today, and also clears the &ldquo;last sign-in was Microsoft&rdquo; cookie, so signing out is never undone by a quiet sign-in. The quiet return is only for a session that ran out (D467). Sign-out does not sign the person out of Microsoft (not in this step).</li>
 <li><b>&ldquo;Sign out everywhere&rdquo;</b> and disabling work as today for Microsoft accounts, including removing DriveCraft device keys.</li>
@@ -141,7 +141,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h3>What the customer&rsquo;s IT does (goes in the guide)</h3>
 <ol class="band">
 <li>Entra admin centre &rsaquo; App registrations &rsaquo; New registration: name &ldquo;ShareCraft&rdquo;, <b>Accounts in this organizational directory only</b>, platform <b>Web</b>, redirect URI as above.</li>
-<li>Certificates &amp; secrets &rsaquo; New client secret; give the value to whoever installs ShareCraft, for the secret provider. Note its expiry date.</li>
+<li>Certificates &amp; secrets &rsaquo; New client secret; note the value and its expiry date (step 6).</li>
 <li>App roles &rsaquo; Create app role: display name &ldquo;ShareCraft user&rdquo;, allowed member types <b>Users/Groups</b>, value <code>ShareCraft.User</code>.</li>
 <li>No API permissions beyond the default sign-in (<code>openid</code>, <code>profile</code>, <code>email</code>); no admin consent needed beyond that.</li>
 <li>Enterprise applications &rsaquo; ShareCraft &rsaquo; Properties: <b>Assignment required = Yes</b>. Users and groups: add the people or a group who may use ShareCraft, with the &ldquo;ShareCraft user&rdquo; role.</li>

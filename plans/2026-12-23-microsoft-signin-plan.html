@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signing in with a work or school Microsoft account: implementation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Signing in with a work or school Microsoft account: implementation plan</h1>
+<p class="sub">Plan, 23 December 2026, branch <code>entra-signin</code> (from main <code>a584b62</code>) in the <code>ShareCraft-entra</code> worktree.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this plan out task by task. Steps are checkboxes (&#9744;) to tick in the ledger.</p>
+</div>
+
+<p><b>Goal.</b> People the customer&rsquo;s IT assigns to the ShareCraft app in their Entra sign in with &ldquo;Sign in with Microsoft&rdquo;, with no ShareCraft password, and everything after that works as for a password account.</p>
+<p><b>Architecture.</b> The <code>records</code> crate gets the schema and one transaction that turns a checked Microsoft identity into a session (find, link or create the account). A new server module <code>entra.rs</code> builds the authorize address, redeems the code as a confidential client and checks the ID token (RS256 against the tenant&rsquo;s published keys). New routes under <code>/api/auth/microsoft</code> run the redirect flow; the admin centre gets a &ldquo;Microsoft sign-in&rdquo; section and link actions on the people page; the sign-in page gets the button and the quiet return.</p>
+<p><b>Tech stack.</b> Rust (axum 0.8, sqlx 0.9 on PostgreSQL, reqwest with native-tls), the RustCrypto <code>rsa</code> crate for RS256, plain JavaScript modules for the pages (tested with <code>node --test</code>).</p>
+<p><b>Spec.</b> <a href="2026-12-22-microsoft-signin-design.html">plans/2026-12-22-microsoft-signin-design.html</a>, decisions D446 to D468. Read it before your task; where this plan and the design differ, the design wins.</p>
+
+<h2>Global constraints</h2>
+<div class="scroll"><table>
+<thead><tr><th>Constraint</th><th>Exact value or rule</th></tr></thead>
+<tbody>
+<tr><td>Tools</td><td>PowerShell only; never the Bash tool or Monitor. Subagents never dispatch subagents.</td></tr>
+<tr><td>Build output</td><td>On J:, never C:. <code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-entra'</code>, <code>$env:CARGO_BUILD_JOBS='6'</code>. If J: is missing, stop and say so.</td></tr>
+<tr><td>Tests locally</td><td>Only the touched suites (<code>cargo test -p records --test &lt;name&gt;</code>, <code>cargo test -p server --test &lt;name&gt;</code>, <code>cargo test -p server --lib &lt;filter&gt;</code>, <code>node --test web/&lt;file&gt;.test.mjs</code>). The full suite runs on GitHub <code>check.yml</code>.</td></tr>
+<tr><td>Lints</td><td><code>cargo clippy -p records -p server --all-targets -- -D warnings</code> and <code>cargo fmt --check</code> clean. No <code>unsafe</code>, <code>unwrap</code>, <code>expect</code>, <code>panic</code> or indexing outside tests (crate lints deny them).</td></tr>
+<tr><td>Dependencies</td><td>No <code>ring</code> or <code>rustls</code> in the server&rsquo;s normal graph: <code>cargo tree -p server -e normal -i ring</code> and <code>-i rustls</code> must print nothing. Every new crate passes <code>cargo xtask licences</code>.</td></tr>
+<tr><td>Secrets</td><td>Never in a log, an event, an answer, a page or a URL ShareCraft builds, apart from the state, nonce and challenge Microsoft needs in the authorize address: client secret, code, verifier, ID token, access token, binding value. Secret strings are moved and wiped as <code>graph_signin.rs</code> does (<code>Wiped</code>, <code>wipe</code>, <code>wipe_value</code>). Never read <code>.env</code>, never print a database URL or password.</td></tr>
+<tr><td>Microsoft address</td><td>Always from <code>GraphBases::login</code> (via <code>api::settings::graph_bases</code>), never a literal, so tests can point it at the fake. Paths: <code>{login}{tenant}/oauth2/v2.0/authorize</code>, <code>{login}{tenant}/oauth2/v2.0/token</code>, <code>{login}{tenant}/discovery/v2.0/keys</code>; issuer <code>{login}{tenant}/v2.0</code> with no trailing slash (in production exactly <code>https://login.microsoftonline.com/{tenant}/v2.0</code>).</td></tr>
+<tr><td>Reason codes</td><td><code>not_allowed</code>, <code>expired</code>, <code>failed</code>, <code>account_exists</code>, <code>disabled</code>, and <code>quiet</code> (a quiet attempt that came back without a sign-in; shows no sentence).</td></tr>
+<tr><td>Sentences (exact)</td><td><i>not_allowed</i> &ldquo;Your Microsoft account isn&rsquo;t set up to use this ShareCraft. Ask your IT department to give you access.&rdquo; <i>account_exists</i> &ldquo;An account with this email already exists in ShareCraft. Ask an administrator to connect it to your Microsoft account.&rdquo; <i>disabled</i> &ldquo;This account is turned off. Ask an administrator.&rdquo; <i>expired</i> &ldquo;The sign-in took too long. Try again.&rdquo; <i>failed</i> &ldquo;Signing in with Microsoft didn&rsquo;t work. Try again, or ask an administrator.&rdquo;</td></tr>
+<tr><td>Events (kinds)</td><td><code>sign_in.microsoft</code> (detail <code>{"account": "existing"|"created"|"linked"}</code>), <code>sign_in.microsoft_refused</code> (<code>{"reason", "address"}</code>), <code>account.microsoft_linked</code>, <code>account.microsoft_unlinked</code>, <code>account.microsoft_details_changed</code>, <code>account.microsoft_connect_next</code> (<code>{"on": bool}</code>), <code>settings.microsoft_signin</code>.</td></tr>
+<tr><td>Limits</td><td>State 10 minutes; at most 1,000 pending sign-ins (oldest dropped); keys cached 24 hours, unknown <code>kid</code> refetches at most once a minute; clock allowance 5 minutes; session hours 1 to 720, default 12; ID token at most 16 KiB; <code>next</code> at most 2,048 characters.</td></tr>
+<tr><td>Commits</td><td>On <code>entra-signin</code>, one or more per task, message ending with the line <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. No merge, push or deploy.</td></tr>
+</tbody></table></div>
+
+<h2>Review focus</h2>
+<p>What the design implies but no single check in it names, most likely to bite first. Each has its test in the task named.</p>
+<div class="scroll"><table>
+<thead><tr><th>Input or condition</th><th>What a person expects</th><th>Pinned in</th></tr></thead>
+<tbody>
+<tr><td>Microsoft rotates its signing keys: a token arrives with a <code>kid</code> not in the cached set.</td><td>Sign-in works: the keys are fetched again once and the token is accepted.</td><td>Task 3, <code>unknown_kid_refetches_once</code></td></tr>
+<tr><td>A crafted <code>next</code>: <code>//evil.example</code>, <code>/\evil.example</code>, <code>https://evil.example</code>, <code>/%2F%2Fevil</code>, control characters.</td><td>Lands on <code>/</code>, never on another site.</td><td>Task 5, <code>next_is_a_same_site_path_only</code></td></tr>
+<tr><td>The browser repeats the callback (Back, refresh, a second tab).</td><td>The first sign-in stands; the repeat goes to the sign-in page with <code>expired</code>, and no second session is made.</td><td>Task 5, <code>a_callback_works_once</code></td></tr>
+<tr><td>An administrator types a wrong tenant ID (a valid GUID of no organisation).</td><td><code>422</code> with &ldquo;Microsoft does not know that tenant ID. Check it in the Entra admin centre.&rdquo;; nothing is saved.</td><td>Task 4, <code>wrong_tenant_is_refused_and_nothing_saved</code></td></tr>
+<tr><td>Microsoft&rsquo;s email differs only in letter case or spaces from an existing account&rsquo;s.</td><td>Treated as the same email: <code>account_exists</code>, never a second account.</td><td>Task 2, <code>email_match_ignores_case_and_spaces</code></td></tr>
+</tbody></table></div>
+
+<h2>Files</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>What it is for</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td><code>crates/records/migrations/0060_microsoft_signin.sql</code></td><td>Schema: nullable password, links, connect mark, session method, settings row, pending sign-ins.</td><td>1</td></tr>
+<tr><td><code>crates/records/src/accounts.rs</code></td><td>Password-less accounts; <code>start_session</code>; <code>has_password</code>.</td><td>1</td></tr>
+<tr><td><code>crates/records/src/microsoft.rs</code> (new)</td><td>Settings row, pending sign-ins, <code>sign_in_microsoft</code>, link mark and removal.</td><td>1, 2</td></tr>
+<tr><td><code>crates/records/tests/microsoft_accounts.rs</code> (new)</td><td>Records-level tests.</td><td>1, 2</td></tr>
+<tr><td><code>crates/server/src/entra.rs</code> (new)</td><td>Authorize address, code redemption, key cache, ID token checks.</td><td>3</td></tr>
+<tr><td><code>crates/server/tests/data/entra-test-key.pem</code> (new)</td><td>A made-up 2048-bit RSA key for tests only.</td><td>3</td></tr>
+<tr><td><code>crates/server/src/secret_store.rs</code></td><td><code>seal_local</code> / <code>open_local</code> for the pending row.</td><td>4</td></tr>
+<tr><td><code>crates/server/src/api/microsoft_signin.rs</code> (new)</td><td>Settings routes, <code>/api/auth/microsoft</code> routes.</td><td>4, 5</td></tr>
+<tr><td><code>crates/server/src/auth.rs</code>, <code>api/session.rs</code>, <code>deployment.rs</code>, <code>api/mod.rs</code>, <code>lib.rs</code></td><td>Cookie lifetime per session, extra cookie names, routes, key cache in the state.</td><td>4, 5</td></tr>
+<tr><td><code>crates/server/tests/fake_entra.rs</code> (new, a test module)</td><td>Fake authorize, token and keys endpoints that sign ID tokens with the test key.</td><td>5</td></tr>
+<tr><td><code>crates/server/tests/microsoft_signin.rs</code> (new)</td><td>Route-level tests of the whole flow.</td><td>4, 5, 6</td></tr>
+<tr><td><code>crates/server/src/api/admin.rs</code>, <code>web/people.js</code>, <code>web/people-view.js</code></td><td>Microsoft marks and actions on the people page.</td><td>6</td></tr>
+<tr><td><code>web/signin.html</code>, <code>web/signin.js</code>, <code>web/signin-microsoft.js</code> (new), <code>web/signin.test.mjs</code></td><td>The button, the sentences, the quiet return.</td><td>7</td></tr>
+<tr><td><code>web/sharing.html</code>, <code>web/sharing.js</code>, <code>web/admin-settings-index.js</code></td><td>The &ldquo;Microsoft sign-in&rdquo; section.</td><td>4</td></tr>
+<tr><td><code>microsoft-signin-guide.html</code> (new), <code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code></td><td>The customer IT guide and the records.</td><td>8</td></tr>
+</tbody></table></div>
+
+<h2>Rulings this plan makes (left to the builder by the design)</h2>
+<ul class="band">
+<li><b>Pending sign-ins live in the database only, sealed.</b> The redirect flow&rsquo;s callback must finish in the request itself, on whichever front end gets it, so the verifier and nonce are sealed under the key file (<code>SecretStore::seal_local</code>, never the outside provider) in a <code>microsoft_signins</code> row keyed by the SHA-256 of the state, and the row is deleted when taken. Unlike the administrator sign-in, nothing waits in memory. Redeeming a code also needs the client secret, which is kept apart.</li>
+<li><b>The quiet-return cookie is <code>HttpOnly</code>.</b> The sign-in page asks <code>GET /api/auth/microsoft</code>, and the server answers <code>quiet: true</code> when the cookie is there, so page scripts never read it.</li>
+<li><b>Removing a Microsoft link also ends that account&rsquo;s Microsoft sessions</b>, so the removal takes effect at once.</li>
+<li><b>The RS256 crate is <code>rsa</code></b> (RustCrypto), at the release that uses the workspace&rsquo;s <code>sha2</code> 0.11 line, with default features off and only what verification needs (plus signing in dev-dependencies for the fake). There is no advisory gate in CI today, so D451&rsquo;s note on RUSTSEC-2023-0071 goes into <code>BUILDING.html</code> next to the dependency list.</li>
+<li><b>Migration number 0060</b>; tables <code>entra_links</code>, <code>microsoft_signin_settings</code>, <code>microsoft_signins</code>.</li>
+<li><b>The guide</b> for the customer&rsquo;s IT is a new HTML page at the repository root, <code>microsoft-signin-guide.html</code>.</li>
+</ul>
+
+<!-- ======================================================================================= -->
+<h2>Task 1: Schema, password-less accounts and sessions of a chosen length</h2>
+<p><b>Files.</b> Create <code>crates/records/migrations/0060_microsoft_signin.sql</code>, <code>crates/records/src/microsoft.rs</code>, <code>crates/records/tests/microsoft_accounts.rs</code>. Modify <code>crates/records/src/accounts.rs</code> (lines 22, 395&ndash;430, 630&ndash;650, 743&ndash;830), <code>crates/records/src/lib.rs</code> (module and exports).</p>
+<p><b>Interfaces produced.</b></p>
+<pre>pub enum SignInMethod { Password, Microsoft }            // stored as 'password' / 'microsoft'
+impl Db {
+  pub async fn start_session(&amp;self, user: UserId, lifetime: time::Duration, method: SignInMethod)
+      -&gt; Result&lt;Option&lt;(Session, SessionToken)&gt;, DbError&gt;;   // None: account disabled or gone
+  pub async fn has_password(&amp;self, user: UserId) -&gt; Result&lt;bool, DbError&gt;;
+  pub async fn microsoft_signin_settings(&amp;self) -&gt; Result&lt;Option&lt;MicrosoftSigninSettings&gt;, DbError&gt;;
+  pub async fn put_microsoft_signin_settings(&amp;self, actor: UserId, new: &amp;MicrosoftSigninSettings)
+      -&gt; Result&lt;Option&lt;SecretId&gt;, DbError&gt;;                  // the secret it replaced, to forget
+  pub async fn note_microsoft_outcome(&amp;self, reason: &amp;str) -&gt; Result&lt;(), DbError&gt;; // "ok" or a reason code
+  pub async fn put_microsoft_signin(&amp;self, pending: &amp;PendingMicrosoftSignin) -&gt; Result&lt;(), DbError&gt;;
+  pub async fn take_microsoft_signin(&amp;self, state_hash: &amp;[u8; 32], now: OffsetDateTime)
+      -&gt; Result&lt;Option&lt;PendingMicrosoftSignin&gt;, DbError&gt;;     // deletes it; expired: None
+}
+pub struct MicrosoftSigninSettings { pub enabled: bool, pub tenant_id: Uuid, pub client_id: Uuid,
+  pub secret: Option&lt;SecretId&gt;, pub secret_expires: Option&lt;Date&gt;, pub session_hours: i32,
+  pub last_outcome: Option&lt;String&gt;, pub last_outcome_at: Option&lt;OffsetDateTime&gt; }
+pub struct PendingMicrosoftSignin { pub state_hash: [u8; 32], pub binding_hash: [u8; 32],
+  pub sealed: SealedRow, pub next: String, pub quiet: bool, pub expires_at: OffsetDateTime }</pre>
+<p><code>sign_in_unrecorded</code> keeps its signature and now uses <code>start_session(user, SESSION_LIFETIME, SignInMethod::Password)</code>. <code>Session</code> is unchanged.</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing tests</b> in <code>crates/records/tests/microsoft_accounts.rs</code> (use the test database helper the other <code>records</code> tests use):
+<pre>password_sign_in_to_an_account_without_a_password_is_invalid
+  // insert a user with password_hash null; sign_in_unrecorded(email, "anything-long-enough")
+  // == Err(SignInFailure{error: SignInError::Invalid, ..}); its event's detail reason == "no_password"
+start_session_uses_the_lifetime_and_method_given
+  // start_session(u, Duration::hours(12), Microsoft): expires_at within 5 s of now+12h;
+  // sessions.signed_in_with == 'microsoft'; a disabled user gives Ok(None)
+password_sessions_still_last_thirty_days
+  // sign_in_unrecorded ok: expires_at within 5 s of now+30d; signed_in_with == 'password'
+settings_row_round_trips_and_reports_the_replaced_secret
+  // put twice with different secrets: second put returns Some(first secret); session_hours 0 or 721 is Err
+pending_sign_in_is_taken_once_and_not_after_expiry
+  // put then take: Some, then None; one put with expires_at in the past: take is None
+pending_sign_ins_are_capped_at_1000
+  // put 1001 with rising expires_at: the first one's take is None, the last one's Some</pre></li>
+<li>&#9744; <b>Run them; they fail</b> to compile (<code>cargo test -p records --test microsoft_accounts</code>).</li>
+<li>&#9744; <b>Write the migration.</b> <code>users.password_hash</code> drops <code>not null</code>; <code>users</code> gains <code>microsoft_connect_next boolean not null default false</code>; <code>sessions</code> gains <code>signed_in_with text not null default 'password' check (signed_in_with in ('password','microsoft'))</code>; <code>entra_links (user_id uuid primary key references users(id) on delete cascade, tenant_id uuid not null, object_id uuid not null, linked_at timestamptz not null default now(), last_sign_in_at timestamptz, unique (tenant_id, object_id))</code>; <code>microsoft_signin_settings</code>, one row only (<code>id boolean primary key default true check (id)</code>), with the columns of <code>MicrosoftSigninSettings</code> plus <code>set_by uuid references users(id)</code> and <code>updated_at</code>, <code>session_hours</code> checked 1 to 720; <code>microsoft_signins (state_hash bytea primary key, binding_hash bytea not null, key_id, seal_nonce, ciphertext</code> typed as the <code>secrets</code> table&rsquo;s sealed columns<code>, next text not null, quiet boolean not null, expires_at timestamptz not null)</code> with an index on <code>expires_at</code>.</li>
+<li>&#9744; <b>Implement</b> the interfaces above. <code>sign_in_unrecorded</code> reads <code>password_hash</code> as <code>Option&lt;String&gt;</code>; with <code>None</code> it checks the dummy hash (same cost as a wrong password) and fails with reason <code>no_password</code>. <code>put_microsoft_signin</code> deletes expired rows, then the oldest beyond 999, then inserts, in one transaction. <code>put_microsoft_signin_settings</code> records <code>settings.microsoft_signin</code> with no secret value.</li>
+<li>&#9744; <b>Run the tests; they pass.</b> Also run <code>cargo test -p records --test accounts</code> (password sign-in unchanged).</li>
+<li>&#9744; <b>Commit</b> &ldquo;Let accounts have no password, and sessions a chosen length&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 2: Turning a Microsoft identity into a session</h2>
+<p><b>Files.</b> Modify <code>crates/records/src/microsoft.rs</code>, <code>crates/records/tests/microsoft_accounts.rs</code>, <code>crates/records/src/lib.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 1&rsquo;s <code>start_session</code>. Produces:</p>
+<pre>pub struct EntraIdentity { pub tenant_id: Uuid, pub object_id: Uuid, pub email: String, pub name: String }
+pub enum AccountOutcome { Existing, Created, Linked }
+pub enum MicrosoftSignInError { AccountExists, Disabled, InvalidEmail, Db(DbError) }
+pub enum MicrosoftLink { Linked, ConnectNext }
+impl Db {
+  pub async fn sign_in_microsoft(&amp;self, who: &amp;EntraIdentity, lifetime: time::Duration)
+      -&gt; Result&lt;(Session, SessionToken, AccountOutcome), MicrosoftSignInError&gt;;
+  pub async fn set_microsoft_connect_next(&amp;self, actor: UserId, user: UserId, on: bool) -&gt; Result&lt;(), AccountError&gt;;
+  pub async fn remove_microsoft_link(&amp;self, actor: UserId, user: UserId) -&gt; Result&lt;bool, AccountError&gt;; // false: had none
+  pub async fn microsoft_links(&amp;self) -&gt; Result&lt;HashMap&lt;UserId, MicrosoftLink&gt;, DbError&gt;;
+}</pre>
+<p><code>sign_in_microsoft</code>, in one transaction (emails compared trimmed and lower-cased, as password sign-in does):</p>
+<ol class="band">
+<li>A link for (tenant, object) exists: that account. Disabled: <code>Disabled</code>. Otherwise its name follows <code>who.name</code> and its email follows <code>who.email</code> unless another account has that email (then the email stays and <code>account.microsoft_details_changed</code> says <code>{"email_kept": true}</code>); any change records <code>account.microsoft_details_changed</code> with the changed field names only. <code>last_sign_in_at</code> is set. Outcome <code>Existing</code>.</li>
+<li>No link, and an account has the email: if it is marked <code>microsoft_connect_next</code>, has no link and is not disabled, it is linked, the mark cleared, <code>account.microsoft_linked</code> recorded with <code>{"by": "connect_next"}</code>; outcome <code>Linked</code>. Marked but disabled: <code>Disabled</code>. Otherwise <code>AccountExists</code>.</li>
+<li>No link, no such email: a new account (no password, not an administrator), with the account-creation event <code>create_user</code> records and <code>{"via": "microsoft"}</code> in its detail, and its link; outcome <code>Created</code>. An email that fails the existing email check is <code>InvalidEmail</code>; a name longer than 60 characters is cut to 60.</li>
+<li>Then <code>start_session(user, lifetime, Microsoft)</code> and <code>sign_in.microsoft</code> with <code>{"account": "existing"|"created"|"linked"}</code>. A unique-key clash with a sign-in of the same person running at once is retried once from step 1.</li>
+</ol>
+<p><code>remove_microsoft_link</code> deletes the link, ends the account&rsquo;s sessions whose <code>signed_in_with</code> is <code>microsoft</code>, and records <code>account.microsoft_unlinked</code>. Both admin functions need an enabled administrator <code>actor</code> (<code>AccountError::Forbidden</code> otherwise) and <code>NotFound</code> for an unknown user; <code>set_microsoft_connect_next</code> records <code>account.microsoft_connect_next</code>.</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing tests:</b>
+<pre>first_sign_in_creates_an_account_without_a_password      // outcome Created; has_password false; is_admin false
+second_sign_in_finds_the_same_account_by_object_id       // email changed in `who`: same user id, email updated
+email_of_another_account_is_not_taken                    // email stays; details_changed event has email_kept
+existing_email_is_refused_until_marked                    // AccountExists; mark it; then Linked and mark cleared
+email_match_ignores_case_and_spaces                       // " Ann@X.Test " against ann@x.test: AccountExists
+disabled_account_is_refused                               // linked + disabled: Disabled; no session row added
+another_tenant_same_object_id_is_another_person           // (t2, same oid): Created, a second user
+removing_the_link_ends_microsoft_sessions_only            // a password session of that user stays live
+only_administrators_may_mark_or_unlink                    // non-admin actor: Forbidden</pre></li>
+<li>&#9744; <b>Run them; they fail.</b></li>
+<li>&#9744; <b>Implement</b> as above.</li>
+<li>&#9744; <b>Run</b> <code>cargo test -p records --test microsoft_accounts</code>; all pass.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Find, link or create the account of a Microsoft sign-in&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 3: Talking to Entra and checking the ID token</h2>
+<p><b>Files.</b> Create <code>crates/server/src/entra.rs</code>, <code>crates/server/tests/data/entra-test-key.pem</code>. Modify <code>crates/server/Cargo.toml</code>, <code>crates/server/src/lib.rs</code> (module; an <code>EntraKeys</code> in the state with a getter), <code>crates/server/src/graph_signin.rs</code> (make <code>read_body</code>, <code>parse_body</code>, <code>error_codes</code>, <code>random_text</code>, <code>s256</code> <code>pub(crate)</code>; no behaviour change).</p>
+<p><b>Interfaces produced.</b></p>
+<pre>pub(crate) struct Expected { pub issuer: String, pub client_id: String, pub tenant_id: String, pub nonce: Wiped }
+pub(crate) enum Refusal { NotAllowed, Failed }   // NotAllowed: wrong tid, no ShareCraft.User role, guest
+pub(crate) const USER_ROLE: &amp;str = "ShareCraft.User";
+pub(crate) fn issuer(bases: &amp;GraphBases, tenant: &amp;str) -&gt; String;
+pub(crate) fn authorize_url(bases: &amp;GraphBases, tenant: &amp;str, client_id: &amp;str, redirect: &amp;str,
+    state: &amp;str, nonce: &amp;str, challenge: &amp;str, quiet: bool) -&gt; Result&lt;Url, Refusal&gt;;
+pub(crate) async fn redeem(client: &amp;reqwest::Client, bases: &amp;GraphBases, tenant: &amp;str, client_id: &amp;str,
+    secret: &amp;str, code: &amp;str, redirect: &amp;str, verifier: &amp;str) -&gt; Result&lt;Wiped, Refusal&gt;; // the ID token only
+pub(crate) fn token_kid(id_token: &amp;str) -&gt; Result&lt;String, Refusal&gt;;  // alg must be RS256
+pub(crate) fn check_id_token(id_token: &amp;str, key: &amp;RsaPublicKey, expected: &amp;Expected, now: OffsetDateTime)
+    -&gt; Result&lt;records::EntraIdentity, Refusal&gt;;
+pub(crate) struct EntraKeys { .. }   // per tenant; 24 h; refetch on unknown kid at most once a minute
+impl EntraKeys {
+  pub(crate) async fn key(&amp;self, client: &amp;reqwest::Client, bases: &amp;GraphBases, tenant: &amp;str, kid: &amp;str)
+      -&gt; Result&lt;RsaPublicKey, Refusal&gt;;
+  pub(crate) async fn check_tenant(&amp;self, client: &amp;reqwest::Client, bases: &amp;GraphBases, tenant: &amp;str)
+      -&gt; Result&lt;(), Refusal&gt;;     // fetches the keys once; for saving settings
+}</pre>
+<p>The authorize address carries <code>client_id</code>, <code>response_type=code</code>, <code>redirect_uri</code>, <code>scope=openid profile email</code>, <code>state</code>, <code>nonce</code>, <code>code_challenge</code>, <code>code_challenge_method=S256</code>, <code>response_mode=query</code>, and <code>prompt=none</code> only when <code>quiet</code>. <code>redeem</code> posts <code>grant_type=authorization_code</code>, <code>client_id</code>, <code>client_secret</code>, <code>code</code>, <code>redirect_uri</code>, <code>code_verifier</code>, <code>scope=openid profile email</code>; any refusal or unreadable answer is <code>Failed</code>, an access or refresh token in the answer is wiped unread. Keys are the JWKS entries with <code>kty=RSA</code>, a <code>kid</code>, and <code>n</code>/<code>e</code> in base64url; others are skipped.</p>
+<p><code>check_id_token</code> applies section 5 of the design in this order and refuses at the first failure: size (16 KiB) and three parts; header <code>alg</code> RS256 (<code>none</code> and every other value <code>Failed</code>); RS256 PKCS#1 v1.5 signature over <code>header.payload</code>; <code>iss</code> equals <code>expected.issuer</code>; <code>aud</code> equals the client ID (a string, compared lower-case); <code>exp</code> + 300 s &gt; now, <code>nbf</code> (if present) and <code>iat</code> &minus; 300 s &le; now; <code>nonce</code> equals; <code>oid</code> a GUID; <code>tid</code> equals the tenant (else <code>NotAllowed</code>); <code>roles</code> contains <code>ShareCraft.User</code> (else <code>NotAllowed</code>); <code>idp</code> absent or equal to <code>iss</code> (else <code>NotAllowed</code>). Email is <code>email</code>, else <code>preferred_username</code>, else <code>Failed</code>; name is <code>name</code>, else the email. Decoded claims are wiped after.</p>
+<ol class="band">
+<li>&#9744; <b>Add the dependency</b> (<code>rsa</code>, see rulings) and generate the test key once with a throwaway program or <code>openssl genrsa 2048</code>, saved as PEM with a first line comment-free; record its origin in a line of <code>crates/server/tests/data/README.txt</code>. Check <code>cargo tree -p server -e normal -i ring</code> and <code>-i rustls</code> print nothing and <code>cargo xtask licences</code> passes.</li>
+<li>&#9744; <b>Write the failing unit tests</b> in <code>entra.rs</code>&rsquo;s test module. A helper signs claims with the test key (<code>rsa::pkcs1v15::SigningKey&lt;Sha256&gt;</code>, dev-dependency feature only). Start from a good token for tenant <code>3a5b1c2d-0000-4000-8000-1234567890ab</code>, client <code>11111111-2222-4333-8444-555555555555</code>, nonce <code>n-1</code>, role <code>ShareCraft.User</code>:
+<pre>good_token_gives_the_identity            // tenant, oid, email "ann@contoso.test", name "Ann Example"
+email_falls_back_to_preferred_username   // no email claim
+each_check_refuses_on_its_own            // one case per row; expected refusal:
+  alg "none", alg "HS256", bad signature, other key                 -&gt; Failed
+  iss other tenant, aud other client, exp 301 s ago, nbf 301 s ahead -&gt; Failed
+  iat 301 s ahead, nonce "n-2", oid missing, oid "not-a-guid"       -&gt; Failed
+  tid other tenant, roles missing, roles ["Other"], idp "https://sts.windows.net/9999.../"
+                                                                     -&gt; NotAllowed
+clock_allowance_is_five_minutes          // exp 299 s ago passes; nbf 299 s ahead passes
+oversized_token_is_refused               // 16 KiB + 1: Failed
+authorize_url_has_exactly_the_parameters // query pairs as listed; prompt=none only when quiet
+unknown_kid_refetches_once               // a local axum server serving keys; first set lacks kid B,
+                                         // second has it: key(B) Ok after one refetch; a third
+                                         // unknown kid within 60 s: Failed with no further fetch
+keys_are_cached_for_a_day                // two key() calls, one fetch</pre></li>
+<li>&#9744; <b>Run them; they fail</b> (<code>cargo test -p server --lib entra</code>).</li>
+<li>&#9744; <b>Implement</b> <code>entra.rs</code>.</li>
+<li>&#9744; <b>Run them; they pass.</b> Clippy clean.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Check Microsoft ID tokens properly&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 4: The &ldquo;Microsoft sign-in&rdquo; settings</h2>
+<p><b>Files.</b> Create <code>crates/server/src/api/microsoft_signin.rs</code>, <code>crates/server/tests/microsoft_signin.rs</code>. Modify <code>crates/server/src/secret_store.rs</code>, <code>crates/server/src/api/mod.rs</code>, <code>crates/server/src/api/admin.rs</code> (overview attention item), <code>web/sharing.html</code>, <code>web/sharing.js</code>, <code>web/admin-settings-index.js</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 1&rsquo;s settings functions and Task 3&rsquo;s <code>EntraKeys::check_tenant</code>. Produces:</p>
+<pre>impl SecretStore {   // always the key file, never the provider; for short-lived rows only
+  pub fn seal_local(&amp;self, plain: &amp;[u8], context: &amp;[u8]) -&gt; Result&lt;SealedRow, SecretError&gt;;
+  pub fn open_local(&amp;self, sealed: &amp;SealedRow, context: &amp;[u8]) -&gt; Result&lt;Vec&lt;u8&gt;, SecretError&gt;;
+}
+pub(crate) const SECRET_CONTEXT: &amp;[u8] = b"sharecraft microsoft sign-in client secret";
+pub(crate) async fn active_settings(state: &amp;AppState) -&gt; Result&lt;Option&lt;MicrosoftSigninSettings&gt;, ApiError&gt;;
+    // Some only when enabled and tenant, client and secret are all saved
+pub(crate) fn redirect_uri(state: &amp;AppState) -&gt; String;
+    // production: {public origin}/api/auth/microsoft/callback; development: http://localhost:{listen port}/api/auth/microsoft/callback</pre>
+<p>Routes, administrators only (<code>403</code> otherwise):</p>
+<div class="scroll"><table>
+<thead><tr><th>Route</th><th>Behaviour</th></tr></thead>
+<tbody>
+<tr><td><code>GET /api/settings/microsoft-signin</code></td><td><code>{enabled, active, tenant_id, client_id, secret_saved, secret_expires, secret_expiring, session_hours, redirect_uri, app_role: "ShareCraft.User", last_outcome, last_outcome_at}</code>. <code>secret_expiring</code> is true within 30 days of the date. Never the secret.</td></tr>
+<tr><td><code>PUT /api/settings/microsoft-signin {enabled, tenant_id, client_id, client_secret?, secret_expires?, session_hours}</code></td><td>GUIDs (lower-cased) else <code>400 invalid_request</code>; <code>common</code>, <code>organizations</code>, <code>consumers</code> are not GUIDs and so refused; session hours 1&ndash;720. <code>enabled: true</code> without a secret saved or given: <code>422 microsoft_signin_incomplete</code>. Before anything is kept, <code>check_tenant</code>: failure is <code>422 microsoft_signin_check_failed</code> with message &ldquo;Microsoft does not know that tenant ID. Check it in the Entra admin centre.&rdquo; A new secret goes through <code>secret_store().put</code> with <code>SECRET_CONTEXT</code>; a replaced one is forgotten after the row commits, as <code>put_tenant</code> does. Answers like <code>GET</code>.</td></tr>
+</tbody></table></div>
+<p>Public: <code>GET /api/auth/microsoft</code> answers <code>{enabled: bool, quiet: bool}</code> (<code>enabled</code> = active settings; <code>quiet</code> = enabled and the quiet-return cookie present). The admin overview gets an attention item &ldquo;The Microsoft sign-in secret runs out on {date}. Make a new one in Entra and enter it on the Microsoft sign-in settings.&rdquo; linking to <code>/sharing.html#microsoft-signin</code> while <code>secret_expiring</code>.</p>
+<p>Page: a &ldquo;Microsoft sign-in&rdquo; section in <code>sharing.html</code> (id <code>microsoft-signin</code>), following the Microsoft 365 section&rsquo;s layout: on/off switch, tenant ID, client ID, client secret (write-only, &ldquo;Saved&rdquo; when one is), secret expiry date, session length in hours, the redirect address and the app role value each with a copy button, the last outcome, and Save. An entry in <code>admin-settings-index.js</code>: key <code>microsoft-signin</code>, label &ldquo;Microsoft sign-in (single sign-on)&rdquo;, section &ldquo;Sharing settings&rdquo;, keywords <code>entra azure sso single sign-on work school account tenant</code>.</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing route tests</b> in <code>tests/microsoft_signin.rs</code> (server from <code>common::TestServer</code> with <code>graph_test_bases</code> pointing at a small local keys server):
+<pre>settings_are_for_administrators_only
+off_until_tenant_client_and_secret_are_saved     // GET /api/auth/microsoft enabled false at each stage, true at the end
+wrong_tenant_is_refused_and_nothing_saved        // keys server answers 400 for that tenant: 422, GET unchanged
+the_secret_never_comes_back                       // GET body and the settings event contain no secret text
+replacing_the_secret_forgets_the_old_one
+session_hours_out_of_range_is_refused             // 0 and 721: 400</pre></li>
+<li>&#9744; <b>Run them; they fail.</b></li>
+<li>&#9744; <b>Implement</b> the store functions, routes, overview item and page.</li>
+<li>&#9744; <b>Run</b> the new tests, <code>cargo test -p server --test admin_centre</code> and <code>node --test web/admin-settings-index.test.mjs</code> if it exists; all pass. Check the page in the browser preview against a local server: the section renders, saves, and the copy buttons copy.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Add the Microsoft sign-in settings&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 5: The sign-in flow</h2>
+<p><b>Files.</b> Modify <code>crates/server/src/api/microsoft_signin.rs</code>, <code>crates/server/src/auth.rs</code>, <code>crates/server/src/api/session.rs</code>, <code>crates/server/src/deployment.rs</code>, <code>crates/server/src/api/mod.rs</code>, <code>crates/server/tests/microsoft_signin.rs</code>. Create <code>crates/server/tests/fake_entra.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 1&ndash;4. Changes and produces:</p>
+<pre>pub(crate) fn session_cookie(deployment: &amp;Deployment, token: &amp;SessionToken, lifetime: time::Duration) -&gt; String;
+    // every existing caller passes records::SESSION_LIFETIME
+impl Deployment { pub fn named_cookie(&amp;self, base: &amp;'static str) -&gt; String; }  // "__Host-{base}" in production
+pub(crate) const BINDING_COOKIE: &amp;str = "sharecraft_ms_signin";   // Max-Age 600
+pub(crate) const QUIET_COOKIE: &amp;str = "sharecraft_ms";            // value "1", Max-Age 34560000 (400 days)
+pub(crate) fn safe_next(next: Option&lt;&amp;str&gt;) -&gt; String;             // a same-site path, else "/"</pre>
+<p><code>GET /api/auth/microsoft/start?next=&amp;prompt=none</code>:</p>
+<ol class="band">
+<li>Address throttle as password sign-in (<code>address_throttle().try_begin</code>); refused: redirect to <code>/signin.html?microsoft=failed</code>. Not active: same with <code>failed</code>.</li>
+<li>New verifier, state, nonce and binding value (32 random bytes each, base64url); the verifier and nonce sealed together with <code>seal_local</code> under context <code>b"sharecraft microsoft sign-in pending"</code>; <code>put_microsoft_signin</code> with the state hash, the binding hash, <code>safe_next(next)</code>, <code>quiet = prompt == Some("none")</code> (any other <code>prompt</code> value is ignored), expiry 10 minutes.</li>
+<li><code>302</code> to <code>authorize_url</code>, with <code>Set-Cookie</code> for the binding cookie (<code>deployment.cookie_attributes()</code>, <code>Max-Age=600</code>), <code>Cache-Control: no-store</code>, <code>Referrer-Policy: no-referrer</code>.</li>
+</ol>
+<p><code>GET /api/auth/microsoft/callback?code&amp;state</code> or <code>?error&amp;state</code>; every answer is a <code>302</code> with <code>no-store</code> and <code>no-referrer</code> and clears the binding cookie:</p>
+<ol class="band">
+<li>Address throttle; refused: <code>failed</code>.</li>
+<li>No state, unknown, used or expired (<code>take_microsoft_signin</code>): <code>expired</code>. Binding cookie missing or its hash differs: <code>expired</code> (the row is already taken, so it cannot be retried).</li>
+<li><code>error</code> present: on a quiet attempt, redirect to <code>/signin.html?microsoft=quiet&amp;next=…</code> and count no failure; otherwise <code>failed</code>. Microsoft&rsquo;s description is never read.</li>
+<li>Open the sealed row; read the secret through <code>secret_store().get</code>; <code>redeem</code>; <code>token_kid</code>; <code>EntraKeys::key</code>; <code>check_id_token</code> with <code>issuer(bases, tenant)</code>. <code>NotAllowed</code> &rarr; <code>not_allowed</code>, <code>Failed</code> &rarr; <code>failed</code>.</li>
+<li><code>sign_in_microsoft(identity, hours(session_hours))</code>: <code>AccountExists</code> &rarr; <code>account_exists</code>, <code>Disabled</code> &rarr; <code>disabled</code>, <code>InvalidEmail</code> &rarr; <code>failed</code>.</li>
+<li>Success: <code>note_microsoft_outcome("ok")</code>; set the session cookie with the Microsoft lifetime and the quiet cookie; redirect to <code>next</code>. Failure: <code>note_microsoft_outcome(reason)</code>, <code>sign_in.microsoft_refused {reason, address}</code>, a throttle failure (not for <code>quiet</code>), redirect to <code>/signin.html?microsoft={reason}&amp;next=…</code>.</li>
+</ol>
+<p><code>DELETE /api/session</code> also clears the quiet cookie (<code>Max-Age=0</code>).</p>
+<p>The fake Entra (<code>tests/fake_entra.rs</code>, a module the test file includes) is a local axum server answering <code>/{tenant}/discovery/v2.0/keys</code> with the test key&rsquo;s JWK, <code>/{tenant}/oauth2/v2.0/token</code> by checking <code>client_secret</code>, <code>code_verifier</code> (S256 of it equals the challenge it saw) and <code>redirect_uri</code>, and answering an ID token it signs from claims the test chose for that code. The test plays the browser: calls <code>start</code>, reads the <code>Location</code>, takes state and nonce from it, gives the fake the claims (with that nonce) for a code, and calls the callback with code, state and the binding cookie.</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing tests</b> in <code>tests/microsoft_signin.rs</code>:
+<pre>first_sign_in_lands_signed_in_on_next            // 302 to next; GET /api/me works; sign_in.microsoft created
+session_lasts_the_configured_hours               // cookie Max-Age 43200; session expires_at ~ now+12h
+not_assigned_role_missing_is_not_allowed          // ?microsoft=not_allowed; no session; refused event
+guest_is_not_allowed                              // idp differs from iss
+existing_email_gives_account_exists_then_mark_links
+disabled_account_is_refused
+a_callback_works_once                             // the same callback again: ?microsoft=expired; one session only
+missing_or_wrong_binding_cookie_is_expired
+expired_state_is_expired                          // row expiry in the past
+quiet_attempt_error_returns_quietly               // start?prompt=none; callback error=login_required:
+                                                  // ?microsoft=quiet; no throttle failure counted
+sign_out_clears_the_quiet_cookie                  // DELETE /api/session sets sharecraft_ms Max-Age=0
+quiet_flag_follows_the_cookie                     // GET /api/auth/microsoft quiet true with it, false without
+next_is_a_same_site_path_only                     // //evil.example, /\evil.example, https://evil.example,
+                                                  // /%2F%2Fevil, "/a\u0007" -&gt; "/"; "/sites/x?y=1" kept
+refused_callbacks_count_against_the_address       // 30 refused: the 31st start is ?microsoft=failed
+no_secret_in_any_answer_event_or_log              // client secret, code, verifier, ID token, binding value
+                                                  // appear in no answer body, Location, event detail or server log</pre></li>
+<li>&#9744; <b>Run them; they fail.</b></li>
+<li>&#9744; <b>Implement</b> the routes, cookies and sign-out change.</li>
+<li>&#9744; <b>Run</b> the new suite, <code>cargo test -p server --test accounts</code>, <code>--test production</code>, <code>--test two_sessions</code> and <code>--lib auth</code>; all pass.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Sign in with Microsoft&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 6: Microsoft accounts on the people page</h2>
+<p><b>Files.</b> Modify <code>crates/server/src/api/admin.rs</code>, <code>crates/server/src/api/mod.rs</code>, <code>crates/server/tests/microsoft_signin.rs</code>, <code>web/people.js</code>, <code>web/people-view.js</code>, <code>web/people-view.test.mjs</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 2&rsquo;s <code>microsoft_links</code>, <code>set_microsoft_connect_next</code>, <code>remove_microsoft_link</code>, Task 1&rsquo;s <code>has_password</code>. <code>Person</code> in <code>GET /api/admin/users</code> gains <code>microsoft: "linked" | "connect_next" | null</code> and <code>has_password: bool</code> (read for all users in one query, not one per person). New routes, administrators only: <code>PUT /api/admin/users/{id}/microsoft/connect-next {on: bool}</code> and <code>DELETE /api/admin/users/{id}/microsoft</code> (<code>404</code> when there is no link).</p>
+<p>The people list shows &ldquo;Microsoft&rdquo; beside a linked account and &ldquo;Connects at next Microsoft sign-in&rdquo; beside a marked one. The person&rsquo;s actions gain &ldquo;Connect at next Microsoft sign-in&rdquo; (or &ldquo;Don&rsquo;t connect&rdquo; when marked; hidden when linked) and &ldquo;Remove Microsoft link&rdquo; (when linked; its confirmation says &ldquo;{name} will be signed out of sessions started with Microsoft. Without a password they can&rsquo;t sign in until they have one.&rdquo;, the second sentence only when <code>has_password</code> is false).</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing tests:</b> route tests <code>people_list_shows_microsoft_state_and_password</code>, <code>connect_next_and_remove_need_an_administrator</code>, <code>remove_without_link_is_404</code>; and in <code>people-view.test.mjs</code> the badge text for each state and which actions show.</li>
+<li>&#9744; <b>Run them; they fail.</b></li>
+<li>&#9744; <b>Implement.</b></li>
+<li>&#9744; <b>Run</b> them and <code>cargo test -p server --test admin_centre</code>; all pass. Check the page in the browser preview.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Show and manage Microsoft links on the people page&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 7: The sign-in page</h2>
+<p><b>Files.</b> Modify <code>web/signin.html</code>, <code>web/signin.js</code>, <code>web/signin.test.mjs</code>, <code>web/style.css</code> if needed. Create <code>web/signin-microsoft.js</code>.</p>
+<p><b>Interfaces.</b> Consumes <code>GET /api/auth/microsoft</code> and the reason codes. <code>signin-microsoft.js</code> exports pure functions:</p>
+<pre>export function microsoftSentence(reason)          // the exact sentence for each code; '' for 'quiet' and unknown
+export function startHref(next, quiet)              // '/api/auth/microsoft/start?next=' + encoded safeNext(next) [+ '&amp;prompt=none']
+export function shouldTryQuietly(info, search)      // info.enabled &amp;&amp; info.quiet &amp;&amp; no 'microsoft' parameter in search</pre>
+<p>The page holds a hidden &ldquo;Sign in with Microsoft&rdquo; link button (ShareCraft&rsquo;s own button style, a plain four-square mark drawn in CSS or inline SVG, not Microsoft&rsquo;s artwork) above the form, with an &ldquo;or&rdquo; divider. <code>signin.js</code> asks <code>GET /api/auth/microsoft</code>: when <code>shouldTryQuietly</code>, it goes to <code>startHref(next, true)</code> at once; when enabled, it shows the button pointing at <code>startHref(next, false)</code>; a <code>microsoft</code> parameter&rsquo;s sentence goes into the existing <code>#error</code> status region. The email and password form stays as it is.</p>
+<ol class="band">
+<li>&#9744; <b>Write the failing tests</b> in <code>signin.test.mjs</code>: every reason code&rsquo;s exact sentence (from Global constraints), <code>quiet</code> and an unknown code give <code>''</code>; <code>startHref</code> encodes <code>next</code> and falls back to <code>/</code> for <code>//evil.example</code>; <code>shouldTryQuietly</code> is false with <code>?microsoft=quiet</code> or <code>?microsoft=failed</code>, false when not enabled, true otherwise with the cookie flag.</li>
+<li>&#9744; <b>Run them; they fail</b> (<code>node --test web/signin.test.mjs</code>).</li>
+<li>&#9744; <b>Implement.</b></li>
+<li>&#9744; <b>Run them; they pass.</b> In the browser preview against a local server with fake settings: the button shows only when enabled, a <code>?microsoft=not_allowed</code> address shows the sentence, and keyboard focus order is button, email, password, Sign in.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Offer Microsoft sign-in on the sign-in page&rdquo;.</li>
+</ol>
+
+<!-- ======================================================================================= -->
+<h2>Task 8: Guide and records</h2>
+<p><b>Files.</b> Create <code>microsoft-signin-guide.html</code>. Modify <code>BUILDING.html</code>, <code>scope.html</code>, <code>sequencing.html</code>.</p>
+<ol class="band">
+<li>&#9744; <b>Write the guide</b> (HTML, banded rows, same style as this plan) for the customer&rsquo;s IT and the ShareCraft administrator: the six steps of design section 7 in order, with the redirect address and app role value as shown on the settings page; what the person sees when not assigned (Microsoft&rsquo;s own AADSTS50105 page, so it shows in Entra&rsquo;s sign-in logs, not ShareCraft&rsquo;s); renewing the secret before its date; and &ldquo;When you remove someone who uses DriveCraft, ask the ShareCraft administrator to disable their account: a paired computer keeps syncing until then.&rdquo;</li>
+<li>&#9744; <b>BUILDING.html:</b> the <code>rsa</code> dependency, why it does not bring <code>ring</code>, and D451&rsquo;s note that RUSTSEC-2023-0071 concerns decryption timing and not public-key signature checks.</li>
+<li>&#9744; <b>scope.html</b> SC-11 and <b>sequencing.html</b> stage 2: say Microsoft Entra ID sign-in is built (this branch, decisions D446&ndash;D468) and that other providers are not.</li>
+<li>&#9744; <b>Commit</b> &ldquo;Write the Microsoft sign-in guide and records&rdquo;.</li>
+</ol>
+
+<h2>After the tasks</h2>
+<ul class="band">
+<li>A whole-branch review on the most capable model, with security in focus (token checks, cookies, open redirect, secrets in logs).</li>
+<li>Then the owner decides about pushing for CI, merging and deploying to melli. Trying it for real needs an app registration in the owner&rsquo;s own Microsoft 365 organisation with one assigned and one unassigned test person (design section 10); creating it is the owner&rsquo;s, or Claude&rsquo;s on the owner&rsquo;s explicit yes.</li>
+</ul>
+</main>
+</body>
+</html>
