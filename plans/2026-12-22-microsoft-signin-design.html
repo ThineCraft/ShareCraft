@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Signing in with a work or school Microsoft account: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Signing in with a work or school Microsoft account: design</h1>
+<p class="sub">Design, 22 December 2026. Scope item SC-11 (&ldquo;Integrate an agreed identity provider and single sign-on&rdquo;) and sequencing stage 2, for the identity provider the owner has now chosen: Microsoft Entra ID. Decisions D446 to D468. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> One ShareCraft server is tied to one organisation&rsquo;s Entra (its tenant). The sign-in page gets a &ldquo;Sign in with Microsoft&rdquo; button. ShareCraft sends the person to Microsoft, Microsoft lets in only the people that organisation&rsquo;s IT has assigned to the ShareCraft app, and sends them back with a signed ID token. ShareCraft checks the token fully (signature against Microsoft&rsquo;s published keys, issuer, audience, tenant, expiry, nonce), finds the account linked to that person&rsquo;s permanent Microsoft ID, creating it on their first sign-in, and starts an ordinary ShareCraft session that lasts a working day. Everything after that (pages, permissions, DriveCraft pairing, live rooms) works exactly as for a password account. Password sign-in stays for accounts that have a password.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner wants to use ShareCraft for a work project for a customer: &ldquo;ShareCraft and DriveCraft can do 90% of what they need but I also promised them single sign in.&rdquo; (Owner, 22 December 2026.) The customer&rsquo;s people already have Microsoft work accounts; asking them to keep a separate ShareCraft password is what they were promised they would not have to do, and the customer&rsquo;s IT expects to control who gets in from the place they manage people.</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>A person the customer&rsquo;s IT has assigned to ShareCraft signs in with &ldquo;Sign in with Microsoft&rdquo;, with no ShareCraft password, and lands on their usual start page.</li>
+<li>Only that customer&rsquo;s organisation, and only the people assigned to the app in it, can get in through Microsoft (owner: &ldquo;Specific people from their organization&rdquo;).</li>
+<li>The first sign-in of an assigned person creates their ShareCraft account, with their name and work email; no administrator has to add them first.</li>
+<li>Removing a person in Entra stops them signing in to ShareCraft in the browser within a working day, without anyone touching ShareCraft. (A DriveCraft they already paired keeps syncing until the account is disabled in ShareCraft: D468.)</li>
+<li>DriveCraft pairing works for Microsoft accounts with no DriveCraft change, because it already pairs through the browser session.</li>
+<li>It works the same on Windows and Linux, on melli and in the customer&rsquo;s Azure (owner: &ldquo;hosted in their azure&rdquo;).</li>
+</ul>
+<h3>Not in this step</h3>
+<ul class="band">
+<li>The installers for the customer&rsquo;s Azure (Windows service, Linux apt and wget setup, bundled or existing PostgreSQL). Owner, 22 December 2026: a separate project, after this one (&ldquo;finish Microsoft Sign in first&rdquo;).</li>
+<li>Other sign-in providers (Google, Okta, generic OpenID Connect). Owner chose &ldquo;Built into ShareCraft&rdquo; for Microsoft over a general provider layer.</li>
+<li>More than one organisation per server, guests from other organisations through Microsoft, and personal Microsoft accounts.</li>
+<li>Entra groups becoming ShareCraft groups, or Entra app roles deciding ShareCraft permissions. ShareCraft&rsquo;s own groups and roles keep deciding what a person can see and do.</li>
+<li>Signing the person out of Microsoft when they sign out of ShareCraft (single sign-out).</li>
+<li>Multi-factor sign-in for password accounts. Microsoft accounts get whatever the customer&rsquo;s Entra requires.</li>
+</ul>
+<h3>Must not happen (anti-goals)</h3>
+<ul class="band">
+<li>Someone outside the configured organisation, or not assigned in it, ending up signed in.</li>
+<li>A Microsoft sign-in taking over an existing ShareCraft account because the email matches (email is not proof of identity: it can be renamed, reused or set by the person).</li>
+<li>A token accepted without checking its signature, or a token from a sign-in that this browser did not start (login CSRF).</li>
+<li>A secret (client secret, token, code) written to a log, an event, the page, or built into the executable.</li>
+<li>Password sign-in changing for the people who use it today.</li>
+</ul>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>What it trades</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>Built into ShareCraft, Microsoft only</b>: ShareCraft runs the OpenID Connect sign-in with Entra itself, reusing the PKCE, state and redirect plumbing of the SharePoint administrator sign-in (<code>graph_signin.rs</code>).</td><td>Works on every host and installer; nothing for the customer to run; Microsoft-specific checks (tenant, object ID) handled directly. Needs real token validation, which the administrator sign-in lacks.</td><td><b>Chosen</b> (owner, 22 December 2026: &ldquo;Built into ShareCraft&rdquo;).</td></tr>
+<tr><td>Built in, for any OpenID Connect provider, Microsoft first.</td><td>Open to Google or Okta later; more settings and edge cases now; the Entra-only parts (tenant, assignment) still need their own handling.</td><td>Not chosen. The code is kept to standard OpenID Connect where it costs nothing, so a second provider later is an addition, not a rewrite.</td></tr>
+<tr><td>Azure App Service authentication in front of ShareCraft, passing the person&rsquo;s identity in headers.</td><td>Almost no sign-in code; only on App Service, not on melli or a VM, not with the Windows or Linux installers; DriveCraft pairing and sign-out awkward; trusting headers is a new risk.</td><td>Dropped.</td></tr>
+</tbody></table></div>
+
+<h2>3. How a sign-in works</h2>
+<ol class="band">
+<li>The sign-in page shows &ldquo;Sign in with Microsoft&rdquo; above the email and password form when Microsoft sign-in is configured (section 7). The button is a link to <code>GET /api/auth/microsoft/start</code>, carrying the page the person was going to (<code>next</code>, a same-site path only).</li>
+<li><code>start</code> makes a fresh PKCE verifier, state and nonce (32 random bytes each, as D118), keeps them server-side keyed by the SHA-256 of the state for 10 minutes, sets a short-lived <code>HttpOnly</code>, <code>Secure</code>, <code>SameSite=Lax</code> cookie holding a random binding value also stored with the state, and redirects (302) to <code>https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize</code> with <code>client_id</code>, <code>response_type=code</code>, <code>redirect_uri</code>, <code>scope=openid profile email</code>, <code>state</code>, <code>nonce</code>, <code>code_challenge</code> (S256) and <code>response_mode=query</code>.</li>
+<li>Microsoft signs the person in (or recognises them silently), applies the organisation&rsquo;s own rules (multi-factor, conditional access, &ldquo;assignment required&rdquo;) and redirects back to <code>GET /api/auth/microsoft/callback?code&hellip;&amp;state&hellip;</code>, or with <code>error=&hellip;</code>.</li>
+<li>The callback looks up the state, checks the binding cookie matches it (so only the browser that started the sign-in can finish it), and removes the state so it is used once.</li>
+<li>It redeems the code at the tenant&rsquo;s token endpoint with the PKCE verifier and the client credential (section 7), asking for nothing but the ID token.</li>
+<li>It validates the ID token (section 5), then finds or creates the account (section 4), records an event, starts a session (section 6), sets the session cookie and redirects to <code>next</code>.</li>
+<li>Any failure redirects to the sign-in page with a short reason code (<code>?microsoft=not_allowed</code>, <code>expired</code>, <code>failed</code>, <code>account_exists</code>, <code>disabled</code>), which the page turns into a plain sentence. The reason never includes Microsoft&rsquo;s error text.</li>
+</ol>
+<p><b>Claude&rsquo;s call:</b> the callback is a full-page redirect flow, not the popup-and-poll flow the SharePoint administrator sign-in uses. A person signing in has no page yet to poll from, and a redirect is what every Microsoft single sign-on looks like.</p>
+
+<h2>4. Accounts and the link to Microsoft</h2>
+<ul class="band">
+<li><b>The link is the person&rsquo;s Microsoft identity, not their email.</b> A new table links a ShareCraft user to an Entra identity: provider (<code>entra</code>), tenant ID (<code>tid</code>), object ID (<code>oid</code>), when it was linked and the last Microsoft sign-in. The pair (tenant, object ID) is unique, and a user has at most one link. The <code>oid</code> is Microsoft&rsquo;s permanent ID for the person in that organisation; it does not change when their name or email does.</li>
+<li><b>First sign-in creates the account</b> when no link exists and no ShareCraft account has the same email. Email comes from the <code>email</code> claim, else <code>preferred_username</code>; name from <code>name</code>, else the email. The account has no password and is not an administrator.</li>
+<li><b>An existing account with the same email is never linked automatically.</b> The sign-in stops with &ldquo;An account with this email already exists in ShareCraft. Ask an administrator to connect it to your Microsoft account.&rdquo; An administrator can mark that account &ldquo;connect at next Microsoft sign-in&rdquo; in the admin centre; the next Microsoft sign-in whose email matches it then links it, and the mark is cleared. (Claude&rsquo;s call: this keeps the owner&rsquo;s own and other existing accounts safe from takeover while still letting them move to Microsoft sign-in.)</li>
+<li><b>Email and name follow Microsoft.</b> On each Microsoft sign-in, the linked account&rsquo;s name and email are updated from the token when they changed, unless the new email belongs to another ShareCraft account, in which case the email is left as it was and an event says so.</li>
+<li><b>Accounts without a password.</b> <code>users.password_hash</code> becomes nullable. A password sign-in to an account with no password fails exactly like a wrong password (same answer, same throttling, same timing). An administrator can still set a password on such an account (it then has both), or remove the link (it then needs a password to sign in).</li>
+<li><b>Disabling</b> in ShareCraft keeps working as today and also stops Microsoft sign-in to that account.</li>
+<li><b>Administrators.</b> The first administrator is still made with <code>add-user --admin</code> and a password. Any account, including a Microsoft one, can be made an administrator in the admin centre. (Claude&rsquo;s call.)</li>
+</ul>
+
+<h2>5. Checking the ID token</h2>
+<p>The SharePoint administrator sign-in reads the ID token without checking its signature, issuer, audience or expiry (<code>graph_signin.rs</code>, D121-era), which is acceptable for learning which administrator signed in to a setup run but not for letting people into ShareCraft. User sign-in checks all of the following, and refuses the sign-in if any fails:</p>
+<div class="scroll"><table>
+<thead><tr><th>Check</th><th>Rule</th></tr></thead>
+<tbody>
+<tr><td>Signature</td><td>RS256 only (any other <code>alg</code>, including <code>none</code>, is refused). The key is the one with the token&rsquo;s <code>kid</code> from <code>https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys</code>. Keys are cached for 24 hours; an unknown <code>kid</code> refetches at most once a minute.</td></tr>
+<tr><td>Issuer</td><td><code>iss</code> equals <code>https://login.microsoftonline.com/{tenant}/v2.0</code> for the configured tenant ID.</td></tr>
+<tr><td>Audience</td><td><code>aud</code> equals the configured client ID.</td></tr>
+<tr><td>Tenant</td><td><code>tid</code> equals the configured tenant ID.</td></tr>
+<tr><td>Time</td><td><code>exp</code> in the future and <code>nbf</code> (when present) and <code>iat</code> not in the future, allowing 5 minutes of clock difference.</td></tr>
+<tr><td>Nonce</td><td><code>nonce</code> equals the one stored with this sign-in&rsquo;s state.</td></tr>
+<tr><td>Identity</td><td><code>oid</code> is present and a GUID.</td></tr>
+<tr><td>Assigned</td><td><code>roles</code> contains <code>ShareCraft.User</code>. The app registration defines that one app role; assigning a person or group to the app in Entra gives them it (D464). This is ShareCraft&rsquo;s own proof that the person was assigned, so a forgotten &ldquo;assignment required&rdquo; switch does not let the whole organisation in.</td></tr>
+<tr><td>Member, not guest</td><td>No <code>idp</code> claim, or <code>idp</code> equal to <code>iss</code>. A guest invited into the customer&rsquo;s organisation carries the customer&rsquo;s <code>tid</code> but an <code>idp</code> naming their home organisation or Microsoft account; they are refused (<code>not_allowed</code>) (D465).</td></tr>
+</tbody></table></div>
+<p>Only Microsoft&rsquo;s worldwide cloud (<code>login.microsoftonline.com</code>) is supported; government and other national clouds are not in this step (D466).</p>
+<p>The signature check must not bring <code>ring</code> or <code>rustls</code> into the server&rsquo;s dependency graph (BUILDING.html, TLS licences, 17 November 2026). Any new crate must be on the licence list. Which crate verifies RS256 is left to the builder within those limits.</p>
+
+<h2>6. Sessions, sign-out and getting back in</h2>
+<ul class="band">
+<li><b>A Microsoft session lasts 12 hours</b> (password sessions keep their 30 days). After that the person goes through Microsoft again; with a live Microsoft session that is a couple of redirects and no password. This is how removing someone in Entra takes effect within a working day. (Claude&rsquo;s call; the length is a setting, <code>SHARECRAFT_ENTRA_SESSION_HOURS</code>, 1 to 720, default 12.) The session row records which way it was signed in.</li>
+<li><b>Going back to Microsoft quietly.</b> A Microsoft sign-in also sets a long-lived, non-secret cookie saying the last sign-in on this browser was Microsoft. When such a browser reaches the sign-in page with no session (typically because the 12 hours ran out), it goes straight to <code>/api/auth/microsoft/start</code> with <code>prompt=none</code> first; if Microsoft answers <code>login_required</code>, <code>interaction_required</code> or any other error, the sign-in page is shown normally with no failure sentence.</li>
+<li><b>Sign-out</b> ends the ShareCraft session and clears the session cookie as today, and also clears the &ldquo;last sign-in was Microsoft&rdquo; cookie, so signing out is never undone by a quiet sign-in. The quiet return is only for a session that ran out (D467). Sign-out does not sign the person out of Microsoft (not in this step).</li>
+<li><b>&ldquo;Sign out everywhere&rdquo;</b> and disabling work as today for Microsoft accounts, including removing DriveCraft device keys.</li>
+<li><b>DriveCraft device keys</b> are not tied to the 12-hour session: a paired DriveCraft keeps syncing until its key is removed. So removing someone in Entra stops new browser sign-ins and new pairings, but an already paired DriveCraft keeps working until an administrator disables the account in ShareCraft. That is accepted (D468).</li>
+</ul>
+
+<h2>7. Configuration and the customer&rsquo;s setup</h2>
+<h3>ShareCraft settings</h3>
+<p>Microsoft sign-in is set up by an administrator in the admin centre, on a &ldquo;Microsoft sign-in&rdquo; page, the same way a Microsoft 365 tenant for SharePoint libraries is entered today (<code>PUT /api/settings/microsoft365/tenants/{id}</code>): no environment variables, and nothing for the installers to know (D462).</p>
+<div class="scroll"><table>
+<thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>Tenant ID</td><td>The organisation&rsquo;s tenant ID (a GUID). Not <code>common</code>, <code>organizations</code> or <code>consumers</code>: one organisation per server (D447).</td></tr>
+<tr><td>Client ID</td><td>The application (client) ID of the ShareCraft app registration in that tenant (a GUID).</td></tr>
+<tr><td>Client secret</td><td>Write-only. Kept by ShareCraft&rsquo;s secret store, exactly as the SharePoint tenant&rsquo;s client secret is: sealed in the database, or in the outside secret provider when one is configured, under the store&rsquo;s own <code>sharecraft-&lt;id&gt;</code> naming. Never in <code>.env</code>, a log or the page, never built in. The page shows only whether one is saved and its expiry date as entered (D452).</td></tr>
+<tr><td>Secret expires on</td><td>The date Entra shows for the secret, entered by the administrator; the admin centre warns 30 days before it.</td></tr>
+<tr><td>Session length</td><td>Hours a Microsoft session lasts, 1 to 720, default 12 (D454).</td></tr>
+<tr><td>On / off</td><td>Microsoft sign-in is offered only when it is on and tenant ID, client ID and secret are all saved. Saving checks the GUIDs and fetches the tenant&rsquo;s signing keys once, to catch a wrong tenant ID straight away.</td></tr>
+</tbody></table></div>
+<p>The redirect address is <code>{SHARECRAFT_PUBLIC_URL}/api/auth/microsoft/callback</code> in production. In development, without a public URL, it is <code>http://localhost:{port}/api/auth/microsoft/callback</code>; any other origin is refused. The page shows the redirect address and the app role to create, each with a copy button.</p>
+<h3>What the customer&rsquo;s IT does (goes in the guide)</h3>
+<ol class="band">
+<li>Entra admin centre &rsaquo; App registrations &rsaquo; New registration: name &ldquo;ShareCraft&rdquo;, <b>Accounts in this organizational directory only</b>, platform <b>Web</b>, redirect URI as above.</li>
+<li>Certificates &amp; secrets &rsaquo; New client secret; give the value to whoever installs ShareCraft, for the secret provider. Note its expiry date.</li>
+<li>App roles &rsaquo; Create app role: display name &ldquo;ShareCraft user&rdquo;, allowed member types <b>Users/Groups</b>, value <code>ShareCraft.User</code>.</li>
+<li>No API permissions beyond the default sign-in (<code>openid</code>, <code>profile</code>, <code>email</code>); no admin consent needed beyond that.</li>
+<li>Enterprise applications &rsaquo; ShareCraft &rsaquo; Properties: <b>Assignment required = Yes</b>. Users and groups: add the people or a group who may use ShareCraft, with the &ldquo;ShareCraft user&rdquo; role.</li>
+<li>Give the ShareCraft administrator the tenant ID, client ID, secret value and its expiry date, to enter on the Microsoft sign-in page.</li>
+</ol>
+<p>The page also shows when the last Microsoft sign-in succeeded or was refused and why (reason code only). A person who is not assigned usually never reaches ShareCraft: Microsoft shows its own page (error AADSTS50105) saying they are not assigned. So that case shows up in Entra&rsquo;s sign-in logs, not in ShareCraft&rsquo;s; the guide says so. ShareCraft&rsquo;s <code>not_allowed</code> covers the cases that do come back: no role, a guest, another tenant.</p>
+
+<h2>8. What people see</h2>
+<pre>
+  ShareCraft
+  ┌──────────────────────────────────────┐
+  │  [ ⊞  Sign in with Microsoft ]       │
+  │                                      │
+  │  ─────────── or ───────────          │
+  │  Email     [                     ]   │
+  │  Password  [                     ]   │
+  │  [ Sign in ]                         │
+  └──────────────────────────────────────┘
+</pre>
+<ul class="band">
+<li>The Microsoft button uses ShareCraft&rsquo;s own button style with the words &ldquo;Sign in with Microsoft&rdquo;; it does not copy Microsoft&rsquo;s branded button artwork. (Claude&rsquo;s call, per the naming and clean-room rules; the wording is the plain description, not a product name.)</li>
+<li>Failure sentences: <i>not_allowed</i> &ldquo;Your Microsoft account isn&rsquo;t set up to use this ShareCraft. Ask your IT department to give you access.&rdquo;; <i>account_exists</i> as in section 4; <i>disabled</i> &ldquo;This account is turned off. Ask an administrator.&rdquo;; <i>expired</i> &ldquo;The sign-in took too long. Try again.&rdquo;; <i>failed</i> &ldquo;Signing in with Microsoft didn&rsquo;t work. Try again, or ask an administrator.&rdquo;</li>
+<li>The admin centre&rsquo;s people list marks Microsoft accounts, and shows &ldquo;Connect at next Microsoft sign-in&rdquo; and &ldquo;Remove Microsoft link&rdquo; actions.</li>
+<li>Keyboard and screen reader behaviour as for the existing sign-in form; failures are announced through the page&rsquo;s status region.</li>
+</ul>
+
+<h2>9. Events and limits</h2>
+<ul class="band">
+<li>Events: <code>sign_in.microsoft</code> (success, with whether the account was created or linked), <code>sign_in.microsoft_refused</code> (reason code, client address), <code>account.microsoft_linked</code>, <code>account.microsoft_unlinked</code>, <code>account.microsoft_details_changed</code>. Never a token, code, state, nonce or secret.</li>
+<li>Throttling: <code>start</code> and <code>callback</code> share the per-address limit of password sign-in (30 failures in 15 minutes); a refused callback counts as a failure.</li>
+<li>Pending sign-ins are kept in memory and in a short-lived database mailbox as the administrator sign-in does (D118, D125), so a server with more than one front end still finishes the sign-in; at most 1,000 pending per server, oldest dropped first.</li>
+</ul>
+
+<h2>10. Testing and trying it</h2>
+<ul class="band">
+<li>Automated: a fake Entra in the server tests (as <code>fake_graph_directory.rs</code> fakes Graph) that issues RS256-signed ID tokens from a test key and serves its keys. Tests cover each check in section 5 failing on its own, a replayed state, a missing binding cookie, first sign-in creating an account, an existing email refused, the admin &ldquo;connect at next sign-in&rdquo; mark, a disabled account, a missing <code>ShareCraft.User</code> role, a guest (<code>idp</code> differing from <code>iss</code>), sign-out clearing the quiet-return cookie, a changed name or email, a password sign-in to a password-less account answering like a wrong password, the 12-hour expiry, and Microsoft sign-in staying off until tenant ID, client ID and secret are all saved.</li>
+<li>Real: an app registration in the owner&rsquo;s own Microsoft 365 organisation (the one SharePoint already uses) against melli, with &ldquo;assignment required&rdquo; on and one assigned and one unassigned test person, before the customer&rsquo;s tenant. Creating that app registration is done by the owner, or by Claude on the owner&rsquo;s explicit yes.</li>
+<li>GitHub&rsquo;s <code>check.yml</code> runs the full suite; locally only the touched suites.</li>
+</ul>
+
+<h2>11. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>ID</th><th>Decision</th><th>By</th></tr></thead>
+<tbody>
+<tr><td>D446</td><td>Microsoft (Entra ID) is ShareCraft&rsquo;s identity provider for single sign-on, built into ShareCraft, Microsoft only.</td><td>Owner, 22 Dec</td></tr>
+<tr><td>D447</td><td>One organisation (tenant) per server; only that organisation&rsquo;s accounts can sign in through Microsoft.</td><td>Owner, 22 Dec (&ldquo;Specific people from their organization, hosted in their azure&rdquo;)</td></tr>
+<tr><td>D448</td><td>Which people may sign in is decided in the customer&rsquo;s Entra (assignment to the app); ShareCraft does not keep its own allow-list for Microsoft sign-in.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D449</td><td>Accounts are linked by (tenant ID, object ID), never by email.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D450</td><td>The first Microsoft sign-in creates the account; an existing account with the same email is linked only after an administrator marks it.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D451</td><td>Full ID token validation (section 5); RS256 only; no <code>ring</code> or <code>rustls</code> in the server graph. If the RS256 check uses the RustCrypto <code>rsa</code> crate, its advisory RUSTSEC-2023-0071 (a timing leak in decryption) does not apply to verifying signatures with a public key; it is recorded as an ignored advisory with that reason, next to the dependency.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D452</td><td>The app registration is a Web app with a client secret, plus PKCE; the secret is entered in the admin centre and kept by ShareCraft&rsquo;s secret store.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D453</td><td>Redirect sign-in flow with a browser-binding cookie; state used once; 10-minute limit.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D454</td><td>Microsoft sessions last 12 hours by default (setting); password sessions unchanged.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D455</td><td>A browser whose last sign-in was Microsoft tries a silent Microsoft sign-in (<code>prompt=none</code>) before showing the sign-in page.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D456</td><td>Accounts may have no password; a password sign-in to one fails as a wrong password does.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D457</td><td>Name and email of a linked account follow Microsoft at each sign-in, except an email already used by another account.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D458</td><td>Any account can be made an administrator; the first administrator still comes from <code>add-user --admin</code>.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D459</td><td>Password sign-in stays for accounts that have a password.</td><td>Owner, 22 Dec (agreed with the proposal)</td></tr>
+<tr><td>D460</td><td>Sign-out ends only the ShareCraft session.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D461</td><td>Entra groups and app roles do not decide ShareCraft permissions in this step.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D462</td><td>Settings are entered by an administrator in the admin centre (tenant ID, client ID, secret, its expiry, session length, on/off), as for SharePoint tenants; no environment variables.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D463</td><td>The installers for the customer&rsquo;s Azure are the next project, not part of this one.</td><td>Owner, 22 Dec</td></tr>
+<tr><td>D464</td><td>The ID token must carry the app role <code>ShareCraft.User</code>, so ShareCraft can see for itself that the person was assigned.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D465</td><td>Guests invited into the customer&rsquo;s organisation are refused; only its own members sign in through Microsoft.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D466</td><td>Only Microsoft&rsquo;s worldwide cloud is supported.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D467</td><td>Sign-out clears the &ldquo;last sign-in was Microsoft&rdquo; cookie; quiet return is only after a session runs out.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D468</td><td>DriveCraft device keys of Microsoft accounts are not tied to Microsoft sign-ins; disabling the account in ShareCraft is how a removed person&rsquo;s DriveCraft is stopped.</td><td>Owner, 22 Dec (&ldquo;Disabling is enough&rdquo;)</td></tr>
+</tbody></table></div>
+
+<h2>12. Open questions for the owner</h2>
+<p>None. Q1 (a paired DriveCraft after removal in Entra) was answered on 22 December 2026: &ldquo;Disabling is enough&rdquo; (D468). The guide tells the customer to ask the ShareCraft administrator to disable an account when they remove someone who uses DriveCraft.</p>
+
+<h2>13. Left to the builder</h2>
+<ul class="band">
+<li>Table and column names, the migration number, and how the pending-sign-in mailbox is shared with the administrator sign-in&rsquo;s.</li>
+<li>The RS256 crate, within D451.</li>
+<li>How much of <code>graph_signin.rs</code> is reused or moved into a shared module; the administrator sign-in&rsquo;s own behaviour does not change in this step.</li>
+<li>Exact admin centre layout, following the existing admin pages.</li>
+<li>Guide and BUILDING.html updates; scope.html SC-11 and sequencing stage 2 updated to say what is built.</li>
+</ul>
+</main>
+</body>
+</html>
