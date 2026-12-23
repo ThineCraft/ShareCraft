@@ -71,6 +71,10 @@ test('anything else goes to the home page', () => {
   for (const bad of [
     '//evil.example',
     '/\\evil.example',
+    // Removing a dot segment would leave two leading slashes: another host.
+    '/..//evil.example',
+    '/.//evil.example',
+    '/%2e%2e//evil.example',
     '/\t/evil.example',
     '/\n/evil.example',
     '/\r/evil.example',

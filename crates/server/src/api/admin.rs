@@ -2,13 +2,15 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::header::SET_COOKIE;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::{NodeId, UserId};
 use records::{AdminSite, BIN_DAYS, MicrosoftLink, NewUser, SourceState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::microsoft_signin::cleared_quiet_cookie;
 use super::nodes::rfc3339;
 use super::{
     ApiError, JsonBody, after_account_disabled, after_key_removed, after_sign_out, parse_id,
@@ -276,12 +278,14 @@ pub(crate) async fn microsoft_connect_next(
 
 /// `DELETE /api/admin/users/{id}/microsoft`: removes the account's Microsoft link and ends the
 /// sessions started with Microsoft (`404` when it has no link, `409 microsoft_only_sign_in` on
-/// the caller's own account when it has no password). Administrators only.
+/// the caller's own account when it has no password). Removing your own also clears this
+/// browser's quiet-return cookie, so that it is not sent back to Microsoft unasked.
+/// Administrators only.
 pub(crate) async fn remove_microsoft_link(
     State(state): State<AppState>,
     signed: Signed,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     require_admin(&signed)?;
     let user = UserId(parse_id(&id)?);
     let actor = signed.session.user.id;
@@ -295,6 +299,7 @@ pub(crate) async fn remove_microsoft_link(
     {
         return Err(ApiError::MicrosoftOnlySignIn);
     }
+    let quiet_cookie = cleared_quiet_cookie(state.deployment());
     // On its own task, so that what an ended session had open closes even if the request is
     // cancelled.
     to_completion(async move {
@@ -309,7 +314,13 @@ pub(crate) async fn remove_microsoft_link(
         Ok(())
     })
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if user == actor
+        && let Ok(cookie) = HeaderValue::from_str(&quiet_cookie)
+    {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    Ok(response)
 }
 
 /// One row of `GET /api/admin/sites`.

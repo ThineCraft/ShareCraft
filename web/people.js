@@ -9,7 +9,7 @@ import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
 import { openImportDialog } from './people-import-dialog.js';
-import { bulkTargets, presenceText, generatePassword, lastSeenText, microsoftActions, microsoftMark, peopleCsv, removeMicrosoftText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
+import { bulkTargets, presenceText, generatePassword, lastSeenText, microsoftActions, microsoftMark, ownLinkRefusal, peopleCsv, removeMicrosoftText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -322,6 +322,11 @@ async function runMicrosoft(person, key) {
   showMessage(error, '');
   const name = person.name || person.email;
   const path = `/admin/users/${seg(person.id)}/microsoft`;
+  const refusal = key === 'unlink' ? ownLinkRefusal(person, person.id === me.id) : '';
+  if (refusal) {
+    showToast(refusal, { kind: 'error' });
+    return;
+  }
   if (key === 'unlink' && !(await confirmDialog(removeMicrosoftText(person, person.id === me.id), 'Remove Microsoft link'))) return;
   const result = key === 'unlink'
     ? await api('DELETE', path)

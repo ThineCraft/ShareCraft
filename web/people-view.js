@@ -1,6 +1,8 @@
 // The People page's views: quick views (everyone, administrators, disabled, never signed in,
 // inactive), the sort orders, and how long ago someone last signed in. Pure and tested.
 
+import { messageFor } from './common.js';
+
 /** Days without a sign-in after which an account counts as inactive. */
 export const INACTIVE_DAYS = 90;
 
@@ -152,6 +154,12 @@ export function microsoftActions(person) {
   if (person?.microsoft === 'linked') return [{ key: 'unlink', label: 'Remove Microsoft link' }];
   if (person?.microsoft === 'connect_next') return [{ key: 'dont-connect', label: 'Don’t connect' }];
   return [{ key: 'connect', label: 'Connect at next Microsoft sign-in' }];
+}
+
+/** Why `person`'s Microsoft link cannot be removed, known before asking: it is your own and you
+ * have no password. '' when it can be. */
+export function ownLinkRefusal(person, self) {
+  return self && !person.has_password ? messageFor('microsoft_only_sign_in') : '';
 }
 
 /** What is asked before `person`'s Microsoft link is removed; `self` when it is your own. */

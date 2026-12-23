@@ -1333,3 +1333,49 @@ async fn removing_your_own_link_without_a_password_is_refused() {
     let (status, body) = env.unlink(Some(&env.admin), &id).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
 }
+
+/// The `Set-Cookie`s of `DELETE /api/admin/users/{id}/microsoft` by `as_user`, which works.
+async fn unlink_cookies(env: &Env, as_user: &TestUser, id: UserId) -> Vec<String> {
+    let path = format!("/api/admin/users/{}/microsoft", id.0);
+    let response = env
+        .server
+        .http(Some(as_user))
+        .delete(env.server.url(&path))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn removing_your_own_link_ends_the_quiet_return() {
+    let env = Env::on().await;
+    for (user, oid) in [
+        (&env.admin, OID),
+        (&env.member, "00000000-0000-4000-8000-0000000000bb"),
+    ] {
+        let id = user.id.0.to_string();
+        let (status, body) = env.connect_next(Some(&env.admin), &id, true).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        env.sign_in(|claims| {
+            claims["email"] = json!(user.email);
+            claims["oid"] = json!(oid);
+        })
+        .await;
+        assert_eq!(env.person(&id).await["microsoft"], json!("linked"));
+    }
+
+    // Removing someone else's link leaves this browser's cookie alone.
+    let other = unlink_cookies(&env, &env.admin, env.member.id).await;
+    assert!(other.is_empty(), "{other:?}");
+    let own = unlink_cookies(&env, &env.admin, env.admin.id).await;
+    assert_eq!(own.len(), 1, "{own:?}");
+    assert!(own[0].starts_with("sharecraft_ms=;"), "{own:?}");
+    assert!(own[0].ends_with("Max-Age=0"), "{own:?}");
+}

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, bulkTargets, presenceText, generatePassword, peopleCsv, lastSeenText, microsoftActions, microsoftMark, removeMicrosoftText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+import { readFileSync } from 'node:fs';
+import { agoText, bulkTargets, presenceText, generatePassword, peopleCsv, lastSeenText, microsoftActions, microsoftMark, ownLinkRefusal, removeMicrosoftText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
@@ -94,6 +95,17 @@ test('the Microsoft actions of a person follow that state', () => {
 
 test('removing your own Microsoft link says it signs you out', () => {
   assert.equal(removeMicrosoftText({ name: 'Ann', email: 'a@x', has_password: true }, true), 'Remove your own Microsoft link? If you are signed in with Microsoft you will be signed out at once.');
+});
+
+test('removing your own link without a password is refused before anything is asked', () => {
+  const sentence = 'You have no password, so removing your own Microsoft link would lock you out. Give your account a password first.';
+  assert.equal(ownLinkRefusal({ has_password: false }, true), sentence);
+  assert.equal(ownLinkRefusal({ has_password: true }, true), '');
+  assert.equal(ownLinkRefusal({ has_password: false }, false), '');
+  const page = readFileSync(new URL('./people.js', import.meta.url), 'utf8');
+  const run = page.slice(page.indexOf('async function runMicrosoft'));
+  const refused = run.indexOf('ownLinkRefusal(');
+  assert.ok(refused > 0 && refused < run.indexOf('confirmDialog(') && refused < run.indexOf('await api('));
 });
 
 test('removing a Microsoft link warns those without a password', () => {

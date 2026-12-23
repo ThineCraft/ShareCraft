@@ -22,6 +22,7 @@ use records::{
     MicrosoftSignInError, MicrosoftSigninChange, MicrosoftSigninSettings, NewEvent,
     PendingMicrosoftSignin, SecretChange, SessionToken,
 };
+use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::{Date, Duration, OffsetDateTime};
@@ -281,7 +282,8 @@ pub(crate) fn cleared_quiet_cookie(deployment: &Deployment) -> String {
 }
 
 /// `next` when it is a path on this site, else `/`. It must start with one `/`, hold no
-/// backslash or control character, and still not name another host once percent-decoded.
+/// backslash or control character, and still not name another host once percent-decoded or once
+/// its dot segments are gone.
 pub(crate) fn safe_next(next: Option<&str>) -> String {
     next.filter(|next| is_same_site(next))
         .unwrap_or("/")
@@ -297,6 +299,15 @@ fn is_same_site(next: &str) -> bool {
         && !next.chars().any(char::is_control)
         && !decoded.starts_with(b"//")
         && !decoded.starts_with(b"/\\")
+        && resolves_to_one_slash(next)
+}
+
+/// Whether the path a browser makes of `next` still starts with one slash: removing the dot
+/// segments of `/..//host` leaves `//host`.
+fn resolves_to_one_slash(next: &str) -> bool {
+    Url::parse("http://localhost/")
+        .and_then(|base| base.join(next))
+        .is_ok_and(|url| !url.path().starts_with("//"))
 }
 
 /// `text` with each `%XX` turned into its byte; anything else is left as it is.
@@ -792,6 +803,22 @@ mod tests {
             cleared_quiet_cookie(&production),
             "__Host-sharecraft_ms=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
         );
+    }
+
+    #[test]
+    fn next_never_reads_as_another_host_once_dot_segments_go() {
+        for bad in [
+            "/..//evil.example",
+            "/.//evil.example",
+            "/%2e%2e//evil.example",
+            "/%2F%2Fevil.example",
+            "/a/..//evil.example",
+        ] {
+            assert_eq!(safe_next(Some(bad)), "/", "{bad:?}");
+        }
+        for good in ["/a/../b", "/a/./b?c=//d#//e"] {
+            assert_eq!(safe_next(Some(good)), good);
+        }
     }
 
     #[test]

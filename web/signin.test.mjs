@@ -34,7 +34,7 @@ test('the_start_address_carries_a_same_site_next_and_asks_quietly_when_told', ()
     const start = '/api/auth/microsoft/start?next=';
     assert.equal(startHref('/sites/x?y=1&z=2#a', false), `${start}%2Fsites%2Fx%3Fy%3D1%26z%3D2%23a`);
     assert.equal(startHref('/sites/x', true), `${start}%2Fsites%2Fx&prompt=none`);
-    for (const next of ['//evil.example', '/\\evil.example', 'https://evil.example', null]) {
+    for (const next of ['//evil.example', '/\\evil.example', '/..//evil.example', '/.//evil.example', '/%2e%2e//evil.example', 'https://evil.example', null]) {
       assert.equal(startHref(next, false), `${start}%2F`, String(next));
     }
   } finally {

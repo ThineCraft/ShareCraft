@@ -282,7 +282,8 @@ export function goToSignIn() {
  * The page to open after signing in: `next` only if it is a path on this site, otherwise the
  * home page. It must start with one slash (not followed by another slash or a backslash),
  * hold no control or space characters (browsers drop tabs and line breaks, which can turn
- * "/" + tab + "/host" into "//host"), and resolve to `origin`. Pure: `origin` is passed in.
+ * "/" + tab + "/host" into "//host"), and resolve to `origin`. What resolving leaves must not
+ * start with two slashes either: "/..//host" becomes "//host". Pure: `origin` is passed in.
  */
 export function safeNext(next, origin = globalThis.location?.origin) {
   if (typeof next !== 'string' || !next.startsWith('/')) return '/';
@@ -294,7 +295,8 @@ export function safeNext(next, origin = globalThis.location?.origin) {
   try {
     const url = new URL(next, origin);
     if (url.origin !== origin) return '/';
-    return url.pathname + url.search + url.hash;
+    const path = url.pathname + url.search + url.hash;
+    return path.startsWith('//') || path.startsWith('/\\') ? '/' : path;
   } catch {
     return '/';
   }
