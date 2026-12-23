@@ -128,7 +128,7 @@ pub use source_sync::sync_once;
 pub use source_sync::tick_once as source_tick_once;
 
 use api::uploads::Uploads;
-use auth::{MAX_ADDRESS_FAILURES, MAX_LINK_MISSES, PasswordChecks, Throttle};
+use auth::{MAX_ADDRESS_FAILURES, MAX_ADDRESS_STARTS, MAX_LINK_MISSES, PasswordChecks, Throttle};
 use blobs::Blobs;
 use checkpoint::Timing;
 use editors::Editors;
@@ -162,6 +162,7 @@ struct Shared {
     throttle: Throttle,
     /// Failed sign-ins per client address.
     address_throttle: Throttle,
+    start_throttle: Throttle,
     /// Unknown anyone-link tokens asked about per client address.
     link_throttle: Throttle,
     /// Failed webhook authentication, separately from anyone-link guesses.
@@ -264,6 +265,7 @@ impl AppState {
                 lists_cache: lists::cache::ListsCache::default(),
                 throttle: Throttle::default(),
                 address_throttle: Throttle::new(MAX_ADDRESS_FAILURES),
+                start_throttle: Throttle::new(MAX_ADDRESS_STARTS),
                 link_throttle: Throttle::new(MAX_LINK_MISSES),
                 webhook_throttle: Throttle::new(MAX_LINK_MISSES),
                 pacing: sync::Pacing::default(),
@@ -490,6 +492,11 @@ impl AppState {
 
     fn address_throttle(&self) -> &Throttle {
         &self.shared.address_throttle
+    }
+
+    /// Counts the Microsoft sign-ins each address starts, not its failures.
+    fn start_throttle(&self) -> &Throttle {
+        &self.shared.start_throttle
     }
 
     fn link_throttle(&self) -> &Throttle {

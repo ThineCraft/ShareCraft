@@ -360,25 +360,40 @@ pub(crate) struct StartQuery {
 }
 
 /// `GET /api/auth/microsoft/start?next=&prompt=none`: sends the browser to Microsoft's sign-in
-/// page. An address with too many failed sign-ins, or with Microsoft sign-in off, is sent to
-/// the sign-in page instead.
+/// page. An address with too many failed sign-ins or too many starts, and everyone while
+/// Microsoft sign-in is off, is sent to the sign-in page instead: told nothing when the sign-in
+/// was a quiet one, since the person did not ask for it.
 pub(crate) async fn start(
     State(state): State<AppState>,
     source: Option<Extension<Source>>,
     query: Result<Query<StartQuery>, QueryRejection>,
 ) -> Response {
-    let failed = || redirect(&sign_in_page("failed", None), &[]);
-    let address = Throttle::address_key(client_address(source));
-    // Held while this runs; starting is not itself a failure.
-    let Some(_attempt) = state.address_throttle().try_begin(&address, Instant::now()) else {
-        return failed();
-    };
     let query = query.map(|Query(query)| query).unwrap_or_default();
     let next = safe_next(query.next.as_deref());
     let quiet = query.prompt.as_deref() == Some("none");
-    match begin(&state, next, quiet).await {
+    let refused = |next: &str| {
+        let page = if quiet {
+            sign_in_page(Reason::Quiet.code(), Some(next))
+        } else {
+            sign_in_page(Reason::Failed.code(), None)
+        };
+        redirect(&page, &[])
+    };
+    let address = Throttle::address_key(client_address(source));
+    let now = Instant::now();
+    // Every start counts towards the address's budget, whatever comes of it.
+    let starts = state.start_throttle();
+    if starts.blocked(&address, now) {
+        return refused(&next);
+    }
+    starts.note_failure(&address, now);
+    // Held while this runs; starting is not itself a failed sign-in.
+    let Some(_attempt) = state.address_throttle().try_begin(&address, now) else {
+        return refused(&next);
+    };
+    match begin(&state, next.clone(), quiet).await {
         Some((authorize, binding)) => redirect(&authorize, &[binding]),
-        None => failed(),
+        None => refused(&next),
     }
 }
 
@@ -478,6 +493,8 @@ impl From<Refusal> for Reason {
 struct Refused {
     reason: Reason,
     next: Option<String>,
+    /// Whether the state named a sign-in that was waiting. Anyone can send one that does not.
+    waiting: bool,
 }
 
 /// A sign-in that worked.
@@ -489,9 +506,11 @@ struct SignedIn {
 
 /// `GET /api/auth/microsoft/callback?code&state` (or `?error&state`): Microsoft sending the
 /// browser back. A sign-in that works sets the session and quiet-return cookies and goes on to
-/// where the person was going; anything else goes to the sign-in page with a reason, is noted
-/// and recorded as `sign_in.microsoft_refused`, and, unless it was a quiet one, counts against
-/// the address as a failed sign-in. The binding cookie is cleared either way.
+/// where the person was going; anything else goes to the sign-in page with a reason. A quiet
+/// sign-in that Microsoft would not complete is nothing more than that. Every other refusal is
+/// recorded as `sign_in.microsoft_refused` and counts against the address as a failed sign-in,
+/// and is noted as the last outcome when it was for a sign-in that was waiting. The binding
+/// cookie is cleared either way.
 pub(crate) async fn callback(
     State(state): State<AppState>,
     source: Option<Extension<Source>>,
@@ -518,18 +537,26 @@ pub(crate) async fn callback(
             let next = percent_encoded(&signed_in.next, |byte| byte.is_ascii_graphic());
             redirect(&next, &cookies)
         }
-        Err(Refused { reason, next }) => {
-            note_outcome(&state, reason.code()).await;
-            state.events().emit(NewEvent {
-                kind: "sign_in.microsoft_refused",
-                actor: None,
-                subject: None,
-                document: None,
-                node: None,
-                detail: json!({ "reason": reason.code(), "address": client.to_string() }),
-            });
-            if reason != Reason::Quiet && attempt.failed(Instant::now()) {
-                record_lock(&state, "address", None, client);
+        Err(Refused {
+            reason,
+            next,
+            waiting,
+        }) => {
+            if reason != Reason::Quiet {
+                if waiting {
+                    note_outcome(&state, reason.code()).await;
+                }
+                state.events().emit(NewEvent {
+                    kind: "sign_in.microsoft_refused",
+                    actor: None,
+                    subject: None,
+                    document: None,
+                    node: None,
+                    detail: json!({ "reason": reason.code(), "address": client.to_string() }),
+                });
+                if attempt.failed(Instant::now()) {
+                    record_lock(&state, "address", None, client);
+                }
             }
             redirect(&sign_in_page(reason.code(), next.as_deref()), &[cleared])
         }
@@ -549,7 +576,11 @@ async fn finish(
     headers: &HeaderMap,
     query: CallbackQuery,
 ) -> Result<SignedIn, Refused> {
-    let unknown = |reason| Refused { reason, next: None };
+    let unknown = |reason| Refused {
+        reason,
+        next: None,
+        waiting: false,
+    };
     let code = query.code.map(Wiped::new);
     let sent_state = query.state.ok_or_else(|| unknown(Reason::Expired))?;
     let pending = state
@@ -564,11 +595,16 @@ async fn finish(
     let cookie = state.deployment().named_cookie(BINDING_COOKIE);
     if cookie_value(headers, &cookie).is_none_or(|value| state_hash(value) != pending.binding_hash)
     {
-        return Err(unknown(Reason::Expired));
+        return Err(Refused {
+            reason: Reason::Expired,
+            next: None,
+            waiting: true,
+        });
     }
     let refused = |reason| Refused {
         reason,
         next: Some(pending.next.clone()),
+        waiting: true,
     };
     if query.error.is_some() {
         let quietly = if pending.quiet {

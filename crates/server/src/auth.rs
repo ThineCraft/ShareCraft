@@ -192,6 +192,9 @@ pub(crate) fn cleared_cookie(deployment: &Deployment) -> String {
 const MAX_FAILURES: usize = 5;
 /// Failed sign-ins allowed from one client address, for any accounts, within [`WINDOW`].
 pub(crate) const MAX_ADDRESS_FAILURES: usize = 30;
+/// Microsoft sign-ins one client address may start within [`WINDOW`]: each is kept until
+/// Microsoft answers, and only so many are kept for everyone.
+pub(crate) const MAX_ADDRESS_STARTS: usize = 20;
 /// Unknown anyone-link tokens one client address may ask about within [`WINDOW`].
 pub(crate) const MAX_LINK_MISSES: usize = 60;
 /// How long a failure counts against its key.

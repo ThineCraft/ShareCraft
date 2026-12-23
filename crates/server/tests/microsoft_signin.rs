@@ -16,7 +16,9 @@ mod fake_entra;
 use common::{TestServer, TestUser, spawn_server_config_without_workers};
 use fake_entra::{FakeEntra, Grant};
 use records::SecretId;
-use reqwest::header::{CACHE_CONTROL, COOKIE, LOCATION, REFERRER_POLICY, SET_COOKIE};
+use reqwest::header::{
+    CACHE_CONTROL, COOKIE, HeaderMap, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
+};
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
@@ -559,6 +561,14 @@ impl Env {
             .unwrap()
     }
 
+    /// A callback for no sign-in anyone started.
+    async fn junk_callback(&self) {
+        let answer = self
+            .navigate(CALLBACK, &[("code", "c"), ("state", "unknown")], None)
+            .await;
+        assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    }
+
     /// The details of the events of `kind`, once there are at least `count`.
     async fn events(&self, kind: &str, count: usize) -> Vec<Value> {
         let db = self.server.records_db();
@@ -831,20 +841,23 @@ async fn quiet_attempt_error_returns_quietly() {
             answer.location
         }
     };
-    // More than the address may fail: none of these counts.
-    for _ in 0..31 {
+    // One failure short of the address's limit: a quiet return that counted would reach it.
+    for _ in 0..29 {
+        env.junk_callback().await;
+    }
+    for _ in 0..3 {
         assert_eq!(
             refused(true).await,
             "/signin.html?microsoft=quiet&next=%2Fsites%2Fx"
         );
     }
+    // Any other `prompt` is ignored. The address is not locked yet.
+    let flow = env.start(&[("prompt", "login")]).await;
+    assert!(!flow.started.location.contains("prompt="));
     assert_eq!(
         refused(false).await,
         "/signin.html?microsoft=failed&next=%2Fsites%2Fx"
     );
-    // Any other `prompt` is ignored.
-    let flow = env.start(&[("prompt", "login")]).await;
-    assert!(!flow.started.location.contains("prompt="));
 }
 
 #[tokio::test]
@@ -906,10 +919,7 @@ async fn next_is_a_same_site_path_only() {
 async fn refused_callbacks_count_against_the_address() {
     let env = Env::on().await;
     for _ in 0..30 {
-        let answer = env
-            .navigate(CALLBACK, &[("code", "c"), ("state", "unknown")], None)
-            .await;
-        assert_eq!(answer.location, "/signin.html?microsoft=expired");
+        env.junk_callback().await;
     }
     let answer = env.navigate(START, &[], None).await;
     answer.assert_redirect();
@@ -923,6 +933,155 @@ async fn refused_callbacks_count_against_the_address() {
     let locked = env.events("sign_in.locked", 1).await;
     assert_eq!(locked.len(), 1);
     assert_eq!(locked[0]["by"], json!("address"));
+}
+
+#[tokio::test]
+async fn a_quiet_return_records_nothing() {
+    let env = Env::on().await;
+    env.sign_in(|_| {}).await;
+    let before = env.get().await;
+    assert_eq!(before["last_outcome"], json!("ok"));
+
+    let flow = env.start(&[("prompt", "none")]).await;
+    let query = [("error", "login_required"), ("state", flow.state.as_str())];
+    let answer = env.navigate(CALLBACK, &query, Some(&flow.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=quiet&next=%2F");
+    assert_eq!(env.get().await, before);
+
+    // Events are written in the order sent: once a later refusal is there, an earlier one
+    // would be too.
+    let answer = env.sign_in(|claims| claims["roles"] = json!([])).await;
+    assert_eq!(
+        answer.location,
+        "/signin.html?microsoft=not_allowed&next=%2F"
+    );
+    let refused = env.events("sign_in.microsoft_refused", 1).await;
+    assert_eq!(
+        refused,
+        vec![json!({ "reason": "not_allowed", "address": "127.0.0.1" })]
+    );
+}
+
+#[tokio::test]
+async fn a_callback_for_no_sign_in_leaves_the_last_outcome() {
+    let env = Env::on().await;
+    env.sign_in(|_| {}).await;
+    env.junk_callback().await;
+    let answer = env.navigate(CALLBACK, &[("code", "c")], None).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    assert_eq!(env.get().await["last_outcome"], json!("ok"));
+    let expired = json!({ "reason": "expired", "address": "127.0.0.1" });
+    assert_eq!(
+        env.events("sign_in.microsoft_refused", 2).await,
+        vec![expired.clone(), expired]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_quiet_start_returns_quietly() {
+    let quietly = [("next", "/sites/x"), ("prompt", "none")];
+    let quiet = "/signin.html?microsoft=quiet&next=%2Fsites%2Fx";
+    let refused = |answer: Answer| {
+        answer.assert_redirect();
+        assert!(answer.cookies.is_empty());
+        answer.location
+    };
+
+    // Not active.
+    let env = Env::new().await;
+    assert_eq!(refused(env.navigate(START, &quietly, None).await), quiet);
+
+    // Over the budget of starts, which quiet ones use too.
+    let env = Env::on().await;
+    for _ in 0..20 {
+        env.start(&quietly).await;
+    }
+    assert_eq!(refused(env.navigate(START, &quietly, None).await), quiet);
+    assert_eq!(
+        refused(env.navigate(START, &[], None).await),
+        "/signin.html?microsoft=failed"
+    );
+
+    // Throttled for its failures.
+    let env = Env::on().await;
+    for _ in 0..30 {
+        env.junk_callback().await;
+    }
+    assert_eq!(refused(env.navigate(START, &quietly, None).await), quiet);
+}
+
+/// Production mode behind a proxy on this computer, which says who the client is.
+#[tokio::test]
+async fn starts_are_limited_per_address() {
+    const PUBLIC_URL: &str = "https://share.example.com";
+    let fake = FakeEntra::start().await;
+    let bases = fake.bases();
+    let server = spawn_server_config_without_workers(|config| {
+        config.graph_test_bases = Some(bases);
+        config.deployment =
+            server::deployment::Deployment::production_for_tests(PUBLIC_URL, "127.0.0.1").unwrap();
+    })
+    .await;
+    // The browser at `address`, as the proxy passes it on.
+    let from = |address: &str, cookie: Option<&str>| {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("x-forwarded-host", "share.example.com".parse().unwrap());
+        headers.insert("x-forwarded-for", address.parse().unwrap());
+        headers.insert(ORIGIN, PUBLIC_URL.parse().unwrap());
+        if let Some(cookie) = cookie {
+            headers.insert(COOKIE, cookie.parse().unwrap());
+        }
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap()
+    };
+    let (signed_in, ..) = server
+        .sign_in_through(
+            "Signin admin",
+            true,
+            &from("203.0.113.1", None),
+            &server.url("/api/session"),
+        )
+        .await;
+    let admin = Answer::of(signed_in)
+        .await
+        .cookie("__Host-sharecraft_session");
+    let saved = from("203.0.113.1", Some(&admin))
+        .put(server.url(SETTINGS))
+        .json(&body(true, Some(SECRET)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+
+    let start = async |address: &str| {
+        let response = from(address, None)
+            .get(server.url(START))
+            .send()
+            .await
+            .unwrap();
+        let answer = Answer::of(response).await;
+        answer.assert_redirect();
+        answer.location
+    };
+    let rows = async || -> i64 {
+        sqlx::query_scalar("select count(*) from microsoft_signins")
+            .fetch_one(server.records_db().test_pool())
+            .await
+            .unwrap()
+    };
+    for _ in 0..20 {
+        assert!(start("203.0.113.5").await.starts_with("http://127.0.0.1:"));
+    }
+    assert_eq!(rows().await, 20);
+    assert_eq!(start("203.0.113.5").await, "/signin.html?microsoft=failed");
+    assert_eq!(rows().await, 20);
+    assert!(start("203.0.113.6").await.starts_with("http://127.0.0.1:"));
+    assert_eq!(rows().await, 21);
 }
 
 const SECRETS_FILE: &str = "SHARECRAFT_TEST_SECRETS_FILE";
