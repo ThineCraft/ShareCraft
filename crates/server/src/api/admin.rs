@@ -5,7 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use collab_core::ids::{NodeId, UserId};
-use records::{AdminSite, BIN_DAYS, NewUser, SourceState};
+use records::{AdminSite, BIN_DAYS, MicrosoftLink, NewUser, SourceState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -41,6 +41,11 @@ pub(crate) struct Person {
     last_sign_in: Option<String>,
     /// How many sessions it has open now (devices or browsers signed in).
     sessions: i64,
+    /// `linked` to a Microsoft account, or `connect_next`: marked to be at its next Microsoft
+    /// sign-in; `null` for neither.
+    microsoft: Option<&'static str>,
+    /// Whether it can sign in with a password.
+    has_password: bool,
 }
 
 /// `GET /api/admin/users`: every account, with when it was made and last signed in.
@@ -64,6 +69,16 @@ pub(crate) async fn users(
         .open_session_counts()
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
+    let links = state
+        .db()
+        .microsoft_links()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    let passwords = state
+        .db()
+        .accounts_with_password()
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
     Ok(Json(
         users
             .into_iter()
@@ -78,6 +93,11 @@ pub(crate) async fn users(
                     created_at: rfc3339(created),
                     last_sign_in: rfc3339(last.flatten()),
                     sessions: sessions.get(&user.id).copied().unwrap_or(0),
+                    microsoft: links.get(&user.id).map(|link| match link {
+                        MicrosoftLink::Linked => "linked",
+                        MicrosoftLink::ConnectNext => "connect_next",
+                    }),
+                    has_password: passwords.contains(&user.id),
                 }
             })
             .collect(),
@@ -229,6 +249,57 @@ pub(crate) async fn sign_out(
     .await?;
     Ok(Json(json!({ "sessions_ended": ended.sessions.len() })))
 }
+
+/// The body of `PUT /api/admin/users/{id}/microsoft/connect-next`.
+#[derive(Deserialize)]
+pub(crate) struct ConnectNext {
+    on: bool,
+}
+
+/// `PUT /api/admin/users/{id}/microsoft/connect-next {on}`: marks the account to be linked at
+/// the next Microsoft sign-in with its email, or takes the mark away. Administrators only.
+pub(crate) async fn microsoft_connect_next(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+    JsonBody(wanted): JsonBody<ConnectNext>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    state
+        .db()
+        .set_microsoft_connect_next(signed.session.user.id, user, wanted.on)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/admin/users/{id}/microsoft`: removes the account's Microsoft link and ends the
+/// sessions started with Microsoft (`404` when it has no link). Administrators only.
+pub(crate) async fn remove_microsoft_link(
+    State(state): State<AppState>,
+    signed: Signed,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(&signed)?;
+    let user = UserId(parse_id(&id)?);
+    let actor = signed.session.user.id;
+    // On its own task, so that what an ended session had open closes even if the request is
+    // cancelled.
+    to_completion(async move {
+        let ended = state
+            .db()
+            .remove_microsoft_link(actor, user)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+        for session in ended {
+            after_sign_out(&state, session);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// One row of `GET /api/admin/sites`.
 #[derive(Serialize)]
 pub(crate) struct SiteRow {

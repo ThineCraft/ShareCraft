@@ -6,7 +6,7 @@
 import { api, h, messageFor, seg } from './common.js';
 import { showComputers } from './computers-table.js';
 import { eventSentence, eventTone } from './activity-log-text.js';
-import { agoText, lastSeenText } from './people-view.js';
+import { agoText, lastSeenText, microsoftMark } from './people-view.js';
 
 const dateFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
 const timeFormat = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
@@ -36,7 +36,8 @@ export async function openPersonSheet({ person, avatar, actions = [], me }) {
   const marks = h('p', { class: 'person-marks sheet-marks' },
     person.id === me?.id ? h('small', { class: 'mark' }, 'You') : null,
     person.is_admin ? h('small', { class: 'mark own' }, 'Administrator') : null,
-    person.disabled ? h('small', { class: 'mark warn' }, 'Disabled') : null);
+    person.disabled ? h('small', { class: 'mark warn' }, 'Disabled') : null,
+    microsoftMark(person) ? h('small', { class: 'mark' }, microsoftMark(person)) : null);
   const facts = h('dl', { class: 'facts' },
     h('dt', {}, 'Email'), h('dd', {}, person.email),
     h('dt', {}, 'Joined'), h('dd', {}, person.created_at ? dateFormat.format(new Date(person.created_at)) : '—'),

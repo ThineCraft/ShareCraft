@@ -19,7 +19,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use records::{
-    MicrosoftSignInError, MicrosoftSigninSettings, NewEvent, PendingMicrosoftSignin, SessionToken,
+    MicrosoftSignInError, MicrosoftSigninChange, MicrosoftSigninSettings, NewEvent,
+    PendingMicrosoftSignin, SecretChange, SessionToken,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -74,9 +75,15 @@ pub(crate) struct Change {
     enabled: bool,
     tenant_id: String,
     client_id: String,
-    client_secret: Option<String>,
+    /// Wiped when the request is done with it, however it ends.
+    #[serde(default, deserialize_with = "wiped")]
+    client_secret: Option<Wiped>,
     secret_expires: Option<String>,
     session_hours: i64,
+}
+
+fn wiped<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Wiped>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map(Wiped::new))
 }
 
 /// The settings, when Microsoft sign-in is offered: on, with tenant, client and secret saved.
@@ -162,8 +169,9 @@ fn guid(text: &str) -> Result<(String, Uuid), ApiError> {
 }
 
 /// `PUT /api/settings/microsoft-signin {enabled, tenant_id, client_id, client_secret?,
-/// secret_expires?, session_hours}`: saves the settings, for administrators. Microsoft is asked
-/// for the tenant's signing keys first, so that a wrong tenant ID is refused and nothing kept.
+/// secret_expires?, session_hours}`: saves the settings, for administrators. When they turn
+/// sign-in on, Microsoft is asked for the tenant's signing keys first, so that a wrong tenant ID
+/// is refused and nothing kept; turning it off saves whether or not Microsoft answers.
 /// Without a new secret the saved one stays; a replaced one is forgotten once the row has
 /// committed. Recorded as `settings.microsoft_signin`, without the secret. Answers like `GET`.
 pub(crate) async fn change(
@@ -182,30 +190,37 @@ pub(crate) async fn change(
         .map_err(|_| ApiError::MicrosoftSigninInvalid)?;
     if change
         .client_secret
-        .as_deref()
-        .is_some_and(|s| s.is_empty() || s.len() > MAX_CLIENT_SECRET)
+        .as_ref()
+        .is_some_and(|s| s.as_str().is_empty() || s.as_str().len() > MAX_CLIENT_SECRET)
     {
         return Err(ApiError::MicrosoftSigninInvalid);
     }
-    let kept = saved_settings(&state).await?.and_then(|s| s.secret);
-    if change.enabled && change.client_secret.is_none() && kept.is_none() {
+    if change.enabled
+        && change.client_secret.is_none()
+        && saved_settings(&state)
+            .await?
+            .and_then(|s| s.secret)
+            .is_none()
+    {
         return Err(ApiError::MicrosoftSigninIncomplete);
     }
 
-    let bases = graph_bases(&state)?;
-    let client = http_client().map_err(|_| ApiError::Unavailable)?;
-    state
-        .entra_keys()
-        .check_tenant(&client, &bases, &tenant)
-        .await
-        .map_err(|_| ApiError::MicrosoftSigninCheckFailed)?;
+    if change.enabled {
+        let bases = graph_bases(&state)?;
+        let client = http_client().map_err(|_| ApiError::Unavailable)?;
+        state
+            .entra_keys()
+            .check_tenant(&client, &bases, &tenant)
+            .await
+            .map_err(|_| ApiError::MicrosoftSigninCheckFailed)?;
+    }
 
     let db = state.db();
     let stored = match &change.client_secret {
         Some(secret) => Some(
             state
                 .secret_store()
-                .put(db, secret.as_bytes(), SECRET_CONTEXT)
+                .put(db, secret.as_str().as_bytes(), SECRET_CONTEXT)
                 .await
                 .map_err(|e| ApiError::secret(&e))?,
         ),
@@ -214,16 +229,15 @@ pub(crate) async fn change(
     let saved = db
         .put_microsoft_signin_settings(
             signed.session.user.id,
-            &MicrosoftSigninSettings {
+            &MicrosoftSigninChange {
                 enabled: change.enabled,
                 tenant_id,
                 client_id,
-                // `None` here would clear the saved secret.
-                secret: stored.or(kept),
+                // Which secret is kept is settled by the save itself: one read here could be
+                // another save's by now.
+                secret: stored.map_or(SecretChange::Keep, SecretChange::Set),
                 secret_expires,
                 session_hours,
-                last_outcome: None,
-                last_outcome_at: None,
             },
         )
         .await;
@@ -382,11 +396,9 @@ pub(crate) async fn start(
     let address = Throttle::address_key(client_address(source));
     let now = Instant::now();
     // Every start counts towards the address's budget, whatever comes of it.
-    let starts = state.start_throttle();
-    if starts.blocked(&address, now) {
+    if !state.start_throttle().try_count(&address, now) {
         return refused(&next);
     }
-    starts.note_failure(&address, now);
     // Held while this runs; starting is not itself a failed sign-in.
     let Some(_attempt) = state.address_throttle().try_begin(&address, now) else {
         return refused(&next);
@@ -736,6 +748,25 @@ mod tests {
             redirect_for(&Deployment::Development, 8787),
             "http://localhost:8787/api/auth/microsoft/callback"
         );
+    }
+
+    #[test]
+    fn the_client_secret_is_held_wiped_from_the_start() {
+        let change: Change = serde_json::from_value(json!({
+            "enabled": true, "tenant_id": "t", "client_id": "c",
+            "client_secret": "made-up", "session_hours": 12,
+        }))
+        .unwrap();
+        let held: Option<&Wiped> = change.client_secret.as_ref();
+        assert_eq!(held.map(Wiped::as_str), Some("made-up"));
+        for absent in [json!(null), json!("")] {
+            let change: Change = serde_json::from_value(json!({
+                "enabled": true, "tenant_id": "t", "client_id": "c",
+                "client_secret": absent, "session_hours": 12,
+            }))
+            .unwrap();
+            assert_eq!(change.client_secret.is_some(), absent.is_string());
+        }
     }
 
     #[test]

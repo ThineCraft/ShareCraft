@@ -12,8 +12,8 @@ use collab_core::ids::UserId;
 use records::test_support::TestDb;
 use records::{
     AccountError, AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError,
-    MicrosoftSigninSettings, NewUser, PendingMicrosoftSignin, SESSION_LIFETIME, SealedRow,
-    SecretId, SignInError, SignInMethod,
+    MicrosoftSigninChange, MicrosoftSigninSettings, NewUser, PendingMicrosoftSignin,
+    SESSION_LIFETIME, SealedRow, SecretChange, SecretId, SignInError, SignInMethod,
 };
 use time::{Date, Duration, Month, OffsetDateTime};
 use uuid::Uuid;
@@ -142,6 +142,66 @@ async fn secret(test: &TestDb) -> SecretId {
         .unwrap()
 }
 
+/// A save of `settings`, with its secret set, or cleared when it has none.
+fn save(settings: &MicrosoftSigninSettings) -> MicrosoftSigninChange {
+    MicrosoftSigninChange {
+        enabled: settings.enabled,
+        tenant_id: settings.tenant_id,
+        client_id: settings.client_id,
+        secret: settings
+            .secret
+            .map_or(SecretChange::Clear, SecretChange::Set),
+        secret_expires: settings.secret_expires,
+        session_hours: settings.session_hours,
+    }
+}
+
+#[tokio::test]
+async fn a_save_that_keeps_the_secret_keeps_the_one_saved_by_then() {
+    let test = TestDb::create().await;
+    let root = user(&test, "root@x.test", true).await;
+    let first = secret(&test).await;
+    let second = secret(&test).await;
+    let mut wanted = MicrosoftSigninChange {
+        enabled: false,
+        tenant_id: Uuid::new_v4(),
+        client_id: Uuid::new_v4(),
+        secret: SecretChange::Keep,
+        secret_expires: None,
+        session_hours: 12,
+    };
+    let stored = async || {
+        test.db
+            .microsoft_signin_settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .secret
+    };
+    // Keeping where there is none keeps none.
+    let replaced = test.db.put_microsoft_signin_settings(root, &wanted).await;
+    assert_eq!(replaced.unwrap(), None);
+    assert_eq!(stored().await, None);
+
+    for id in [first, second] {
+        wanted.secret = SecretChange::Set(id);
+        test.db
+            .put_microsoft_signin_settings(root, &wanted)
+            .await
+            .unwrap();
+    }
+    // A save begun before the second secret went in cannot bring the first one back.
+    wanted.secret = SecretChange::Keep;
+    let replaced = test.db.put_microsoft_signin_settings(root, &wanted).await;
+    assert_eq!(replaced.unwrap(), None);
+    assert_eq!(stored().await, Some(second));
+
+    wanted.secret = SecretChange::Clear;
+    let replaced = test.db.put_microsoft_signin_settings(root, &wanted).await;
+    assert_eq!(replaced.unwrap(), Some(second));
+    assert_eq!(stored().await, None);
+}
+
 #[tokio::test]
 async fn settings_row_round_trips_and_reports_the_replaced_secret() {
     let test = TestDb::create().await;
@@ -165,7 +225,7 @@ async fn settings_row_round_trips_and_reports_the_replaced_secret() {
     };
     let replaced = test
         .db
-        .put_microsoft_signin_settings(root, &settings)
+        .put_microsoft_signin_settings(root, &save(&settings))
         .await
         .unwrap();
     assert_eq!(replaced, None);
@@ -176,7 +236,7 @@ async fn settings_row_round_trips_and_reports_the_replaced_secret() {
     // Saving the same secret again replaces nothing.
     let replaced = test
         .db
-        .put_microsoft_signin_settings(root, &settings)
+        .put_microsoft_signin_settings(root, &save(&settings))
         .await
         .unwrap();
     assert_eq!(replaced, None);
@@ -187,7 +247,7 @@ async fn settings_row_round_trips_and_reports_the_replaced_secret() {
     settings.session_hours = 720;
     let replaced = test
         .db
-        .put_microsoft_signin_settings(root, &settings)
+        .put_microsoft_signin_settings(root, &save(&settings))
         .await
         .unwrap();
     assert_eq!(replaced, Some(first));
@@ -211,7 +271,7 @@ async fn settings_row_round_trips_and_reports_the_replaced_secret() {
         };
         assert!(
             test.db
-                .put_microsoft_signin_settings(root, &wrong)
+                .put_microsoft_signin_settings(root, &save(&wrong))
                 .await
                 .is_err(),
             "{hours}"
@@ -448,6 +508,71 @@ async fn a_name_an_account_may_not_have_is_cleaned() {
 }
 
 #[tokio::test]
+async fn a_name_and_email_with_no_letter_or_digit_get_a_fixed_name() {
+    let test = TestDb::create().await;
+    // The email is cleaned like any name before it stands in for one.
+    let mut who = person("<a>@x.test");
+    who.name = "--".to_owned();
+    let (session, _, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    assert_eq!(session.user.name, "a@x.test");
+    let mut who = person("-@_._");
+    who.name = "--".to_owned();
+    let (session, _, _) = test.db.sign_in_microsoft(&who, HOURS).await.unwrap();
+    assert_eq!(session.user.name, "Microsoft user");
+}
+
+#[tokio::test]
+async fn a_linked_account_deleted_during_a_sign_in_is_looked_up_again() {
+    let test = TestDb::create().await;
+    let who = person("ann@x.test");
+    let gone = Uuid::new_v4();
+    sqlx::query(
+        "insert into users (id, email, name, password_hash, is_admin) \
+         values ($1, 'ann@x.test', 'Ann', null, false)",
+    )
+    .bind(gone)
+    .execute(test.db.test_pool())
+    .await
+    .unwrap();
+    sqlx::query("insert into entra_links (user_id, tenant_id, object_id) values ($1, $2, $3)")
+        .bind(gone)
+        .bind(who.tenant_id)
+        .bind(who.object_id)
+        .execute(test.db.test_pool())
+        .await
+        .unwrap();
+    // Deleted but not yet committed: the sign-in sees the link, then waits for the account.
+    let mut deleting = test.db.test_pool().begin().await.unwrap();
+    sqlx::query("delete from users where id = $1")
+        .bind(gone)
+        .execute(&mut *deleting)
+        .await
+        .unwrap();
+    let (db, signing_in) = (test.db.clone(), who.clone());
+    let sign_in = tokio::spawn(async move { db.sign_in_microsoft(&signing_in, HOURS).await });
+    let mut waiting = 0_i64;
+    for _ in 0..500 {
+        waiting = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity \
+             where datname = current_database() and wait_event_type = 'Lock'",
+        )
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+        if waiting > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(waiting > 0, "the sign-in never waited for the account");
+    deleting.commit().await.unwrap();
+
+    let (session, _, outcome) = sign_in.await.unwrap().unwrap();
+    assert_eq!(outcome, AccountOutcome::Created);
+    assert_ne!(session.user.id.0, gone);
+}
+
+#[tokio::test]
 async fn an_address_that_is_not_one_makes_no_account() {
     let test = TestDb::create().await;
     for email in ["", "ann", "a b@x.test", "a\0@x.test"] {
@@ -654,7 +779,9 @@ async fn removing_the_link_ends_microsoft_sessions_only() {
         .await
         .unwrap();
 
-    assert!(test.db.remove_microsoft_link(root, ann).await.unwrap());
+    let id = test.db.session(&microsoft).await.unwrap().unwrap().id;
+    let ended = test.db.remove_microsoft_link(root, ann).await.unwrap();
+    assert_eq!(ended, Some(vec![id]));
     assert_eq!(test.db.session(&microsoft).await.unwrap(), None);
     assert!(test.db.session(&password).await.unwrap().is_some());
     assert!(test.db.microsoft_links().await.unwrap().is_empty());
@@ -667,7 +794,10 @@ async fn removing_the_link_ends_microsoft_sessions_only() {
         MicrosoftSignInError::AccountExists
     );
 
-    assert!(!test.db.remove_microsoft_link(root, ann).await.unwrap());
+    assert_eq!(
+        test.db.remove_microsoft_link(root, ann).await.unwrap(),
+        None
+    );
     assert_eq!(events(&test, "account.microsoft_unlinked").await.len(), 1);
 }
 

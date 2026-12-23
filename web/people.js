@@ -1,6 +1,6 @@
 // People, for administrators: a directory of every account (avatar, name, email, Administrator
 // and Disabled marks) with search as you type, a count at the top and an Actions menu per person
-// (Disable or Enable, Copy email address). "Add a person" opens a dialog that sends the existing
+// (Disable or Enable, Copy email address, connecting to or unlinking from Microsoft). "Add a person" opens a dialog that sends the existing
 // create route; refusals are shown as sentences in the dialog, success as a toast.
 
 import { api, confirmDialog, h, messageFor, organisationChrome, requireMe, seg, setupTopbar, showMessage } from './common.js';
@@ -9,7 +9,7 @@ import { setupMenu } from './menu.js';
 import { listFilter, mountAdminShell, passwordCheck, peopleSummary, refreshBadges } from './admin-shell.js';
 import { openPersonSheet } from './person-sheet.js';
 import { openImportDialog } from './people-import-dialog.js';
-import { bulkTargets, presenceText, generatePassword, lastSeenText, peopleCsv, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
+import { bulkTargets, presenceText, generatePassword, lastSeenText, microsoftActions, microsoftMark, peopleCsv, removeMicrosoftText, PEOPLE_SORTS, PEOPLE_VIEWS, peopleIn, sortOf, viewCounts, viewOf } from './people-view.js';
 import { showToast } from './toast.js';
 import { settleAll } from './skeleton.js';
 
@@ -240,6 +240,11 @@ function personRow(person) {
   reset.addEventListener('click', () => openReset(person));
   const signOut = h('button', { type: 'button', role: 'menuitem' }, 'Sign out everywhere');
   signOut.addEventListener('click', () => signOutEverywhere(person));
+  const microsoft = microsoftActions(person).map((action) => {
+    const item = h('button', { type: 'button', role: 'menuitem' }, action.label);
+    item.addEventListener('click', () => runMicrosoft(person, action.key));
+    return h('li', { role: 'none' }, item);
+  });
   const role = h('button', { type: 'button', role: 'menuitem' }, person.is_admin ? 'Remove as administrator' : 'Make administrator');
   role.addEventListener('click', () => setAdmin(person, !person.is_admin));
   const menu = h(
@@ -248,6 +253,7 @@ function personRow(person) {
     h('li', { role: 'none' }, role),
     h('li', { role: 'none' }, reset),
     h('li', { role: 'none' }, signOut),
+    ...microsoft,
     h('li', { role: 'none' }, toggle),
     h('li', { role: 'none' }, copy),
   );
@@ -278,6 +284,7 @@ function personRow(person) {
       person.id === me.id ? h('small', { class: 'mark' }, 'You') : null,
       person.is_admin ? h('small', { class: 'mark own' }, 'Administrator') : null,
       person.disabled ? h('small', { class: 'mark warn' }, 'Disabled') : null,
+      microsoftMark(person) ? h('small', { class: 'mark' }, microsoftMark(person)) : null,
     ),
     h('span', { class: 'menu-wrap' }, button, menu),
   );
@@ -304,8 +311,34 @@ function sheetActions(person) {
     { label: person.is_admin ? 'Remove as administrator' : 'Make administrator', run: () => setAdmin(person, !person.is_admin) },
     { label: 'Set a new password…', run: () => openReset(person) },
     { label: 'Sign out everywhere', run: () => signOutEverywhere(person) },
+    ...microsoftActions(person).map((action) => ({ label: action.label, run: () => runMicrosoft(person, action.key) })),
     { label: 'Copy email address', run: () => copyEmail(person) },
   ];
+}
+
+/** Marks `person` to connect at their next Microsoft sign-in, takes the mark away, or (after
+ * asking) removes their link. */
+async function runMicrosoft(person, key) {
+  showMessage(error, '');
+  const name = person.name || person.email;
+  const path = `/admin/users/${seg(person.id)}/microsoft`;
+  if (key === 'unlink' && !(await confirmDialog(removeMicrosoftText(person), 'Remove Microsoft link'))) return;
+  const result = key === 'unlink'
+    ? await api('DELETE', path)
+    : await api('PUT', `${path}/connect-next`, { on: key === 'connect' });
+  if (!result.ok) {
+    showToast(`Could not change ${name}. ${messageFor(result.error)}`, { kind: 'error' });
+    // The link may have changed elsewhere since the list was drawn.
+    await showUsers();
+    return;
+  }
+  await showUsers({ changed: true });
+  showToast({
+    connect: `${name} connects at their next Microsoft sign-in`,
+    'dont-connect': `${name} will not be connected`,
+    unlink: `Removed the Microsoft link of ${name}`,
+  }[key]);
+  document.getElementById(`person-actions-${person.id}`)?.focus();
 }
 
 function openSheet(person) {

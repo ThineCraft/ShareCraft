@@ -194,7 +194,7 @@ const MAX_FAILURES: usize = 5;
 pub(crate) const MAX_ADDRESS_FAILURES: usize = 30;
 /// Microsoft sign-ins one client address may start within [`WINDOW`]: each is kept until
 /// Microsoft answers, and only so many are kept for everyone.
-pub(crate) const MAX_ADDRESS_STARTS: usize = 20;
+pub(crate) const MAX_ADDRESS_STARTS: usize = 60;
 /// Unknown anyone-link tokens one client address may ask about within [`WINDOW`].
 pub(crate) const MAX_LINK_MISSES: usize = 60;
 /// How long a failure counts against its key.
@@ -360,6 +360,22 @@ impl Throttle {
             entries.remove(key);
         }
         blocked
+    }
+
+    /// Counts one more for `key` at `now` unless it has reached the limit: checking and counting
+    /// in one step, so callers at once cannot pass it. False when nothing was counted.
+    pub(crate) fn try_count(&self, key: &str, now: Instant) -> bool {
+        let mut entries = self.lock();
+        if !entries.contains_key(key) && entries.len() >= MAX_EMAILS {
+            make_room(&mut entries, now);
+        }
+        let entry = entries.entry(key.to_owned()).or_default();
+        forget_expired(&mut entry.failures, now);
+        if entry.failures.len() >= self.limit {
+            return false;
+        }
+        entry.failures.push_back(now);
+        true
     }
 
     /// Counts a failure for `key` at `now`, outside any attempt.
@@ -632,5 +648,26 @@ mod tests {
         // Everything older than the window is dropped at once.
         fail(&throttle, "later@x.test", start + WINDOW);
         assert_eq!(throttle.lock().len(), 2);
+    }
+
+    #[test]
+    fn counting_and_checking_at_once_never_passes_the_limit() {
+        let throttle = Throttle::new(MAX_ADDRESS_STARTS);
+        let now = Instant::now();
+        let counted = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..MAX_ADDRESS_STARTS * 3)
+                .map(|_| scope.spawn(|| throttle.try_count("a", now)))
+                .collect();
+            threads
+                .into_iter()
+                .filter_map(|thread| thread.join().ok())
+                .filter(|counted| *counted)
+                .count()
+        });
+        assert_eq!(MAX_ADDRESS_STARTS, 60);
+        assert_eq!(counted, 60);
+        assert!(!throttle.try_count("a", now));
+        assert!(throttle.try_count("b", now));
+        assert!(throttle.try_count("a", now + WINDOW));
     }
 }

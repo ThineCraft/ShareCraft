@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use collab_core::ids::UserId;
+use collab_core::ids::{SessionId, UserId};
 use serde_json::{Value, json};
 use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::{PgConnection, Row};
@@ -19,6 +19,8 @@ use crate::{AccountError, Db, DbError, SealedRow, SecretId, Session, SessionToke
 
 /// The most sign-ins that wait at once; the one that expires soonest makes way.
 const MAX_PENDING_SIGNINS: i64 = 1000;
+/// The name of an account for which neither Microsoft's name nor the email gives one.
+const FALLBACK_NAME: &str = "Microsoft user";
 
 /// How Microsoft sign-in is set up. There is at most one of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +38,26 @@ pub struct MicrosoftSigninSettings {
     /// [`Db::note_microsoft_outcome`].
     pub last_outcome: Option<String>,
     pub last_outcome_at: Option<OffsetDateTime>,
+}
+
+/// What a save does with the client secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecretChange {
+    /// The one saved when this save is written, if any.
+    Keep,
+    Set(SecretId),
+    Clear,
+}
+
+/// What [`Db::put_microsoft_signin_settings`] saves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MicrosoftSigninChange {
+    pub enabled: bool,
+    pub tenant_id: Uuid,
+    pub client_id: Uuid,
+    pub secret: SecretChange,
+    pub secret_expires: Option<Date>,
+    pub session_hours: i32,
 }
 
 /// A sign-in that has gone to Microsoft and not come back.
@@ -264,12 +286,16 @@ async fn microsoft_account(
     .await?;
     if let Some(user) = linked.map(UserId) {
         // The account before the link, as removing a link locks them.
-        let disabled: bool = sqlx::query_scalar(
+        let disabled: Option<bool> = sqlx::query_scalar(
             "select disabled_at is not null from users where id = $1 for no key update",
         )
         .bind(user.0)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
+        // Deleted since the link was read.
+        let Some(disabled) = disabled else {
+            return Ok(None);
+        };
         let still = sqlx::query(
             "update entra_links set last_sign_in_at = now() \
              where user_id = $1 and tenant_id = $2 and object_id = $3",
@@ -346,8 +372,9 @@ async fn microsoft_account(
     }
 
     let user = UserId(Uuid::new_v4());
-    let name =
-        usable_name(&who.name).unwrap_or_else(|| email.chars().take(MAX_NAME_CHARS).collect());
+    let name = usable_name(&who.name)
+        .or_else(|| usable_name(email))
+        .unwrap_or_else(|| FALLBACK_NAME.to_owned());
     let written = sqlx::query(
         "insert into users (id, email, name, password_hash, is_admin) \
          values ($1, $2, $3, null, false)",
@@ -427,13 +454,12 @@ impl Db {
     }
 
     /// Saves how Microsoft sign-in is set up and records `settings.microsoft_signin`, without
-    /// the secret. The last outcome is kept as it is: `new`'s is not written. Answers the
-    /// secret this one replaced, for the caller to forget. The caller checks that `actor` is
-    /// an administrator.
+    /// the secret. The last outcome is kept as it is. Answers the secret this save replaced or
+    /// cleared, for the caller to forget. The caller checks that `actor` is an administrator.
     pub async fn put_microsoft_signin_settings(
         &self,
         actor: UserId,
-        new: &MicrosoftSigninSettings,
+        new: &MicrosoftSigninChange,
     ) -> Result<Option<SecretId>, DbError> {
         let mut tx = self.pool().begin().await?;
         // One save at a time, so that each replaced secret is answered exactly once, even
@@ -446,6 +472,11 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?
                 .flatten();
+        let secret = match new.secret {
+            SecretChange::Keep => before,
+            SecretChange::Set(id) => Some(id.0),
+            SecretChange::Clear => None,
+        };
         sqlx::query(
             "insert into microsoft_signin_settings \
                  (enabled, tenant_id, client_id, secret, secret_expires, session_hours, set_by) \
@@ -460,13 +491,13 @@ impl Db {
         .bind(new.enabled)
         .bind(new.tenant_id)
         .bind(new.client_id)
-        .bind(new.secret.map(|s| s.0))
+        .bind(secret)
         .bind(new.secret_expires)
         .bind(new.session_hours)
         .bind(actor.0)
         .execute(&mut *tx)
         .await?;
-        let replaced = before.map(SecretId).filter(|old| new.secret != Some(*old));
+        let replaced = before.filter(|old| secret != Some(*old)).map(SecretId);
         record(
             &mut tx,
             NewEvent {
@@ -480,7 +511,7 @@ impl Db {
                     "tenant_id": new.tenant_id,
                     "client_id": new.client_id,
                     "session_hours": new.session_hours,
-                    "secret_changed": new.secret.map(|s| s.0) != before,
+                    "secret_changed": secret != before,
                 }),
             },
         )
@@ -631,13 +662,14 @@ impl Db {
     }
 
     /// Unlinks an account from its Microsoft identity and ends the sessions that were signed in
-    /// with Microsoft, recorded as `account.microsoft_unlinked`. `false`, and nothing changes,
-    /// if it had no link. `actor` must be an enabled administrator.
+    /// with Microsoft, recorded as `account.microsoft_unlinked`. Answers the sessions ended, for
+    /// the caller to close what they have open; `None`, and nothing changes, if it had no link.
+    /// `actor` must be an enabled administrator.
     pub async fn remove_microsoft_link(
         &self,
         actor: UserId,
         user: UserId,
-    ) -> Result<bool, AccountError> {
+    ) -> Result<Option<Vec<SessionId>>, AccountError> {
         let mut tx = self.pool().begin().await?;
         require_admin(&mut tx, actor).await?;
         // The account before the link, as a sign-in locks them.
@@ -655,31 +687,31 @@ impl Db {
             .await?
             .rows_affected();
         if removed == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         // A mark left on it would link it again at the next sign-in.
         sqlx::query("update users set microsoft_connect_next = false where id = $1")
             .bind(user.0)
             .execute(&mut *tx)
             .await?;
-        let ended = sqlx::query(
+        let ended: Vec<Uuid> = sqlx::query_scalar(
             "update sessions set ended_at = now() \
-             where user_id = $1 and signed_in_with = 'microsoft' and ended_at is null",
+             where user_id = $1 and signed_in_with = 'microsoft' and ended_at is null \
+             returning id",
         )
         .bind(user.0)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *tx)
+        .await?;
         account_event(
             &mut tx,
             "account.microsoft_unlinked",
             Some(actor),
             user,
-            json!({ "sessions_ended": ended }),
+            json!({ "sessions_ended": ended.len() }),
         )
         .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(ended.into_iter().map(SessionId).collect()))
     }
 
     /// The accounts that are linked, or marked to be, by account.

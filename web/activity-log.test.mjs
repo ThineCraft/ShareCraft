@@ -86,7 +86,7 @@ test('groupByDay: today, yesterday, then dates, keeping the order', () => {
 
 test('eventsQuery: kinds from the filter, only what is set', () => {
   assert.equal(eventsQuery({ filter: 'all' }), 'limit=50');
-  assert.equal(eventsQuery({ filter: 'people', after: 7 }), 'kinds=user.%2Cgroup.&after=7&limit=50');
+  assert.equal(eventsQuery({ filter: 'people', after: 7 }), 'kinds=user.%2Caccount.%2Cgroup.&after=7&limit=50');
   assert.equal(eventsQuery({ filter: 'sign_in', person: 'p', days: '7', before: 99 }), 'kinds=session.%2Csign_in.&person=p&days=7&before=99&limit=50');
 });
 
@@ -131,4 +131,38 @@ test('storageLink opens a storage event’s library on Connected libraries', () 
   assert.equal(storageLink({ kind: 'sharepoint.away', node: { id: 'x' } }), '/storage.html?library=x');
   assert.equal(storageLink({ kind: 'site.created', node: { id: 'x' } }), null);
   assert.equal(storageLink({ kind: 'source.synced' }), null);
+});
+
+test('the Microsoft sign-in events are found by their filters', () => {
+  const found = (key, kind) => filterOf(key).kinds.some((prefix) => kind.startsWith(prefix));
+  assert.ok(found('settings', 'settings.microsoft_signin'));
+  assert.ok(found('sign_in', 'sign_in.microsoft'));
+  assert.ok(found('sign_in', 'sign_in.microsoft_refused'));
+  for (const kind of ['account.microsoft_linked', 'account.microsoft_unlinked', 'account.microsoft_connect_next', 'account.microsoft_details_changed']) {
+    assert.ok(found('people', kind), kind);
+  }
+});
+
+test('eventSentence: Microsoft sign-ins and the accounts they touch', () => {
+  const say = (kind, detail, extra = {}) => eventSentence({ kind, actor: ann, subject: bob, detail, ...extra });
+  assert.equal(say('settings.microsoft_signin', { enabled: true }), 'Ann changed the Microsoft sign-in settings (sign-in on)');
+  assert.equal(say('settings.microsoft_signin', { enabled: false }), 'Ann changed the Microsoft sign-in settings (sign-in off)');
+  assert.equal(say('sign_in.microsoft', { account: 'existing' }), 'Bob signed in with Microsoft');
+  assert.equal(say('sign_in.microsoft', { account: 'created' }), 'Bob signed in with Microsoft for the first time');
+  assert.equal(say('sign_in.microsoft', { account: 'linked' }), 'Bob signed in with Microsoft, connecting their account');
+  const refused = (reason) => say('sign_in.microsoft_refused', { reason, address: '10.0.0.9' }, { actor: null, subject: null });
+  assert.equal(refused('not_allowed'), 'A Microsoft sign-in from 10.0.0.9 was refused: not allowed to use this ShareCraft');
+  assert.equal(refused('expired'), 'A Microsoft sign-in from 10.0.0.9 was refused: it took too long');
+  assert.equal(refused('account_exists'), 'A Microsoft sign-in from 10.0.0.9 was refused: an account with that email already exists');
+  assert.equal(refused('disabled'), 'A Microsoft sign-in from 10.0.0.9 was refused: the account is disabled');
+  assert.equal(refused('failed'), 'A Microsoft sign-in from 10.0.0.9 was refused: it did not work');
+  assert.equal(say('account.microsoft_linked', { by: 'connect_next' }), 'Bob’s account was connected to Microsoft');
+  assert.equal(say('account.microsoft_unlinked', { sessions_ended: 1 }), 'Ann removed the Microsoft link of Bob');
+  assert.equal(say('account.microsoft_connect_next', { on: true }), 'Ann set Bob to connect at the next Microsoft sign-in');
+  assert.equal(say('account.microsoft_connect_next', { on: false }), 'Ann stopped Bob connecting at the next Microsoft sign-in');
+  assert.equal(say('account.microsoft_details_changed', { changed: ['name', 'email'] }), 'Microsoft changed the name and email of Bob');
+  assert.equal(say('account.microsoft_details_changed', { email_kept: true }), 'Bob kept their email address, as another account has the one Microsoft gives');
+  assert.equal(say('account.microsoft_details_changed', { changed: ['name'], email_kept: true }), 'Microsoft changed the name of Bob; their email address stayed, as another account has the new one');
+  assert.equal(say('user.created', { is_admin: false, via: 'microsoft' }, { actor: null }), 'Bob was added by signing in with Microsoft');
+  assert.equal(eventTone('sign_in.microsoft_refused'), 'warn');
 });

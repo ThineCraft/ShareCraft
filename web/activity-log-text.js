@@ -5,12 +5,12 @@
 export const ACTIVITY_FILTERS = Object.freeze([
   { key: 'all', label: 'Everything', kinds: [] },
   { key: 'sign_in', label: 'Sign-ins', kinds: ['session.', 'sign_in.'] },
-  { key: 'people', label: 'People and groups', kinds: ['user.', 'group.'] },
+  { key: 'people', label: 'People and groups', kinds: ['user.', 'account.', 'group.'] },
   { key: 'access', label: 'Sharing and access', kinds: ['access.', 'link.', 'request.', 'inheritance.'] },
   { key: 'content', label: 'Files and folders', kinds: ['node.', 'document.', 'upload.', 'content.'] },
   { key: 'lists', label: 'Lists', kinds: ['list.'] },
   { key: 'sites', label: 'Sites', kinds: ['site.', 'hub.', 'navigation.', 'template.', 'quota.', 'library.', 'tree.'] },
-  { key: 'settings', label: 'Settings and brand', kinds: ['setting.', 'brand.', 'role.', 'graph_setup_client.'] },
+  { key: 'settings', label: 'Settings and brand', kinds: ['setting.', 'settings.', 'brand.', 'role.', 'graph_setup_client.'] },
   { key: 'storage', label: 'Connected storage', kinds: ['source.', 'sharepoint.'] },
 ]);
 
@@ -62,7 +62,26 @@ export function eventSentence(event) {
         ? `Sign-ins from ${detail.address ?? 'an address'} were locked for a while after too many failures`
         : `Sign-ins as ${subject} were locked for a while after too many failures`;
     case 'user.created':
-      return `${actor} added ${subject}${detail.is_admin ? ' as an administrator' : ''}`;
+      // Nobody added an account that signing in with Microsoft made.
+      return detail.via === 'microsoft'
+        ? `${subject} was added by signing in with Microsoft`
+        : `${actor} added ${subject}${detail.is_admin ? ' as an administrator' : ''}`;
+    case 'sign_in.microsoft':
+      return `${subject} signed in with Microsoft${MICROSOFT_ACCOUNT_WORDS[detail.account] ?? ''}`;
+    case 'sign_in.microsoft_refused':
+      return `A Microsoft sign-in from ${detail.address ?? 'an address'} was refused: ${MICROSOFT_REFUSAL_WORDS[detail.reason] ?? MICROSOFT_REFUSAL_WORDS.failed}`;
+    case 'account.microsoft_linked':
+      return `${subject}’s account was connected to Microsoft`;
+    case 'account.microsoft_unlinked':
+      return `${actor} removed the Microsoft link of ${subject}`;
+    case 'account.microsoft_connect_next':
+      return detail.on
+        ? `${actor} set ${subject} to connect at the next Microsoft sign-in`
+        : `${actor} stopped ${subject} connecting at the next Microsoft sign-in`;
+    case 'account.microsoft_details_changed':
+      return microsoftDetailsText(subject, detail);
+    case 'settings.microsoft_signin':
+      return `${actor} changed the Microsoft sign-in settings (sign-in ${detail.enabled ? 'on' : 'off'})`;
     case 'user.disabled':
       return `${actor} disabled ${subject}`;
     case 'user.enabled':
@@ -184,6 +203,28 @@ export function eventSentence(event) {
   }
 }
 
+/** What Microsoft's name and email did to an account (account.microsoft_details_changed). */
+function microsoftDetailsText(subject, detail) {
+  const changed = Array.isArray(detail.changed) ? detail.changed : [];
+  if (changed.length === 0) {
+    return `${subject} kept their email address, as another account has the one Microsoft gives`;
+  }
+  const kept = detail.email_kept ? '; their email address stayed, as another account has the new one' : '';
+  return `Microsoft changed the ${changed.join(' and ')} of ${subject}${kept}`;
+}
+
+/** How a Microsoft sign-in came by the account (sign_in.microsoft), after the sentence. */
+const MICROSOFT_ACCOUNT_WORDS = { created: ' for the first time', linked: ', connecting their account' };
+
+/** Why a Microsoft sign-in was refused (sign_in.microsoft_refused), in words. */
+const MICROSOFT_REFUSAL_WORDS = {
+  not_allowed: 'not allowed to use this ShareCraft',
+  expired: 'it took too long',
+  account_exists: 'an account with that email already exists',
+  disabled: 'the account is disabled',
+  failed: 'it did not work',
+};
+
 /** The kinds of outside storage a library connects to, in words. */
 const STORAGE_WORDS = { share: 'a file share', s3: 'S3 storage', sharepoint: 'SharePoint', github: 'GitHub' };
 
@@ -230,7 +271,7 @@ export function settingName(key) {
 /** Which tone the log marks an event with: 'stop' for lock-outs, 'warn' for refusals, else ''. */
 export function eventTone(kind) {
   if (kind === 'sign_in.locked' || kind === 'content.deleted' || kind === 'site.purged') return 'stop';
-  if (kind === 'sign_in.failed' || kind === 'user.disabled' || kind === 'user.admin_revoked') return 'warn';
+  if (kind === 'sign_in.failed' || kind === 'sign_in.microsoft_refused' || kind === 'user.disabled' || kind === 'user.admin_revoked') return 'warn';
   if (kind === 'source.failed' || kind === 'sharepoint.write_failed' || kind === 'source.probe_left') return 'stop';
   if (kind === 'sharepoint.away' || kind === 'source.escape_refused' || kind === 'source.write_discarded') return 'warn';
   return '';

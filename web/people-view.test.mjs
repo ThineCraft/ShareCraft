@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, bulkTargets, presenceText, generatePassword, peopleCsv, lastSeenText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
+import { agoText, bulkTargets, presenceText, generatePassword, peopleCsv, lastSeenText, microsoftActions, microsoftMark, removeMicrosoftText, PASSWORD_ALPHABET, peopleIn, PEOPLE_VIEWS, sortOf, viewCounts, viewOf } from './people-view.js';
 
 const NOW = Date.parse('2026-12-01T12:00:00Z');
 const daysAgo = (n) => new Date(NOW - n * 86400000).toISOString();
@@ -78,4 +78,23 @@ test('presenceText says where someone is signed in, and nothing for none or the 
   assert.equal(presenceText({ sessions: 3 }), 'Signed in on 3 devices or browsers');
   assert.equal(presenceText({ sessions: 0 }), '');
   assert.equal(presenceText({ sessions: 2, disabled: true }), '');
+});
+test('a person is marked by how they stand with Microsoft sign-in', () => {
+  assert.equal(microsoftMark({ microsoft: 'linked' }), 'Microsoft');
+  assert.equal(microsoftMark({ microsoft: 'connect_next' }), 'Connects at next Microsoft sign-in');
+  assert.equal(microsoftMark({ microsoft: null }), '');
+  assert.equal(microsoftMark({}), '');
+});
+
+test('the Microsoft actions of a person follow that state', () => {
+  assert.deepEqual(microsoftActions({ microsoft: null }), [{ key: 'connect', label: 'Connect at next Microsoft sign-in' }]);
+  assert.deepEqual(microsoftActions({ microsoft: 'connect_next' }), [{ key: 'dont-connect', label: 'Don’t connect' }]);
+  assert.deepEqual(microsoftActions({ microsoft: 'linked' }), [{ key: 'unlink', label: 'Remove Microsoft link' }]);
+});
+
+test('removing a Microsoft link warns those without a password', () => {
+  const first = 'Ann will be signed out of sessions started with Microsoft.';
+  assert.equal(removeMicrosoftText({ name: 'Ann', email: 'a@x', has_password: true }), first);
+  assert.equal(removeMicrosoftText({ name: 'Ann', email: 'a@x', has_password: false }), `${first} Without a password they can’t sign in until they have one.`);
+  assert.equal(removeMicrosoftText({ name: '', email: 'a@x', has_password: true }), 'a@x will be signed out of sessions started with Microsoft.');
 });

@@ -1,6 +1,6 @@
 //! Accounts, password sign-in and sessions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -900,6 +900,15 @@ impl Db {
                 .fetch_optional(self.pool())
                 .await?;
         Ok(has.unwrap_or(false))
+    }
+
+    /// The accounts that have a password.
+    pub async fn accounts_with_password(&self) -> Result<HashSet<UserId>, DbError> {
+        let ids: Vec<Uuid> =
+            sqlx::query_scalar("select id from users where password_hash is not null")
+                .fetch_all(self.pool())
+                .await?;
+        Ok(ids.into_iter().map(UserId).collect())
     }
 
     /// The live session for this token; `None` if unknown, ended or expired, or if the account

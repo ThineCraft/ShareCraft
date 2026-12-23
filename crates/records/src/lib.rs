@@ -117,8 +117,8 @@ pub use live::{
     MAX_UNVERIFIED_CHECKPOINTS, NewLiveCancel, NewLiveChange, NewLiveCheckpoint,
 };
 pub use microsoft::{
-    AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError, MicrosoftSigninSettings,
-    PendingMicrosoftSignin,
+    AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError, MicrosoftSigninChange,
+    MicrosoftSigninSettings, PendingMicrosoftSignin, SecretChange,
 };
 pub use navigation::{NavViewer, ResolvedItem, ResolvedTarget, SitesMirror};
 pub use policies::{

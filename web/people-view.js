@@ -140,3 +140,22 @@ export function presenceText(person) {
   if (person?.disabled || count === 0) return '';
   return `Signed in on ${count} ${count === 1 ? 'device or browser' : 'devices or browsers'}`;
 }
+
+/** How `person` stands with Microsoft sign-in, as the list marks them; '' for not at all. */
+export function microsoftMark(person) {
+  if (person?.microsoft === 'linked') return 'Microsoft';
+  return person?.microsoft === 'connect_next' ? 'Connects at next Microsoft sign-in' : '';
+}
+
+/** The Microsoft actions on `person`: `[{ key, label }]`, `key` naming what to do. */
+export function microsoftActions(person) {
+  if (person?.microsoft === 'linked') return [{ key: 'unlink', label: 'Remove Microsoft link' }];
+  if (person?.microsoft === 'connect_next') return [{ key: 'dont-connect', label: 'Don’t connect' }];
+  return [{ key: 'connect', label: 'Connect at next Microsoft sign-in' }];
+}
+
+/** What is asked before `person`'s Microsoft link is removed. */
+export function removeMicrosoftText(person) {
+  const text = `${person.name || person.email} will be signed out of sessions started with Microsoft.`;
+  return person.has_password ? text : `${text} Without a password they can’t sign in until they have one.`;
+}

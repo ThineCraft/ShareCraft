@@ -479,6 +479,20 @@ const ROUTES: &[(&str, Decision)] = &[
     ("GET /api/s3/endpoints", Read),
     ("GET /api/sharepoint/libraries", Read),
     ("PUT /api/settings/s3", Allowed("organisation settings")),
+    ("GET /api/auth/microsoft", Read),
+    (
+        "GET /api/auth/microsoft/start",
+        Allowed("starts a Microsoft sign-in; no library is touched"),
+    ),
+    (
+        "GET /api/auth/microsoft/callback",
+        Allowed("finishes a Microsoft sign-in; no library is touched"),
+    ),
+    ("GET /api/settings/microsoft-signin", Read),
+    (
+        "PUT /api/settings/microsoft-signin",
+        Allowed("settings: how people sign in"),
+    ),
     ("GET /api/settings/microsoft365", Read),
     (
         "PUT /api/settings/microsoft365/tenants/{id}",
@@ -576,6 +590,14 @@ const ROUTES: &[(&str, Decision)] = &[
     ("POST /api/admin/users/{id}/admin", Allowed("accounts")),
     ("POST /api/admin/users/{id}/password", Allowed("accounts")),
     ("POST /api/admin/users/{id}/sign-out", Allowed("accounts")),
+    (
+        "PUT /api/admin/users/{id}/microsoft/connect-next",
+        Allowed("accounts"),
+    ),
+    (
+        "DELETE /api/admin/users/{id}/microsoft",
+        Allowed("accounts"),
+    ),
     ("POST /api/admin/looks/apply", Allowed("sites' looks")),
     ("GET /api/admin/sites", Read),
     // Ruling: a lifecycle exception; the purge removes the connection, its items and secrets.
@@ -865,7 +887,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 239, "the number of registered routes changed");
+    assert_eq!(routes.len(), 246, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

@@ -13,8 +13,10 @@
 mod common;
 mod fake_entra;
 
-use common::{TestServer, TestUser, spawn_server_config_without_workers};
+use collab_core::ids::UserId;
+use common::{TestClient, TestServer, TestUser, new_doc, spawn_server_config_without_workers};
 use fake_entra::{FakeEntra, Grant};
+use protocol::RemovedReason;
 use records::SecretId;
 use reqwest::header::{
     CACHE_CONTROL, COOKIE, HeaderMap, LOCATION, ORIGIN, REFERRER_POLICY, SET_COOKIE,
@@ -311,6 +313,18 @@ async fn replacing_the_secret_forgets_the_old_one() {
     assert_ne!(second, first);
     assert!(db.get_stored_secret(first).await.unwrap().is_none());
     assert!(db.get_stored_secret(second).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn turning_sign_in_off_saves_even_when_microsoft_does_not_answer() {
+    let env = Env::new().await;
+    env.saved(body(true, Some(SECRET))).await;
+    env.fake.mark_unknown(TENANT);
+    let (status, answer) = env.put(body(true, None)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let answer = env.saved(body(false, None)).await;
+    assert_eq!(answer["enabled"], json!(false));
+    assert_eq!(answer["secret_saved"], json!(true));
 }
 
 #[tokio::test]
@@ -993,7 +1007,7 @@ async fn a_refused_quiet_start_returns_quietly() {
 
     // Over the budget of starts, which quiet ones use too.
     let env = Env::on().await;
-    for _ in 0..20 {
+    for _ in 0..60 {
         env.start(&quietly).await;
     }
     assert_eq!(refused(env.navigate(START, &quietly, None).await), quiet);
@@ -1074,14 +1088,14 @@ async fn starts_are_limited_per_address() {
             .await
             .unwrap()
     };
-    for _ in 0..20 {
+    for _ in 0..60 {
         assert!(start("203.0.113.5").await.starts_with("http://127.0.0.1:"));
     }
-    assert_eq!(rows().await, 20);
+    assert_eq!(rows().await, 60);
     assert_eq!(start("203.0.113.5").await, "/signin.html?microsoft=failed");
-    assert_eq!(rows().await, 20);
+    assert_eq!(rows().await, 60);
     assert!(start("203.0.113.6").await.starts_with("http://127.0.0.1:"));
-    assert_eq!(rows().await, 21);
+    assert_eq!(rows().await, 61);
 }
 
 const SECRETS_FILE: &str = "SHARECRAFT_TEST_SECRETS_FILE";
@@ -1165,4 +1179,115 @@ async fn secrets_scenario() {
     }
     std::fs::write(std::env::var(SECRETS_FILE).unwrap(), secrets.join("\n")).unwrap();
     println!("{DONE}");
+}
+
+// ---- the people page -------------------------------------------------------------------------
+
+impl Env {
+    /// The row of `id` in `GET /api/admin/users`.
+    async fn person(&self, id: &str) -> Value {
+        let (status, answer) = self
+            .call(Some(&self.admin), Method::GET, "/api/admin/users", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(id))
+            .unwrap_or_else(|| panic!("no such person: {answer}"))
+            .clone()
+    }
+
+    async fn connect_next(
+        &self,
+        as_user: Option<&TestUser>,
+        id: &str,
+        on: bool,
+    ) -> (StatusCode, Value) {
+        let path = format!("/api/admin/users/{id}/microsoft/connect-next");
+        self.call(as_user, Method::PUT, &path, Some(json!({ "on": on })))
+            .await
+    }
+
+    async fn unlink(&self, as_user: Option<&TestUser>, id: &str) -> (StatusCode, Value) {
+        let path = format!("/api/admin/users/{id}/microsoft");
+        self.call(as_user, Method::DELETE, &path, None).await
+    }
+}
+
+#[tokio::test]
+async fn people_list_shows_microsoft_state_and_password() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let linked = env.me(&answer).await["id"].as_str().unwrap().to_owned();
+    let member = env.member.id.0.to_string();
+    let (status, body) = env.connect_next(Some(&env.admin), &member, true).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+    for (id, microsoft, has_password) in [
+        (linked, json!("linked"), false),
+        (member.clone(), json!("connect_next"), true),
+        (env.admin.id.0.to_string(), Value::Null, true),
+    ] {
+        let row = env.person(&id).await;
+        assert_eq!(row["microsoft"], microsoft, "{row}");
+        assert_eq!(row["has_password"], json!(has_password), "{row}");
+    }
+
+    let (status, body) = env.connect_next(Some(&env.admin), &member, false).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(env.person(&member).await["microsoft"], Value::Null);
+}
+
+#[tokio::test]
+async fn connect_next_and_remove_need_an_administrator() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let linked = env.me(&answer).await["id"].as_str().unwrap().to_owned();
+    for (as_user, refused) in [
+        (Some(&env.member), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, body) = env.connect_next(as_user, &linked, true).await;
+        assert_eq!(status, refused, "{body}");
+        let (status, body) = env.unlink(as_user, &linked).await;
+        assert_eq!(status, refused, "{body}");
+    }
+    assert_eq!(env.person(&linked).await["microsoft"], json!("linked"));
+    env.me(&answer).await;
+}
+
+#[tokio::test]
+async fn remove_without_link_is_404() {
+    let env = Env::new().await;
+    let nobody = "00000000-0000-4000-8000-000000000000";
+    for id in [env.member.id.0.to_string(), nobody.to_owned()] {
+        let (status, body) = env.unlink(Some(&env.admin), &id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+    let (status, body) = env.connect_next(Some(&env.admin), nobody, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+}
+
+#[tokio::test]
+async fn removing_the_link_closes_what_its_sessions_have_open() {
+    let env = Env::on().await;
+    let answer = env.sign_in(|_| {}).await;
+    let me = env.me(&answer).await;
+    let linked = TestUser {
+        id: UserId(me["id"].as_str().unwrap().parse().unwrap()),
+        email: EMAIL.to_owned(),
+        cookie: answer.cookie(SESSION),
+    };
+    let doc = new_doc();
+    env.server.give_access(doc, &linked).await;
+    let mut open = TestClient::connect_as(&env.server, doc, &linked).await;
+
+    let id = linked.id.0.to_string();
+    let (status, body) = env.unlink(Some(&env.admin), &id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    open.wait_closed().await;
+    assert_eq!(open.removed, Some(RemovedReason::SignedOut));
+    assert_eq!(env.person(&id).await["microsoft"], Value::Null);
 }
