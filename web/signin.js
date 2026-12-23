@@ -1,6 +1,6 @@
 import { api, messageFor, safeNext, showMessage, tooManyAttemptsMessage } from './common.js';
 import { leave, motionNow } from './flee.js';
-import { microsoftSentence, shouldTryQuietly, startHref } from './signin-microsoft.js';
+import { microsoftSentence, offerStep, startHref } from './signin-microsoft.js';
 
 const form = document.getElementById('form');
 const email = document.getElementById('email');
@@ -16,18 +16,25 @@ showMessage(error, microsoftSentence(query.get('microsoft')));
 offerMicrosoft();
 
 /** Shows the Microsoft button when this server offers it, or goes straight to Microsoft when
- * this browser signed in that way before. */
+ * this browser signed in that way before; a browser that is signed in already goes on. */
 async function offerMicrosoft() {
   const { data } = await api('GET', '/auth/microsoft');
-  if (!data?.enabled) return;
   const next = query.get('next');
-  if (shouldTryQuietly(data, location.search)) {
+  const step = await offerStep(data, location.search, signedIn);
+  if (step === 'none') return;
+  if (step !== 'button') {
     // Replaced, so that Back does not come here and be sent away again.
-    location.replace(startHref(next, true));
+    location.replace(step === 'next' ? safeNext(next) : startHref(next, true));
     return;
   }
   document.getElementById('microsoft-button').href = startHref(next, false);
   document.getElementById('microsoft').hidden = false;
+}
+
+/** Whether this browser has a session. Not through `api`, which answers "no" by opening the
+ * sign-in page, and this is it. */
+function signedIn() {
+  return fetch('/api/me', { credentials: 'same-origin' }).then((response) => response.ok, () => false);
 }
 
 form.addEventListener('submit', async (event) => {

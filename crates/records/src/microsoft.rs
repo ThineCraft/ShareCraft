@@ -19,6 +19,8 @@ use crate::{AccountError, Db, DbError, SealedRow, SecretId, Session, SessionToke
 
 /// The most sign-ins that wait at once; the one that expires soonest makes way.
 const MAX_PENDING_SIGNINS: i64 = 1000;
+/// The most sign-ins that wait at once for one client address.
+const MAX_PENDING_PER_ADDRESS: i64 = 20;
 /// The name of an account for which neither Microsoft's name nor the email gives one.
 const FALLBACK_NAME: &str = "Microsoft user";
 
@@ -67,6 +69,8 @@ pub struct PendingMicrosoftSignin {
     pub state_hash: [u8; 32],
     /// SHA-256 of the value in the browser's binding cookie.
     pub binding_hash: [u8; 32],
+    /// The client address that started it, as the sign-in throttle counts addresses.
+    pub address: String,
     /// The verifier and nonce, sealed.
     pub sealed: SealedRow,
     /// Where the person was going.
@@ -424,6 +428,7 @@ fn pending_from_row(row: &PgRow) -> Result<PendingMicrosoftSignin, sqlx::Error> 
         binding_hash: bytes("binding_hash")?
             .try_into()
             .map_err(|_| wrong_length())?,
+        address: row.try_get("address")?,
         sealed: SealedRow {
             key_id: u32::try_from(row.try_get::<i32, _>("key_id")?)
                 .map_err(|e| sqlx::Error::Decode(e.into()))?,
@@ -532,8 +537,9 @@ impl Db {
         Ok(())
     }
 
-    /// Keeps a sign-in until Microsoft answers. Expired ones are dropped, and beyond 1,000
-    /// those that expire soonest.
+    /// Keeps a sign-in until Microsoft answers. Expired ones are dropped; beyond 20 for its
+    /// address, that address's own that expire soonest; and beyond 1,000 in all, those that
+    /// expire soonest.
     pub async fn put_microsoft_signin(
         &self,
         pending: &PendingMicrosoftSignin,
@@ -549,6 +555,15 @@ impl Db {
             .await?;
         sqlx::query(
             "delete from microsoft_signins where state_hash in \
+                 (select state_hash from microsoft_signins where address = $1 \
+                  order by expires_at desc, state_hash offset $2)",
+        )
+        .bind(&pending.address)
+        .bind(MAX_PENDING_PER_ADDRESS - 1)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "delete from microsoft_signins where state_hash in \
                  (select state_hash from microsoft_signins \
                   order by expires_at desc, state_hash offset $1)",
         )
@@ -558,8 +573,8 @@ impl Db {
         sqlx::query(
             "insert into microsoft_signins \
                  (state_hash, binding_hash, key_id, seal_nonce, ciphertext, next, quiet, \
-                  expires_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+                  expires_at, address) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(pending.state_hash.as_slice())
         .bind(pending.binding_hash.as_slice())
@@ -569,6 +584,7 @@ impl Db {
         .bind(&pending.next)
         .bind(pending.quiet)
         .bind(pending.expires_at)
+        .bind(&pending.address)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -585,7 +601,7 @@ impl Db {
         let row = sqlx::query(
             "delete from microsoft_signins where state_hash = $1 \
              returning state_hash, binding_hash, key_id, seal_nonce, ciphertext, next, quiet, \
-                       expires_at",
+                       expires_at, address",
         )
         .bind(state_hash.as_slice())
         .fetch_optional(self.pool())

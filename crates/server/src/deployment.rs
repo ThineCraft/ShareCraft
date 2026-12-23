@@ -123,7 +123,7 @@ impl Deployment {
     /// The name of another cookie of this server: `__Host-{base}` in production mode, `base`
     /// itself in development mode.
     #[must_use]
-    pub fn named_cookie(&self, base: &'static str) -> String {
+    pub fn named_cookie(&self, base: &str) -> String {
         match self {
             Deployment::Development => base.to_owned(),
             Deployment::Production(_) => format!("__Host-{base}"),

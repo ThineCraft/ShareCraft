@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { microsoftSentence, shouldTryQuietly, startHref } from './signin-microsoft.js';
+import { microsoftSentence, offerStep, shouldTryQuietly, startHref } from './signin-microsoft.js';
 
 const page = readFileSync(new URL('./signin.html', import.meta.url), 'utf8');
 
@@ -23,6 +23,7 @@ test('each_reason_for_not_signing_in_with_microsoft_has_its_sentence', () => {
     disabled: 'This account is turned off. Ask an administrator.',
     expired: 'The sign-in took too long. Try again.',
     failed: "Signing in with Microsoft didn't work. Try again, or ask an administrator.",
+    busy: 'Too many people are signing in from your network right now. Wait a minute and try again.',
   };
   for (const [reason, sentence] of Object.entries(sentences)) assert.equal(microsoftSentence(reason), text(sentence), reason);
   for (const reason of ['quiet', 'something_else', 'toString', '', null, undefined]) assert.equal(microsoftSentence(reason), '', String(reason));
@@ -52,6 +53,19 @@ test('the_quiet_try_is_made_only_on_a_first_load_of_a_browser_that_used_it', () 
   assert.equal(shouldTryQuietly({ enabled: false, quiet: true }, ''), false);
   assert.equal(shouldTryQuietly({ enabled: true, quiet: false }, ''), false);
   assert.equal(shouldTryQuietly(null, ''), false);
+});
+
+test('no_quiet_try_is_made_by_someone_already_signed_in', async () => {
+  const info = { enabled: true, quiet: true };
+  const is = (signedIn) => async () => signedIn;
+  assert.equal(await offerStep(info, '', is(true)), 'next');
+  assert.equal(await offerStep(info, '', is(false)), 'quiet');
+  // Nothing is asked when there would be no quiet try.
+  const never = () => assert.fail('asked who is signed in');
+  assert.equal(await offerStep(info, '?microsoft=quiet', never), 'button');
+  assert.equal(await offerStep({ enabled: true, quiet: false }, '', never), 'button');
+  assert.equal(await offerStep({ enabled: false, quiet: true }, '', never), 'none');
+  assert.equal(await offerStep(null, '', never), 'none');
 });
 
 test('signin_page_holds_a_hidden_microsoft_button_above_the_form', () => {

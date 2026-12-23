@@ -41,6 +41,8 @@ create table microsoft_signin_settings (
 create table microsoft_signins (
   state_hash bytea primary key,
   binding_hash bytea not null,
+  -- The client address that started it (IPv6 as its /64): each holds only so many.
+  address text not null,
   key_id integer not null,
   seal_nonce bytea not null,
   ciphertext bytea not null,

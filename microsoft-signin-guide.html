@@ -41,7 +41,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <thead><tr><th>You need</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td>Someone in IT with at least the Microsoft Entra role <b>Cloud Application Administrator</b> (or <b>Application Administrator</b>). (Entra is Microsoft&rsquo;s service for managing your people and their sign-ins. It was called Azure Active Directory.)</td><td>To do section 3: register the app, grant consent and choose who may use it.</td></tr>
-<tr><td>A ShareCraft administrator account with a password.</td><td>For step 6, and so someone can still get in if Microsoft sign-in stops working.</td></tr>
+<tr><td>A ShareCraft administrator account with a password.</td><td>For step 6 of section 3, and so someone can still get in if Microsoft sign-in stops working.</td></tr>
 <tr><td>The address people use to open ShareCraft, starting with <code>https://</code>.</td><td>Microsoft sends people back to it.</td></tr>
 <tr><td>A ShareCraft server that can reach <code>https://login.microsoftonline.com</code>.</td><td>ShareCraft talks to Microsoft during each sign-in.</td></tr>
 </tbody></table></div>
@@ -175,7 +175,17 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>IT: delete the old secret in Entra.</li>
 </ol>
 
-<h2>9. If something goes wrong</h2>
+<h2>9. Changing the tenant</h2>
+<p>If you later enter a different Directory (tenant) ID, for example after your organisation moves to a new one:</p>
+<ul class="band">
+<li>Existing links stay tied to the old tenant. The <b>People</b> page still shows those people as <b>Microsoft</b>.</li>
+<li>When they sign in from the new tenant, they see &ldquo;An account with this email already exists in ShareCraft.&rdquo;</li>
+<li>For each of them, an administrator chooses <b>Remove Microsoft link</b> and then <b>Connect at next Microsoft sign-in</b> (section 6).</li>
+<li>Microsoft sessions that are already open run until they end. Removing a person&rsquo;s link ends theirs at once.</li>
+<li>Keep at least one administrator who can sign in with a password while you do this.</li>
+</ul>
+
+<h2>10. If something goes wrong</h2>
 <p>The <b>Microsoft sign-in</b> section shows whether the last Microsoft sign-in succeeded or was refused, with a short reason code. The ShareCraft activity log records refused sign-ins too.</p>
 <div class="scroll"><table>
 <thead><tr><th>What you see</th><th>Likely cause and fix</th></tr></thead>
@@ -186,12 +196,13 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <tr><td>&ldquo;An account with this email already exists in ShareCraft. Ask an administrator to connect it to your Microsoft account.&rdquo; (<code>account_exists</code>)</td><td>Follow section 6. If the account is already marked <b>Microsoft</b>, the person was probably deleted and made again in Entra: remove the Microsoft link, then choose <b>Connect at next Microsoft sign-in</b>.</td></tr>
 <tr><td>&ldquo;This account is turned off. Ask an administrator.&rdquo; (<code>disabled</code>)</td><td>The account is disabled in ShareCraft. Enable it on the People page if that was a mistake.</td></tr>
 <tr><td>&ldquo;The sign-in took too long. Try again.&rdquo; (<code>expired</code>)</td><td>They waited more than 10 minutes, pressed Back or refreshed, or the browser blocks cookies. Try again.</td></tr>
-<tr><td>&ldquo;Signing in with Microsoft didn&rsquo;t work. Try again, or ask an administrator.&rdquo; (<code>failed</code>)</td><td>Check: the secret has not expired and is the <b>Value</b>; the client ID is right; the redirect address in Entra matches exactly; the server can reach Microsoft. It also appears when too many sign-ins came from one address (below).</td></tr>
+<tr><td>&ldquo;Signing in with Microsoft didn&rsquo;t work. Try again, or ask an administrator.&rdquo; (<code>failed</code>)</td><td>Check: the secret has not expired and is the <b>Value</b>; the client ID is right; the redirect address in Entra matches exactly; the server can reach Microsoft. It also appears when too many failed sign-ins came from one address (below).</td></tr>
+<tr><td>&ldquo;Too many people are signing in from your network right now. Wait a minute and try again.&rdquo; (<code>busy</code>)</td><td>More than 300 Microsoft sign-ins were started from one network address within 15 minutes (below). Wait and try again.</td></tr>
 <tr><td>Microsoft&rsquo;s page saying the redirect URI does not match</td><td>In the app registration, open <b>Authentication</b>. Under platform <b>Web</b>, replace the redirect URI with the one copied from ShareCraft, and save.</td></tr>
 <tr><td>On <b>Save</b>: &ldquo;Microsoft does not know that tenant ID. Check it in the Entra admin centre.&rdquo;</td><td>The tenant ID is wrong, or the server cannot reach <code>login.microsoftonline.com</code>.</td></tr>
 <tr><td>On <b>Save</b>: &ldquo;Enter the client secret before turning Microsoft sign-in on.&rdquo;</td><td>No secret is saved yet. Enter it.</td></tr>
 </tbody></table></div>
-<p><b>Limit on sign-ins.</b> Each network address may start 60 Microsoft sign-ins every 15 minutes. Everyone in one office often shares one address, so they share this limit. Repeated failed sign-ins from one address are limited too. Wait 15 minutes and try again.</p>
+<p><b>Limit on sign-ins.</b> Each network address may start 300 Microsoft sign-ins every 15 minutes, and 20 of them can be waiting at Microsoft at once (beyond that, the oldest one has to start again). Everyone in one office often shares one address, so they share these limits. Repeated failed sign-ins from one address are limited too. Wait 15 minutes and try again.</p>
 </main>
 </body>
 </html>

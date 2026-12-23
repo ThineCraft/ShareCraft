@@ -140,7 +140,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <p>The redirect address is <code>{SHARECRAFT_PUBLIC_URL}/api/auth/microsoft/callback</code> in production. In development, without a public URL, it is <code>http://localhost:{port}/api/auth/microsoft/callback</code>; any other origin is refused. The page shows the redirect address and the app role to create, each with a copy button.</p>
 <h3>What the customer&rsquo;s IT does (goes in the guide)</h3>
 <ol class="band">
-<li>Entra admin centre &rsaquo; App registrations &rsaquo; New registration: name &ldquo;ShareCraft&rdquo;, <b>Accounts in this organizational directory only</b>, platform <b>Web</b>, redirect URI as above.</li>
+<li>Entra admin centre &rsaquo; App registrations &rsaquo; New registration: name &ldquo;ShareCraft&rdquo;, <b>Single tenant only - <i>your organisation</i></b>, platform <b>Web</b>, redirect URI as above.</li>
 <li>Certificates &amp; secrets &rsaquo; New client secret; note the value and its expiry date (step 6).</li>
 <li>App roles &rsaquo; Create app role: display name &ldquo;ShareCraft user&rdquo;, allowed member types <b>Users/Groups</b>, value <code>ShareCraft.User</code>.</li>
 <li>API permissions &rsaquo; Microsoft Graph &rsaquo; Delegated permissions: <code>openid</code>, <code>profile</code>, <code>email</code>, then <b>Grant admin consent</b> for the organisation (with assignment required, people cannot consent for themselves). No application permissions. (Corrected 23 December 2026: see section 11.)</li>

@@ -430,6 +430,23 @@ impl Answer {
             .find(|cookie| cookie.starts_with(&start))
     }
 
+    /// The `Set-Cookie`s of sign-ins' binding cookies, one name per sign-in.
+    fn bindings(&self) -> Vec<&str> {
+        let start = format!("{BINDING}_");
+        self.cookies
+            .iter()
+            .map(String::as_str)
+            .filter(|cookie| cookie.starts_with(&start))
+            .collect()
+    }
+
+    /// The one binding cookie, as `name=value`.
+    fn binding(&self) -> String {
+        let set = self.bindings();
+        assert_eq!(set.len(), 1, "{:?}", self.cookies);
+        set[0].split(';').next().unwrap().to_owned()
+    }
+
     /// `name=value` as the browser would send it back.
     fn cookie(&self, name: &str) -> String {
         let set = self
@@ -517,7 +534,7 @@ impl Env {
             nonce: parameter("nonce"),
             challenge: parameter("code_challenge"),
             redirect_uri: parameter("redirect_uri"),
-            binding: started.cookie(BINDING),
+            binding: started.binding(),
             started,
         }
     }
@@ -611,8 +628,16 @@ impl Env {
             format!("/signin.html?microsoft={reason}&next=%2F")
         );
         assert!(answer.set(SESSION).is_none());
-        assert!(answer.set("sharecraft_ms").is_none());
-        assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+        // A refusal another quiet try would only repeat ends the quiet tries.
+        if ["not_allowed", "account_exists", "disabled"].contains(&reason) {
+            assert_eq!(
+                answer.set("sharecraft_ms"),
+                Some("sharecraft_ms=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0")
+            );
+        } else {
+            assert!(answer.set("sharecraft_ms").is_none());
+        }
+        assert!(answer.bindings()[0].ends_with("Max-Age=0"));
         assert_eq!(
             self.events("sign_in.microsoft_refused", 1).await.pop(),
             Some(json!({ "reason": reason, "address": "127.0.0.1" }))
@@ -633,7 +658,12 @@ async fn first_sign_in_lands_signed_in_on_next() {
     );
     assert!(!authorize.contains("prompt="), "{authorize}");
     assert!(!authorize.contains(SECRET), "{authorize}");
-    let binding = flow.started.set(BINDING).unwrap();
+    let binding = flow.started.bindings()[0];
+    let (name, _) = binding.split_once('=').unwrap();
+    let suffix = name.strip_prefix("sharecraft_ms_signin_").unwrap();
+    assert_eq!(suffix.len(), 16, "{name}");
+    assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+    assert!(!flow.state.contains(suffix), "{name}");
     assert!(
         binding.ends_with("; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"),
         "{binding}"
@@ -642,7 +672,9 @@ async fn first_sign_in_lands_signed_in_on_next() {
     env.grant(&flow, "a-code", env.claims(&flow.nonce));
     let answer = env.callback(&flow, "a-code", Some(&flow.binding)).await;
     assert_eq!(answer.location, "/sites/x?y=1");
-    assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+    // Its own cookie, and no other, is cleared.
+    assert_eq!(answer.binding(), format!("{name}="));
+    assert!(answer.bindings()[0].ends_with("Max-Age=0"));
     assert_eq!(
         answer.set("sharecraft_ms"),
         Some("sharecraft_ms=1; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000")
@@ -943,7 +975,7 @@ async fn refused_callbacks_count_against_the_address() {
         .navigate(CALLBACK, &[("code", "c"), ("state", "unknown")], None)
         .await;
     assert_eq!(answer.location, "/signin.html?microsoft=failed");
-    assert!(answer.set(BINDING).unwrap().ends_with("Max-Age=0"));
+    assert!(answer.bindings()[0].ends_with("Max-Age=0"));
     let locked = env.events("sign_in.locked", 1).await;
     assert_eq!(locked.len(), 1);
     assert_eq!(locked[0]["by"], json!("address"));
@@ -1007,13 +1039,13 @@ async fn a_refused_quiet_start_returns_quietly() {
 
     // Over the budget of starts, which quiet ones use too.
     let env = Env::on().await;
-    for _ in 0..60 {
+    for _ in 0..300 {
         env.start(&quietly).await;
     }
     assert_eq!(refused(env.navigate(START, &quietly, None).await), quiet);
     assert_eq!(
         refused(env.navigate(START, &[], None).await),
-        "/signin.html?microsoft=failed"
+        "/signin.html?microsoft=busy"
     );
 
     // Throttled for its failures.
@@ -1088,14 +1120,120 @@ async fn starts_are_limited_per_address() {
             .await
             .unwrap()
     };
-    for _ in 0..60 {
+    for _ in 0..300 {
         assert!(start("203.0.113.5").await.starts_with("http://127.0.0.1:"));
     }
-    assert_eq!(rows().await, 60);
-    assert_eq!(start("203.0.113.5").await, "/signin.html?microsoft=failed");
-    assert_eq!(rows().await, 60);
+    // One address holds 20 waiting sign-ins, however many it starts.
+    assert_eq!(rows().await, 20);
+    assert_eq!(start("203.0.113.5").await, "/signin.html?microsoft=busy");
+    assert_eq!(rows().await, 20);
     assert!(start("203.0.113.6").await.starts_with("http://127.0.0.1:"));
-    assert_eq!(rows().await, 61);
+    assert_eq!(rows().await, 21);
+}
+
+#[tokio::test]
+async fn an_address_keeps_its_own_twenty_newest_sign_ins() {
+    let env = Env::on().await;
+    let first = env.start(&[]).await;
+    for _ in 0..19 {
+        env.start(&[]).await;
+    }
+    let last = env.start(&[]).await;
+    let rows: i64 = sqlx::query_scalar("select count(*) from microsoft_signins")
+        .fetch_one(env.server.records_db().test_pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 20);
+    env.grant(&first, "a-code", env.claims(&first.nonce));
+    let answer = env.callback(&first, "a-code", Some(&first.binding)).await;
+    assert_eq!(answer.location, "/signin.html?microsoft=expired");
+    env.grant(&last, "b-code", env.claims(&last.nonce));
+    let answer = env.callback(&last, "b-code", Some(&last.binding)).await;
+    assert_eq!(answer.location, "/");
+}
+
+#[tokio::test]
+async fn several_tabs_restoring_at_once_all_sign_in() {
+    let env = Env::on().await;
+    let mut flows = Vec::new();
+    for _ in 0..4 {
+        flows.push(env.start(&[("prompt", "none")]).await);
+    }
+    // One browser: it holds all four cookies, and drops each as its callback clears it.
+    let mut held: Vec<String> = flows.iter().map(|flow| flow.binding.clone()).collect();
+    for index in [1, 3, 0, 2] {
+        let flow = &flows[index];
+        let code = format!("code-{index}");
+        env.grant(flow, &code, env.claims(&flow.nonce));
+        let answer = env.callback(flow, &code, Some(&held.join("; "))).await;
+        assert_eq!(answer.location, "/", "{index}");
+        let cleared = answer.binding();
+        held.retain(|cookie| !cookie.starts_with(&cleared));
+        assert!(!held.contains(&flow.binding), "{cleared}");
+    }
+    assert!(held.is_empty(), "{held:?}");
+    assert_eq!(env.microsoft_sessions().await, 4);
+}
+
+#[tokio::test]
+async fn a_quiet_return_without_its_binding_records_nothing() {
+    let env = Env::on().await;
+    env.sign_in(|_| {}).await;
+    let before = env.get().await;
+    // One failure short of the address's limit: one that counted would reach it.
+    for _ in 0..29 {
+        env.junk_callback().await;
+    }
+    env.events("sign_in.microsoft_refused", 29).await;
+    let other = env.start(&[("prompt", "none")]).await;
+    for cookie in [None, Some(other.binding.as_str())] {
+        let flow = env.start(&[("prompt", "none")]).await;
+        let answer = env.callback(&flow, "a-code", cookie).await;
+        assert_eq!(answer.location, "/signin.html?microsoft=quiet");
+        assert!(answer.set(SESSION).is_none());
+    }
+    assert_eq!(env.get().await, before);
+    // Not locked, and the next refusal is the thirtieth.
+    env.junk_callback().await;
+    assert_eq!(env.events("sign_in.microsoft_refused", 30).await.len(), 30);
+}
+
+#[tokio::test]
+async fn a_cross_site_request_starts_nothing() {
+    let env = Env::on().await;
+    let start = async |site: &str, query: &[(&str, &str)]| {
+        let response = browser()
+            .get(env.server.url(START))
+            .query(query)
+            .header("sec-fetch-site", site)
+            .send()
+            .await
+            .unwrap();
+        let answer = Answer::of(response).await;
+        answer.assert_redirect();
+        answer
+    };
+    let refused = start("cross-site", &[]).await;
+    assert_eq!(refused.location, "/signin.html?microsoft=failed");
+    assert!(refused.cookies.is_empty());
+    let refused = start("cross-site", &[("next", "/sites/x"), ("prompt", "none")]).await;
+    assert_eq!(
+        refused.location,
+        "/signin.html?microsoft=quiet&next=%2Fsites%2Fx"
+    );
+    assert!(refused.cookies.is_empty());
+    let rows = async || -> i64 {
+        sqlx::query_scalar("select count(*) from microsoft_signins")
+            .fetch_one(env.server.records_db().test_pool())
+            .await
+            .unwrap()
+    };
+    assert_eq!(rows().await, 0);
+    for site in ["same-origin", "same-site", "none"] {
+        let started = start(site, &[]).await;
+        assert_eq!(started.bindings().len(), 1, "{site}: {}", started.location);
+    }
+    assert_eq!(rows().await, 3);
 }
 
 const SECRETS_FILE: &str = "SHARECRAFT_TEST_SECRETS_FILE";
@@ -1138,6 +1276,8 @@ async fn secrets_scenario() {
     let env = Env::on().await;
     let mut answers = Vec::new();
     let mut secrets = vec![SECRET.to_owned()];
+    // The state and nonce go to Microsoft in the address, and nowhere else.
+    let mut sent = Vec::new();
     for (code, role) in [
         ("code-that-works-71", "ShareCraft.User"),
         ("code-refused-72", "Other"),
@@ -1149,6 +1289,7 @@ async fn secrets_scenario() {
         let answer = env.callback(&flow, code, Some(&flow.binding)).await;
         secrets.push(code.to_owned());
         secrets.push(flow.binding.split_once('=').unwrap().1.to_owned());
+        sent.extend([flow.state, flow.nonce]);
         answers.push(flow.started);
         answers.push(answer);
     }
@@ -1160,6 +1301,7 @@ async fn secrets_scenario() {
     );
     secrets.push("code-unknown-73".to_owned());
     secrets.extend(env.fake.seen());
+    sent.extend([flow.state, flow.nonce]);
 
     env.events("sign_in.microsoft_refused", 2).await;
     let events: Vec<(String,)> = sqlx::query_as("select detail::text from events")
@@ -1177,6 +1319,14 @@ async fn secrets_scenario() {
             assert!(!detail.contains(secret), "in an event");
         }
     }
+    for value in &sent {
+        assert!(!value.is_empty());
+        for (detail,) in &events {
+            assert!(!detail.contains(value), "a state or nonce in an event");
+        }
+    }
+    // The parent looks for all of them in the log.
+    secrets.extend(sent);
     std::fs::write(std::env::var(SECRETS_FILE).unwrap(), secrets.join("\n")).unwrap();
     println!("{DONE}");
 }

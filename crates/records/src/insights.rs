@@ -27,7 +27,8 @@ pub struct SignInDay {
     pub day: Date,
     /// Sessions started.
     pub sign_ins: i64,
-    /// Sign-ins refused for a known account (wrong password or disabled).
+    /// Sign-ins refused for a known account (wrong password or disabled), and refused Microsoft
+    /// sign-ins.
     pub failed: i64,
     /// Accounts or addresses locked out by the sign-in throttle.
     pub locked: i64,
@@ -42,7 +43,7 @@ pub struct SignInHour {
     pub hour: i32,
     /// Sessions started.
     pub sign_ins: i64,
-    /// Sign-ins refused for a known account.
+    /// Sign-ins refused for a known account, and refused Microsoft sign-ins.
     pub failed: i64,
 }
 /// The most events one page of the activity log holds.
@@ -202,10 +203,11 @@ impl Db {
         let rows: Vec<(Date, i64, i64, i64)> = sqlx::query_as(
             "select (at at time zone 'UTC')::date as day, \
                     count(*) filter (where kind = 'session.started'), \
-                    count(*) filter (where kind = 'sign_in.failed'), \
+                    count(*) filter (where kind in ('sign_in.failed', 'sign_in.microsoft_refused')), \
                     count(*) filter (where kind = 'sign_in.locked') \
              from events \
-             where kind in ('session.started', 'sign_in.failed', 'sign_in.locked') \
+             where kind in ('session.started', 'sign_in.failed', 'sign_in.microsoft_refused', \
+                            'sign_in.locked') \
                and at >= ($1::date)::timestamp at time zone 'UTC' \
              group by 1",
         )
@@ -244,9 +246,10 @@ impl Db {
             "select extract(isodow from at at time zone $2)::int, \
                     extract(hour from at at time zone $2)::int, \
                     count(*) filter (where kind = 'session.started'), \
-                    count(*) filter (where kind = 'sign_in.failed') \
+                    count(*) filter (where kind in ('sign_in.failed', 'sign_in.microsoft_refused')) \
              from events \
-             where kind in ('session.started', 'sign_in.failed') and at >= $1 \
+             where kind in ('session.started', 'sign_in.failed', 'sign_in.microsoft_refused') \
+               and at >= $1 \
              group by 1, 2 order by 1, 2",
         )
         .bind(since)

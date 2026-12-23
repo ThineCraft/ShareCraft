@@ -12,7 +12,7 @@ use collab_core::ids::UserId;
 use records::test_support::TestDb;
 use records::{
     AccountError, AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError,
-    MicrosoftSigninChange, MicrosoftSigninSettings, NewUser, PendingMicrosoftSignin,
+    MicrosoftSigninChange, MicrosoftSigninSettings, NewEvent, NewUser, PendingMicrosoftSignin,
     SESSION_LIFETIME, SealedRow, SecretChange, SecretId, SignInError, SignInMethod,
 };
 use time::{Date, Duration, Month, OffsetDateTime};
@@ -310,6 +310,8 @@ fn pending(number: u32, expires_at: OffsetDateTime) -> PendingMicrosoftSignin {
             nonce: [5; 12],
             ciphertext: vec![4, 5, 6],
         },
+        // Each its own, so that only the cap over everyone applies.
+        address: format!("address-{number}"),
         next: "/sites/a".to_owned(),
         quiet: true,
         expires_at,
@@ -337,6 +339,7 @@ async fn pending_sign_in_is_taken_once_and_not_after_expiry() {
     assert_eq!(taken.state_hash, waiting.state_hash);
     assert_eq!(taken.binding_hash, waiting.binding_hash);
     assert!(taken.sealed == waiting.sealed);
+    assert_eq!(taken.address, waiting.address);
     assert_eq!(taken.next, waiting.next);
     assert_eq!(taken.quiet, waiting.quiet);
     assert_eq!(taken.expires_at, waiting.expires_at);
@@ -386,6 +389,70 @@ async fn pending_sign_ins_are_capped_at_1000() {
         .await
         .unwrap();
     assert!(last.is_some());
+}
+
+#[tokio::test]
+async fn an_address_holds_at_most_20_pending_sign_ins() {
+    let test = TestDb::create().await;
+    let start = in_seconds(600);
+    let from = |address: &str, number: u32| PendingMicrosoftSignin {
+        address: address.to_owned(),
+        ..pending(number, start + Duration::milliseconds(i64::from(number)))
+    };
+    // Older than any of the busy address's, and not its to drop.
+    test.db.put_microsoft_signin(&from("b", 0)).await.unwrap();
+    for number in 1..=21 {
+        test.db
+            .put_microsoft_signin(&from("a", number))
+            .await
+            .unwrap();
+    }
+    let kept: i64 = sqlx::query_scalar("select count(*) from microsoft_signins")
+        .fetch_one(test.db.test_pool())
+        .await
+        .unwrap();
+    assert_eq!(kept, 21);
+    let now = OffsetDateTime::now_utc();
+    for (number, held) in [(0, true), (1, false), (2, true), (21, true)] {
+        let taken = test
+            .db
+            .take_microsoft_signin(&pending(number, start).state_hash, now)
+            .await
+            .unwrap();
+        assert_eq!(taken.is_some(), held, "{number}");
+    }
+}
+
+#[tokio::test]
+async fn refused_microsoft_sign_ins_count_as_failed() {
+    let test = TestDb::create().await;
+    for kind in [
+        "sign_in.failed",
+        "sign_in.microsoft_refused",
+        "sign_in.locked",
+    ] {
+        test.db
+            .append_event(&NewEvent {
+                kind,
+                actor: None,
+                subject: None,
+                document: None,
+                node: None,
+                detail: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+    }
+    let now = OffsetDateTime::now_utc();
+    let days = test.db.sign_in_days(now.date(), 2).await.unwrap();
+    assert_eq!(days.iter().map(|d| d.failed).sum::<i64>(), 2);
+    assert_eq!(days.iter().map(|d| d.locked).sum::<i64>(), 1);
+    let hours = test
+        .db
+        .sign_in_hours(now - Duration::hours(1), "UTC")
+        .await
+        .unwrap();
+    assert_eq!(hours.iter().map(|h| h.failed).sum::<i64>(), 2);
 }
 
 #[tokio::test]

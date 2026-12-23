@@ -47,8 +47,8 @@ pub(crate) const SECRET_CONTEXT: &[u8] = b"sharecraft microsoft sign-in client s
 /// The cookie (before [`Deployment::named_cookie`]) that asks for a quiet sign-in: one the
 /// person did not have to ask for.
 pub(crate) const QUIET_COOKIE: &str = "sharecraft_ms";
-/// The cookie (before [`Deployment::named_cookie`]) that ties a sign-in to the browser that
-/// started it.
+/// What the name of a cookie that ties a sign-in to the browser that started it begins with
+/// (before [`Deployment::named_cookie`]); see [`binding_cookie`].
 pub(crate) const BINDING_COOKIE: &str = "sharecraft_ms_signin";
 /// How long the quiet-return cookie lasts, in seconds: 400 days, the most browsers keep one.
 const QUIET_SECONDS: u32 = 400 * 24 * 60 * 60;
@@ -267,8 +267,20 @@ fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .find_map(|(found, value)| (found == name).then_some(value))
 }
 
+/// The binding cookie of the sign-in whose state hashes to `state_hash`. Each sign-in has its
+/// own name, so that several started at once in one browser do not overwrite each other's. The
+/// suffix is no secret: the cookie's value is.
+fn binding_cookie(state_hash: &[u8; 32]) -> String {
+    let suffix: String = state_hash
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{BINDING_COOKIE}_{suffix}")
+}
+
 /// The `Set-Cookie` of one of this module's cookies.
-fn set_cookie(deployment: &Deployment, base: &'static str, value: &str, seconds: u32) -> String {
+fn set_cookie(deployment: &Deployment, base: &str, value: &str, seconds: u32) -> String {
     format!(
         "{}={value}; {}; Max-Age={seconds}",
         deployment.named_cookie(base),
@@ -385,44 +397,58 @@ pub(crate) struct StartQuery {
 }
 
 /// `GET /api/auth/microsoft/start?next=&prompt=none`: sends the browser to Microsoft's sign-in
-/// page. An address with too many failed sign-ins or too many starts, and everyone while
-/// Microsoft sign-in is off, is sent to the sign-in page instead: told nothing when the sign-in
-/// was a quiet one, since the person did not ask for it.
+/// page. A request another site made the browser send, an address with too many failed sign-ins
+/// or too many starts, and everyone while Microsoft sign-in is off, is sent to the sign-in page
+/// instead: told nothing when the sign-in was a quiet one, since the person did not ask for it.
 pub(crate) async fn start(
     State(state): State<AppState>,
     source: Option<Extension<Source>>,
+    headers: HeaderMap,
     query: Result<Query<StartQuery>, QueryRejection>,
 ) -> Response {
     let query = query.map(|Query(query)| query).unwrap_or_default();
     let next = safe_next(query.next.as_deref());
     let quiet = query.prompt.as_deref() == Some("none");
-    let refused = |next: &str| {
+    let refused = |reason: Reason, next: &str| {
         let page = if quiet {
             sign_in_page(Reason::Quiet.code(), Some(next))
         } else {
-            sign_in_page(Reason::Failed.code(), None)
+            sign_in_page(reason.code(), None)
         };
         redirect(&page, &[])
     };
+    // Or any page on the web could fill the waiting sign-ins through its visitors' browsers.
+    // Before anything is counted, so that it cannot use up the address's budget either.
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site.as_bytes() == b"cross-site")
+    {
+        return refused(Reason::Failed, &next);
+    }
     let address = Throttle::address_key(client_address(source));
     let now = Instant::now();
     // Every start counts towards the address's budget, whatever comes of it.
     if !state.start_throttle().try_count(&address, now) {
-        return refused(&next);
+        return refused(Reason::Busy, &next);
     }
     // Held while this runs; starting is not itself a failed sign-in.
     let Some(_attempt) = state.address_throttle().try_begin(&address, now) else {
-        return refused(&next);
+        return refused(Reason::Failed, &next);
     };
-    match begin(&state, next.clone(), quiet).await {
+    match begin(&state, address.clone(), next.clone(), quiet).await {
         Some((authorize, binding)) => redirect(&authorize, &[binding]),
-        None => refused(&next),
+        None => refused(Reason::Failed, &next),
     }
 }
 
 /// Keeps a new sign-in and answers Microsoft's address for it and the binding cookie. `None`
 /// when Microsoft sign-in is off, or it could not be kept (which is logged).
-async fn begin(state: &AppState, next: String, quiet: bool) -> Option<(String, String)> {
+async fn begin(
+    state: &AppState,
+    address: String,
+    next: String,
+    quiet: bool,
+) -> Option<(String, String)> {
     let settings = active_settings(state).await.ok()??;
     let bases = graph_bases(state).ok()?;
     let sent_state = random_text()?;
@@ -448,6 +474,7 @@ async fn begin(state: &AppState, next: String, quiet: bool) -> Option<(String, S
     let pending = PendingMicrosoftSignin {
         state_hash: state_hash(&sent_state),
         binding_hash: state_hash(binding.as_str()),
+        address,
         sealed,
         next,
         quiet,
@@ -462,7 +489,7 @@ async fn begin(state: &AppState, next: String, quiet: bool) -> Option<(String, S
     let seconds = u32::try_from(PENDING_LASTS.whole_seconds()).ok()?;
     let cookie = set_cookie(
         state.deployment(),
-        BINDING_COOKIE,
+        &binding_cookie(&pending.state_hash),
         binding.as_str(),
         seconds,
     );
@@ -486,6 +513,8 @@ enum Reason {
     Failed,
     AccountExists,
     Disabled,
+    /// The address has started too many sign-ins lately.
+    Busy,
     /// A sign-in nobody asked for came back without one; the page says nothing.
     Quiet,
 }
@@ -498,6 +527,7 @@ impl Reason {
             Reason::Failed => "failed",
             Reason::AccountExists => "account_exists",
             Reason::Disabled => "disabled",
+            Reason::Busy => "busy",
             Reason::Quiet => "quiet",
         }
     }
@@ -530,10 +560,11 @@ struct SignedIn {
 /// `GET /api/auth/microsoft/callback?code&state` (or `?error&state`): Microsoft sending the
 /// browser back. A sign-in that works sets the session and quiet-return cookies and goes on to
 /// where the person was going; anything else goes to the sign-in page with a reason. A quiet
-/// sign-in that Microsoft would not complete is nothing more than that. Every other refusal is
-/// recorded as `sign_in.microsoft_refused` and counts against the address as a failed sign-in,
-/// and is noted as the last outcome when it was for a sign-in that was waiting. The binding
-/// cookie is cleared either way.
+/// sign-in that Microsoft would not complete, or that came back without its binding cookie, is
+/// nothing more than that. Every other refusal is recorded as `sign_in.microsoft_refused` and
+/// counts against the address as a failed sign-in, and is noted as the last outcome when it was
+/// for a sign-in that was waiting. The sign-in's own binding cookie is cleared either way, and
+/// the quiet-return cookie when trying again quietly could only be refused again.
 pub(crate) async fn callback(
     State(state): State<AppState>,
     source: Option<Extension<Source>>,
@@ -542,21 +573,28 @@ pub(crate) async fn callback(
 ) -> Response {
     let client = client_address(source);
     let address = Throttle::address_key(client);
-    let cleared = set_cookie(state.deployment(), BINDING_COOKIE, "", 0);
-    let Some(attempt) = state.address_throttle().try_begin(&address, Instant::now()) else {
-        return redirect(&sign_in_page(Reason::Failed.code(), None), &[cleared]);
-    };
     let query = query.map(|Query(query)| query).unwrap_or_default();
+    // Only this sign-in's cookie: others may be on their way back in the same browser.
+    let cleared: Vec<String> = query
+        .state
+        .as_deref()
+        .map(|sent| binding_cookie(&state_hash(sent)))
+        .map(|name| set_cookie(state.deployment(), &name, "", 0))
+        .into_iter()
+        .collect();
+    let Some(attempt) = state.address_throttle().try_begin(&address, Instant::now()) else {
+        return redirect(&sign_in_page(Reason::Failed.code(), None), &cleared);
+    };
     match finish(&state, &headers, query).await {
         Ok(signed_in) => {
             drop(attempt);
             note_outcome(&state, "ok").await;
             let deployment = state.deployment();
-            let cookies = [
+            let mut cookies = vec![
                 session_cookie(deployment, &signed_in.token, signed_in.lifetime),
                 set_cookie(deployment, QUIET_COOKIE, "1", QUIET_SECONDS),
-                cleared,
             ];
+            cookies.extend(cleared);
             let next = percent_encoded(&signed_in.next, |byte| byte.is_ascii_graphic());
             redirect(&next, &cookies)
         }
@@ -581,7 +619,14 @@ pub(crate) async fn callback(
                     record_lock(&state, "address", None, client);
                 }
             }
-            redirect(&sign_in_page(reason.code(), next.as_deref()), &[cleared])
+            let mut cookies = cleared;
+            if matches!(
+                reason,
+                Reason::NotAllowed | Reason::AccountExists | Reason::Disabled
+            ) {
+                cookies.push(cleared_quiet_cookie(state.deployment()));
+            }
+            redirect(&sign_in_page(reason.code(), next.as_deref()), &cookies)
         }
     }
 }
@@ -606,20 +651,26 @@ async fn finish(
     };
     let code = query.code.map(Wiped::new);
     let sent_state = query.state.ok_or_else(|| unknown(Reason::Expired))?;
+    let sent_hash = state_hash(&sent_state);
     let pending = state
         .db()
-        .take_microsoft_signin(&state_hash(&sent_state), OffsetDateTime::now_utc())
+        .take_microsoft_signin(&sent_hash, OffsetDateTime::now_utc())
         .await
         .map_err(|e| {
             ApiError::unavailable(&e);
             unknown(Reason::Failed)
         })?
         .ok_or_else(|| unknown(Reason::Expired))?;
-    let cookie = state.deployment().named_cookie(BINDING_COOKIE);
+    let cookie = state.deployment().named_cookie(&binding_cookie(&sent_hash));
     if cookie_value(headers, &cookie).is_none_or(|value| state_hash(value) != pending.binding_hash)
     {
         return Err(Refused {
-            reason: Reason::Expired,
+            // Nobody asked for a quiet one, so nobody is told and nothing counts.
+            reason: if pending.quiet {
+                Reason::Quiet
+            } else {
+                Reason::Expired
+            },
             next: None,
             waiting: true,
         });
@@ -795,9 +846,12 @@ mod tests {
     fn cookies_are_prefixed_and_secure_in_production() {
         let production =
             Deployment::production_for_tests("https://share.example.com", "127.0.0.1").unwrap();
+        let mut hash = [0; 32];
+        hash[..9].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xff]);
         assert_eq!(
-            set_cookie(&production, BINDING_COOKIE, "v", 600),
-            "__Host-sharecraft_ms_signin=v; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=600"
+            set_cookie(&production, &binding_cookie(&hash), "v", 600),
+            "__Host-sharecraft_ms_signin_0123456789abcdef=v; Secure; HttpOnly; SameSite=Lax; \
+             Path=/; Max-Age=600"
         );
         assert_eq!(
             cleared_quiet_cookie(&production),

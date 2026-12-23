@@ -192,9 +192,9 @@ pub(crate) fn cleared_cookie(deployment: &Deployment) -> String {
 const MAX_FAILURES: usize = 5;
 /// Failed sign-ins allowed from one client address, for any accounts, within [`WINDOW`].
 pub(crate) const MAX_ADDRESS_FAILURES: usize = 30;
-/// Microsoft sign-ins one client address may start within [`WINDOW`]: each is kept until
-/// Microsoft answers, and only so many are kept for everyone.
-pub(crate) const MAX_ADDRESS_STARTS: usize = 60;
+/// Microsoft sign-ins one client address may start within [`WINDOW`]. A whole office often
+/// shares one address; how many of its sign-ins wait at once is limited separately.
+pub(crate) const MAX_ADDRESS_STARTS: usize = 300;
 /// Unknown anyone-link tokens one client address may ask about within [`WINDOW`].
 pub(crate) const MAX_LINK_MISSES: usize = 60;
 /// How long a failure counts against its key.
@@ -664,8 +664,8 @@ mod tests {
                 .filter(|counted| *counted)
                 .count()
         });
-        assert_eq!(MAX_ADDRESS_STARTS, 60);
-        assert_eq!(counted, 60);
+        assert_eq!(MAX_ADDRESS_STARTS, 300);
+        assert_eq!(counted, 300);
         assert!(!throttle.try_count("a", now));
         assert!(throttle.try_count("b", now));
         assert!(throttle.try_count("a", now + WINDOW));
