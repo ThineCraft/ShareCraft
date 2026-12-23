@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-authoring in WordCraft, plan 1 (browser): implementation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-authoring in WordCraft, plan 1 (browser): implementation plan</h1>
+<p class="sub">Plan, 23 December 2026. <b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this out task by task. Steps use checkbox (&#9744;) form.</p>
+
+<div class="note">
+<p><b>Goal.</b> Two or more people edit one <code>.docx</code> in ShareCraft&rsquo;s browser WordCraft at the same time, one person per paragraph, each seeing the others&rsquo; words within about a second, with personal undo and checkpoints that verify.</p>
+<p><b>Architecture.</b> A new WordCraft crate, <code>wordcraft-coauthor</code>, gives every block a lasting identity, finds the blocks a command changed, turns them into <code>wordcraft/1</code> entries and applies entries to a shared document through <code>collab-live</code>&rsquo;s <code>LiveEditor</code>. A second crate, <code>wordcraft-live-seat</code>, holds the page messages and the seat, adapted from GridCraft&rsquo;s. The browser app wires the seat to <code>craft-web-host</code> and to a small <code>LiveLink</code> hook in <code>wordcraft-ui-egui</code>. ShareCraft opens WordCraft documents in its existing live room and gains one endpoint for pictures.</p>
+<p><b>Tech stack.</b> Rust (edition 2024, rust 1.95). WordCraft: egui/eframe on wasm via trunk, <code>serde_json</code>, <code>sha2</code> 0.11, ShareCraft&rsquo;s <code>collab-core</code>, <code>collab-live</code> and <code>protocol</code> from git. ShareCraft: axum, sqlx, PostgreSQL, plain ES modules in <code>web/</code> tested with <code>node --test</code>.</p>
+<p><b>Spec.</b> <code>plans/2026-12-23-wordcraft-coauthoring-design.html</code> (D469&ndash;D490, owner approved 23 December 2026), committed at <code>2971079</code>. This plan covers build steps 1&ndash;8 of its section 7.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never use the Bash tool or Monitor; PowerShell only.</li>
+<li>Commit on the work branch; merging, pushing and installing tools need the owner&rsquo;s go-ahead.</li>
+<li>Commit trailer &ldquo;Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;&rdquo;.</li>
+<li>Cargo target dirs on J: (<code>J:\cargo-target\wordcraft-live</code> and <code>J:\cargo-target\sharecraft-wordcraft</code>), never C:. If J: is missing, stop.</li>
+<li>Never print <code>.env</code> contents, database URLs or passwords.</li>
+<li>Run targeted tests locally; the full ShareCraft suite runs on GitHub CI.</li>
+<li>Documents are HTML with banded rows.</li>
+<li>ShareCraft server and records tests run only through the controller&rsquo;s wrapper <code>H:\Source\repos\ThineCraft\ShareCraft-wordcraft\.superpowers\sdd\2026-12-23-wordcraft-coauthoring-plan\cargo.ps1</code> (like <code>ShareCraft-entra\.superpowers\sdd\2026-12-23-microsoft-signin-plan\cargo.ps1</code>): it loads <code>DATABASE_URL</code>/<code>TEST_DATABASE_URL</code> from <code>H:\Source\repos\ThineCraft\ShareCraft\.env</code> without printing them, sets <code>CARGO_TARGET_DIR=J:\cargo-target\sharecraft-wordcraft</code>, <code>CARGO_BUILD_JOBS=6</code>. Call it as <code>powershell -NoProfile -File &lt;cargo.ps1&gt; -Cargo "test -j 3 -p server --test live_room -- --test-threads=1"</code>.</li>
+<li>WordCraft commands run in <code>H:\Source\repos\ThineCraft\WordCraft-live</code> with <code>$env:CARGO_TARGET_DIR='J:\cargo-target\wordcraft-live'; $env:CARGO_BUILD_JOBS='6'</code> set first in the same PowerShell call.</li>
+<li>WordCraft rules (its <code>AGENTS.md</code>): integration tests are one binary per crate, <code>tests/it/main.rs</code>; tests assert relations, not timings; no <code>unsafe</code>; no lint <code>allow</code>s; user-facing text through <code>tl!</code> with English keys; colours from <code>theme::Tokens</code>; checks per crate: <code>cargo fmt --all --check</code>, <code>cargo clippy -p &lt;crate&gt; --all-targets -- -D warnings</code>, <code>cargo test -p &lt;crate&gt;</code>, <code>cargo xtask layers</code>, <code>cargo xtask wasm</code>.</li>
+<li>Design values, exactly: live format <code>wordcraft/1</code>; typing sent at most every <b>500 ms</b>; release after <b>10 s</b> without an edit; stale after <b>30 s</b> of log time; <code>keep</code> every <b>10 s</b> while holding; presence at most every <b>100 ms</b> and under <b>1,024 bytes</b>; personal history <b>100 actions</b>; pictures up to <b>32 MiB</b>; entries up to <code>MAX_PAYLOAD_BYTES</code> <b>262,144</b> (256 KiB); session data up to <b>8 MiB</b>; fingerprint every <code>AGREEMENT_EVERY</code> <b>64</b> entries; <code>LIVE_PROTOCOL</code> stays <b>3</b> (D487); a keystroke in a <b>300-page</b> document costs under <b>5 ms</b> (diff plus apply) in the browser build.</li>
+<li>Applying an entry reads only the entry, its stamp and its sender&rsquo;s participant number; no clock, locale, preference, hash order or random source reaches the shared document (GridCraft&rsquo;s <code>docs/coauthor-determinism.md</code> rule).</li>
+</ul>
+
+<h2>Rulings made while planning</h2>
+<p>Where the design leaves a choice or two of its parts pull apart, this plan settles it as follows. Each can be changed while reading.</p>
+<ul class="band">
+<li><b>P1. Two crates, engine untouched.</b> <code>crates/coauthor</code> (<code>wordcraft-coauthor</code>) and <code>crates/live-seat</code> (<code>wordcraft-live-seat</code>) sit at layer 5 beside <code>mcp</code>; <code>wordcraft-ui-egui</code> gets a <code>LiveLink</code> trait in doc and engine types only, so the desktop app builds without the ShareCraft git crates until plan 2.</li>
+<li><b>P2. Pin.</b> <code>collab-core</code>, <code>collab-live</code> and <code>protocol</code> are pinned at ShareCraft <code>5e3165a3f843927b7fd6d0b3f13a19effedc9f36</code>, GridCraft&rsquo;s pin: it has <code>LIVE_PROTOCOL = 3</code>, it is an ancestor of <code>wordcraft-coauthoring</code>, and none of the three crates changed since. No ShareCraft push is needed for the pin.</li>
+<li><b>P3. &ldquo;Refused before it runs&rdquo;.</b> Which paragraphs a command touches is known only after it runs, so the command runs on the session, the change finder looks, and if any touched block is held by someone else the document and selection are put back and the notice shown. The person sees nothing change, as the design asks.</li>
+<li><b>P4. Paths outside <code>run()</code>.</b> Besides after each command, the seat compares the shown document with the session&rsquo;s once per frame (<code>sync_outside</code>), so drag-and-drop or any direct edit is shared too (design risk row 1).</li>
+<li><b>P5. First edit goes at once.</b> The first edit to a free paragraph is sent at once (it carries the hold, so others see the bar quickly); later keystrokes go to the draft layer. Entries that take a hold over nobody or over a stale holder, <code>hold</code> and <code>keep</code> read their stamp; typing in a paragraph already held does not (D475 fast path).</li>
+<li><b>P6. Liveness is per person.</b> &ldquo;30 s since the holder&rsquo;s last hold or keep&rdquo; is kept per participant (<code>alive_ms</code>), not per block. A waiting own entry (no stamp yet) treats a stale-looking hold as takeable and is applied again with its stamp.</li>
+<li><b>P7. Styles and numbering by id, not whole (refines D479).</b> A whole style sheet sent last-wins would drop a style another person had just made and used. Styles travel as set/removed by style id; numbering as set/removed <code>Num</code> and <code>AbstractNum</code> by id, new ids renumbered on clash (D480). Settings, last section properties, core properties, sources, custom properties, note separators and the glossary travel whole, last-wins.</li>
+<li><b>P8. Parts ride with the command (D490 over section 3.3).</b> Creating or removing a header, footer, note, comment or text-box part always travels inside the command&rsquo;s <code>blocks</code> entry; a standalone <code>part</code> entry carries only the document-level parts of P7.</li>
+<li><b>P9. Tracked-change references.</b> In a sent block, revision numbers are indexes into the entry&rsquo;s own <code>rev_table</code> of revision identities. Removing a record (accepting one change) is applied by every editor locally, renumbering its own runs, so blocks whose only difference is a shifted index are never reported or sent.</li>
+<li><b>P10. Table contents.</b> A whole-table block lists the identities and versions of every block nested in it in document order (<code>WireBlock::nested</code>); new nested blocks take new identities.</li>
+<li><b>P11. Picture keys.</b> Pictures added in a live room get the key <code>sha256-&lt;64 hex&gt;</code>; pictures of the base keep their keys. Bytes live in a <code>MediaStore</code> beside the document, outside snapshots, so a rewind never drops a fetched picture.</li>
+<li><b>P12. Save stamps (D483).</b> Modified time is the newest stamp the agreed state recorded (hold, keep and hold-taking entries; while anyone edits, at most about 10 s old); revision is the checkpoint position (saturating to <code>u32</code>); last-modified-by is the author of the last content entry; zoom is the document&rsquo;s own, not the viewer&rsquo;s (today <code>stamp_save</code> takes it from the view).</li>
+<li><b>P13. Too-large entries.</b> A command whose entry would pass 256 KiB (or whose frame passes the client&rsquo;s limit after escaping) is taken back with a notice; it is not split, since splitting would break D490.</li>
+<li><b>P14. Document replacement.</b> A command that changes the session&rsquo;s document (<code>review.compare</code>, <code>review.combine</code>, mail-merge outputs, any open) is refused in every live room, alone too, matching D484&rsquo;s one path.</li>
+<li><b>P15. Native and wasm bytes.</b> Plan 1 pins checkpoint digests in a fixture written natively and compared in the wasm build when <code>wasm-bindgen-test-runner</code> is installed (nothing is installed otherwise). The desktop proof stays in plan 2 (design section 6).</li>
+<li><b>P16. Timing.</b> Tests count comparisons (the keystroke must cost a constant number whatever the length); the 5 ms is measured by hand in the browser in Task 13.</li>
+<li><b>P17. Kept markup.</b> <code>kept</code> keeps a paragraph&rsquo;s source XML while its content fingerprint is unchanged (<code>crates/doc/src/kept.rs</code>), so it is not lost on every rebuilt block as D482 supposed. The real risk is a person who joined from a checkpoint writing other bytes than one there since the base; Task 6 tests it.</li>
+<li><b>P18. Strict JSON.</b> Every type this plan adds to the format has <code>deny_unknown_fields</code> and uses lists, not maps, so duplicate keys are refused by serde; block content itself uses the document model&rsquo;s own serde.</li>
+<li><b>P19. Local try build.</b> For Task 13, <code>editors.toml</code> <code>[wordcraft]</code> names <code>branch = "live-coauthoring"</code> and <code>checkout = "../WordCraft-live"</code>; both go back to <code>sharecraft</code> and <code>../WordCraft</code> when the WordCraft branch is merged.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li><b>A command that touches many paragraphs indirectly</b> (Update All Fields, a table of contents, renumbering notes, changing a style that restyles paragraphs) while someone holds one of them. Expected: refused whole with the notice, nothing half-done. Test in Task 5: <code>update_all_fields_refused_whole_when_one_paragraph_held</code>.</li>
+<li><b>A hidden or throttled tab.</b> Frames stop, but the draft must still flush and holds be kept, or others see the person&rsquo;s text late and their hold go stale. Test in Task 5: <code>hidden_tab_flushes_draft_on_tick</code>.</li>
+<li><b>Someone who joined from a checkpoint and someone there since the base</b> write the checkpoint (kept markup, pictures, comment durable ids). Expected: identical bytes. Test in Task 6: <code>joiner_from_checkpoint_writes_identical_bytes</code>.</li>
+<li><b>Undo that would remove a paragraph another person has just started holding.</b> Expected: left alone and counted in the notice. Test in Task 7: <code>undo_is_refused_on_blocks_held_by_others</code>.</li>
+<li><b>Paste of a large block of text or many pictures</b> near the 256 KiB limit. Expected: either shared whole or taken back with a notice; never a half-shared paste. Test in Task 5: <code>oversized_paste_is_taken_back_with_a_notice</code>.</li>
+</ol>
+
+<h2>Branches and order</h2>
+<div class="scroll"><table>
+<thead><tr><th>Repository</th><th>Worktree</th><th>Branch (from)</th><th>Tasks</th></tr></thead>
+<tbody>
+<tr><td>WordCraft fork</td><td><code>H:\Source\repos\ThineCraft\WordCraft-live</code></td><td><code>live-coauthoring</code> (from <code>sharecraft</code> b0fbbfeb8)</td><td>1&ndash;10</td></tr>
+<tr><td>ShareCraft</td><td><code>H:\Source\repos\ThineCraft\ShareCraft-wordcraft</code></td><td><code>wordcraft-coauthoring</code> (main 072ed58 + design 2971079)</td><td>11, 12, 13</td></tr>
+<tr><td>GridCraft (read only)</td><td><code>H:\Source\repos\ThineCraft\GridCraft</code></td><td><code>sharecraft</code> da8e26cb</td><td>reference for 5&ndash;9</td></tr>
+</tbody></table></div>
+<p>Make the WordCraft worktree once, before Task 1: <code>git -C H:\Source\repos\ThineCraft\WordCraft worktree add -b live-coauthoring H:\Source\repos\ThineCraft\WordCraft-live sharecraft</code>. Order: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, then 13; Tasks 11 and 12 touch only ShareCraft and may run beside any of 1&ndash;10.</p>
+
+<h2>File map</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td><code>WordCraft-live/Cargo.toml</code>, <code>xtask/src/layers.rs</code></td><td>Workspace entries and git pins (P2); layer 5 for <code>coauthor</code> then <code>live-seat</code></td><td>1</td></tr>
+<tr><td><code>crates/coauthor/src/ids.rs</code></td><td>Block identities per container, versions, revision identities, <code>Pos</code> &harr; identity</td><td>1</td></tr>
+<tr><td><code>crates/coauthor/src/session_data.rs</code>, <code>holds.rs</code> (data), <code>error.rs</code></td><td>What a checkpoint carries for editors; errors</td><td>1</td></tr>
+<tr><td><code>crates/coauthor/src/diff.rs</code></td><td>The change finder</td><td>2</td></tr>
+<tr><td><code>crates/coauthor/src/entry.rs</code>, <code>holds.rs</code> (rules), <code>apply.rs</code>, <code>build.rs</code></td><td>The <code>wordcraft/1</code> format, hold rules, apply rules, entries from changes</td><td>3</td></tr>
+<tr><td><code>crates/doc/src/edit.rs</code>, <code>crates/coauthor/src/renumber.rs</code></td><td>Public renumbering of blocks (from <code>Relink</code>); clash renumbering and revision identities at apply</td><td>4</td></tr>
+<tr><td><code>crates/coauthor/src/editor.rs</code>, <code>coauthor.rs</code>, <code>draft.rs</code>, <code>notice.rs</code></td><td><code>LiveEditor</code>, the session-facing coauthor, the draft layer, notices</td><td>5</td></tr>
+<tr><td><code>crates/coauthor/src/save.rs</code>, <code>fingerprint.rs</code></td><td>Byte-identical checkpoints, agreement digest, ticket answers</td><td>6</td></tr>
+<tr><td><code>crates/coauthor/src/undo.rs</code></td><td>Personal undo</td><td>7</td></tr>
+<tr><td><code>crates/live-seat/src/lib.rs</code>, <code>crates/ui-egui/src/live.rs</code>, <code>app/commands.rs</code>, <code>apps/wordcraft-web/src/live.rs</code>, <code>main.rs</code></td><td>Page messages, the seat, the UI hook, the browser glue</td><td>8</td></tr>
+<tr><td><code>crates/coauthor/src/presence.rs</code>, <code>crates/ui-egui/src/live_draw.rs</code></td><td>Presence notes; margin bars, remote carets, notices, Copy my text</td><td>9</td></tr>
+<tr><td><code>crates/coauthor/src/media.rs</code>, seat media messages, renderer placeholder</td><td>Pictures by SHA-256 (client)</td><td>10</td></tr>
+<tr><td>ShareCraft <code>config.rs</code>, <code>ws.rs</code>, <code>editors.rs</code>, <code>live_room/notices.rs</code>, <code>protocol/src/live.rs</code>, <code>web/editor-host.js</code>, <code>editors.html</code>, <code>BUILDING.html</code></td><td>WordCraft in live rooms</td><td>11</td></tr>
+<tr><td>ShareCraft <code>migrations/0061_live_media.sql</code>, <code>records/src/live.rs</code>, <code>api/content.rs</code>, <code>api/mod.rs</code>, <code>web/live-host.js</code></td><td>The live-media endpoint, table, sweep, page messages</td><td>12</td></tr>
+<tr><td>ShareCraft <code>editors.toml</code></td><td>Pin and build the new WordCraft</td><td>13</td></tr>
+</tbody></table></div>
+
+<h2>Task 1: Identities and session data (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/</code>: <code>Cargo.toml</code> (package <code>wordcraft-coauthor</code>; deps <code>wordcraft-doc</code>, <code>wordcraft-docx</code>, <code>wordcraft-engine</code>, <code>collab-core</code>, <code>collab-live</code>, <code>protocol</code>, <code>serde</code>, <code>serde_json</code>, <code>sha2</code>, <code>thiserror</code>, <code>chrono</code>, <code>log</code>), <code>src/lib.rs</code>, <code>src/ids.rs</code>, <code>src/holds.rs</code>, <code>src/session_data.rs</code>, <code>src/error.rs</code>, <code>tests/it/main.rs</code>, <code>tests/it/ids.rs</code>. Modify the root <code>Cargo.toml</code> (<code>[workspace.dependencies]</code>: <code>wordcraft-coauthor</code>, <code>wordcraft-live-seat</code> paths; the three ShareCraft crates at P2&rsquo;s rev, with a comment that they move together), <code>xtask/src/layers.rs</code> <code>TABLE</code> and its in-layer order, <code>Cargo.lock</code>.</p>
+<p><b>Interfaces.</b> Produces:</p>
+<ul class="band">
+<li><code>pub use collab_live::ids::LiveId as BlockId;</code> and <code>pub type Participant = u32;</code></li>
+<li><code>#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)] pub enum Container { Body, Part(u32), Cell { table: BlockId, row: u32, cell: u32 } }</code></li>
+<li><code>pub struct DocIds</code> (one <code>OrderedIds</code> per container, versions of changed blocks only, a home map <code>BlockId &rarr; Container</code>, <code>revisions: Vec&lt;LiveId&gt;</code> parallel to <code>Document::revisions</code>), with <code>number_base(doc: &amp;Document) -&gt; DocIds</code>, <code>id_at(&amp;self, c: &amp;Container, index: u32) -&gt; Option&lt;BlockId&gt;</code>, <code>locate(&amp;self, id: BlockId) -&gt; Option&lt;(Container, u32)&gt;</code>, <code>version(&amp;self, id: BlockId) -&gt; u64</code>, <code>bump(&amp;mut self, id: BlockId)</code>, <code>revision_id(&amp;self, index: u32) -&gt; Option&lt;LiveId&gt;</code>, <code>revision_index(&amp;self, id: LiveId) -&gt; Option&lt;u32&gt;</code>, <code>check_against(&amp;self, doc: &amp;Document) -&gt; Result&lt;(), CoauthorError&gt;</code>, <code>pos_to_block(&amp;self, doc: &amp;Document, pos: &amp;Pos) -&gt; Option&lt;(BlockId, usize)&gt;</code>, <code>block_to_pos(&amp;self, doc: &amp;Document, id: BlockId, off: usize) -&gt; Option&lt;Pos&gt;</code>.</li>
+<li><code>pub struct Holds { by_block: BTreeMap&lt;BlockId, Participant&gt;, alive_ms: BTreeMap&lt;Participant, i64&gt; }</code> (data and serde only here; rules in Task 3).</li>
+<li><code>pub struct SessionData { pub ids: DocIds, pub holds: Holds, pub last_author: String, pub last_stamp_ms: i64 }</code> with <code>encode(&amp;self) -&gt; Result&lt;Vec&lt;u8&gt;, CoauthorError&gt;</code> and <code>decode(doc: &amp;Document, bytes: &amp;[u8]) -&gt; Result&lt;SessionData, CoauthorError&gt;</code>; <code>pub const MAX_SESSION_DATA_BYTES: usize = 8 &lt;&lt; 20;</code> (equals ShareCraft&rsquo;s <code>live_room.rs:67</code>).</li>
+<li><code>pub enum CoauthorError { Malformed(String), UnsupportedVersion(u32), UnknownIdentity(String), OversizedPayload { bytes: usize, max: usize }, OversizedSessionData { bytes: usize, max: usize }, Identity(IdError), Docx(String) }</code> (<code>thiserror</code>).</li>
+</ul>
+<p>Numbering order for the base: the body in order, each table&rsquo;s cells row by row with their blocks (depth first), then parts by id with the same walk. All participant 0, so <code>number_base</code> on any editor gives the same identities.</p>
+<ol class="band">
+<li>&#9744; Check the pin is reachable: <code>git -C H:\Source\repos\ThineCraft\ShareCraft-wordcraft branch -r --contains 5e3165a3</code> lists an <code>origin/</code> branch. If none, stop and report (the owner must push it).</li>
+<li>&#9744; Write <code>tests/it/ids.rs</code>: <code>base_numbering_is_the_same_on_every_editor</code> (two <code>number_base</code> of the same <code>docx::read</code> document are equal, every id has participant 0, the count equals every block in body, cells, headers, footers, notes, comments and text boxes); <code>every_story_and_cell_paragraph_has_an_identity</code> (a document with a nested table in a header cell: for every paragraph <code>Pos</code>, <code>block_to_pos(pos_to_block(pos)) == pos</code>); <code>session_data_round_trips</code> (ids with blocks inserted by participant 3, versions, two holds, <code>last_author</code>; <code>decode(encode(x)) == x</code>); <code>session_data_refuses_a_different_document</code> (one more body block &rarr; <code>Err</code>); <code>session_data_over_8_mib_is_refused</code>; <code>session_data_refuses_unknown_fields_and_versions</code>. Test documents come from <code>wordcraft_engine::sample::report()</code> plus blocks built in code (no Word files committed).</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it ids</code>; expect a compile failure.</li>
+<li>&#9744; Implement. Session data is JSON with <code>"v": 1</code>, <code>deny_unknown_fields</code>, lists not maps (P18).</li>
+<li>&#9744; Run the tests, clippy on <code>wordcraft-coauthor</code>, <code>cargo xtask layers</code>, <code>cargo xtask wasm</code>, <code>cargo fmt --all --check</code>. All pass.</li>
+<li>&#9744; Commit: &ldquo;Give every WordCraft block a lasting live identity&rdquo;.</li>
+</ol>
+
+<h2>Task 2: The change finder and its audit (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/diff.rs</code>, <code>tests/it/diff.rs</code>, <code>tests/it/audit.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 1&rsquo;s <code>DocIds</code>, <code>Container</code>. Produces:</p>
+<ul class="band">
+<li><code>pub struct Change { pub containers: Vec&lt;ContainerChange&gt;, pub parts_created: Vec&lt;u32&gt;, pub parts_removed: Vec&lt;u32&gt;, pub comments_changed: Vec&lt;u32&gt;, pub comments_removed: Vec&lt;u32&gt;, pub doc_parts: Vec&lt;DocPartKind&gt;, pub revisions_changed: bool, pub media_added: Vec&lt;String&gt; }</code> with <code>is_empty(&amp;self) -&gt; bool</code>, <code>touched(&amp;self) -&gt; BTreeSet&lt;BlockId&gt;</code>, <code>touches_table_structure(&amp;self) -&gt; bool</code>.</li>
+<li><code>pub struct ContainerChange { pub container: Container, pub ops: Vec&lt;BlockOp&gt; }</code>; <code>pub enum BlockOp { Replace { id: BlockId, block: Arc&lt;Block&gt;, table_structure: bool }, Insert { after: Option&lt;BlockId&gt;, blocks: Vec&lt;Arc&lt;Block&gt;&gt; }, Remove { id: BlockId } }</code>.</li>
+<li><code>pub enum DocPartKind { Styles, Numbering, Settings, LastSection, Core, Sources, CustomProps, FootnoteSeparators, EndnoteSeparators, Glossary }</code>.</li>
+<li><code>pub struct DiffStats { pub pointer_checks: usize, pub value_compares: usize }</code>; <code>pub fn find_changes(before: &amp;Document, after: &amp;Document, ids: &amp;DocIds) -&gt; (Change, DiffStats)</code>.</li>
+</ul>
+<p>Algorithm, per container:</p>
+<pre>trim the common prefix and suffix where Arc::ptr_eq (pointer checks only)
+pair the middle by position: before[i] vs after[i] for i &lt; min(len):
+    value-equal              -&gt; nothing (count a value compare)
+    both tables, same rows, cells and row/cell/table props
+                             -&gt; recurse into each cell as Container::Cell
+    otherwise                -&gt; Replace (table_structure = either is a table)
+extra after blocks           -&gt; one Insert after the last paired id (or the prefix's last)
+extra before blocks          -&gt; Remove each
+When before.revisions != after.revisions, compare blocks with revision indexes mapped to
+identities (P9), so blocks that only shifted an index are not reported.</pre>
+<ol class="band">
+<li>&#9744; Write <code>tests/it/diff.rs</code>, each running real commands through <code>Session::run</code>: <code>typing_touches_one_paragraph</code>; <code>enter_mid_paragraph_is_replace_plus_insert</code>; <code>backspace_at_start_is_replace_plus_remove</code>; <code>delete_across_three_paragraphs_touches_three</code>; <code>typing_in_a_cell_is_a_cell_change_not_a_table_change</code>; <code>adding_a_row_is_a_table_structure_replace</code>; <code>inserting_a_footnote_creates_a_part_and_touches_its_anchor</code>; <code>accept_all_reports_no_index_only_changes</code>; <code>caret_and_view_commands_change_nothing</code>.</li>
+<li>&#9744; Write <code>tests/it/audit.rs</code>: <code>every_command_reports_exactly_what_changed</code> runs every mutating spec of <code>wordcraft_engine::cmd::registry()</code> with <code>{}</code> params from carets at a paragraph start, mid-paragraph, in a table cell and in a header, on <code>sample_document()</code>, <code>letter()</code>, <code>resume()</code> and <code>report()</code>. For each command that succeeds: rebuilding <code>after</code> from <code>before</code> plus the change equals <code>after</code> (full value comparison), and no reported <code>Replace</code> is value-equal to its block before. It prints (not fails) the commands whose <code>value_compares</code> exceed the changed blocks by more than 2, the list of commands that rebuild untouched blocks. <code>audit_over_local_corpus</code> does the same over every <code>.docx</code> in <code>WORDCRAFT_LIVE_CORPUS</code> and returns early when it is unset.</li>
+<li>&#9744; Write <code>keystroke_cost_does_not_grow_with_document_length</code>: one <code>text.insert</code> in a 30-page and a 300-page generated document (3,000 paragraphs, tables, notes) gives the same <code>value_compares</code>, at most 2 (P16).</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it -- diff audit keystroke</code>; fails.</li>
+<li>&#9744; Implement <code>find_changes</code>.</li>
+<li>&#9744; Run the tests; pass. Put the audit&rsquo;s printed list in the task report.</li>
+<li>&#9744; Commit: &ldquo;Find the blocks a WordCraft command changed&rdquo;.</li>
+</ol>
+
+<h2>Task 3: The wordcraft/1 entries, holds and apply rules (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/entry.rs</code>, <code>src/build.rs</code>, <code>src/apply.rs</code>; extend <code>src/holds.rs</code>; tests <code>tests/it/entry.rs</code>, <code>tests/it/apply.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 1&ndash;2. Produces:</p>
+<ul class="band">
+<li><code>pub const WORDCRAFT_LIVE_FORMAT: &amp;str = "wordcraft/1";</code> <code>pub const ENTRY_VERSION: u32 = 1;</code> <code>pub const STALE_MS: i64 = 30_000;</code></li>
+<li><code>pub enum Entry { Hold { blocks: Vec&lt;BlockId&gt; }, Release { blocks: Vec&lt;BlockId&gt; }, Keep, Blocks(BlocksEntry), Part(Vec&lt;DocPart&gt;), Comment { id: u32, fields: Comment }, Media(MediaRef) }</code>; every payload carries <code>"v": 1</code>; exact shape left to the builder within P18.</li>
+<li><code>pub struct BlocksEntry { pub author: String, pub holds: Vec&lt;BlockId&gt;, pub containers: Vec&lt;ContainerOps&gt;, pub parts_created: Vec&lt;NewPart&gt;, pub parts_removed: Vec&lt;u32&gt;, pub comments: Vec&lt;(u32, Comment)&gt;, pub comments_removed: Vec&lt;u32&gt;, pub rev_table: Vec&lt;LiveId&gt;, pub revisions_added: Vec&lt;(LiveId, Revision)&gt;, pub revisions_removed: Vec&lt;LiveId&gt;, pub styles: Vec&lt;StyleOp&gt;, pub numbering: Vec&lt;NumberingOp&gt;, pub doc_parts: Vec&lt;DocPart&gt;, pub media: Vec&lt;MediaRef&gt; }</code></li>
+<li><code>pub struct ContainerOps { pub container: Container, pub ops: Vec&lt;Op&gt; }</code>; <code>pub enum Op { Replace { id: BlockId, base_version: u64, block: WireBlock }, Insert { after: Option&lt;BlockId&gt;, blocks: Vec&lt;(BlockId, WireBlock)&gt; }, Remove { id: BlockId, base_version: u64 } }</code>; <code>pub struct WireBlock { pub block: Block, pub nested: Vec&lt;(BlockId, u64)&gt; }</code>; <code>pub struct NewPart { pub id: u32, pub kind: PartKind, pub body: TextBody, pub blocks: Vec&lt;(BlockId, WireBlock)&gt; }</code>; <code>pub struct MediaRef { pub sha256: String, pub mime: String, pub size: u64 }</code>; <code>pub enum DocPart { Settings(Settings), LastSection(SectionProps), Core(CoreProps), Sources(Vec&lt;Source&gt;), CustomProps(Vec&lt;CustomProp&gt;), FootnoteSeparators(NoteSeparators), EndnoteSeparators(NoteSeparators), Glossary(Vec&lt;BuildingBlock&gt;), StyleDefaults { chr: CharProps, para: ParaProps } }</code>; <code>pub enum StyleOp { Set(Style), Remove(String) }</code>; <code>pub enum NumberingOp { SetNum(Num), RemoveNum(u32), SetAbstract(AbstractNum), RemoveAbstract(u32) }</code>.</li>
+<li><code>pub fn encode(entry: &amp;Entry) -&gt; Result&lt;String, CoauthorError&gt;</code> (refuses over <code>MAX_PAYLOAD_BYTES</code>); <code>pub fn decode(payload: &amp;str) -&gt; Result&lt;Entry, CoauthorError&gt;</code>.</li>
+<li><code>pub struct SharedState { pub doc: Document, pub ids: Arc&lt;DocIds&gt;, pub holds: Arc&lt;Holds&gt;, pub last_author: String, pub last_stamp_ms: i64, pub missing_media: BTreeMap&lt;String, MediaRef&gt; }</code> (<code>Clone</code>, cheap).</li>
+<li><code>pub fn build_entry(state: &amp;SharedState, after: &amp;Document, change: &amp;Change, author: &amp;str, me: Participant, new_ids: &amp;mut dyn FnMut(u32) -&gt; Result&lt;LiveId, IdError&gt;) -&gt; Result&lt;Entry, CoauthorError&gt;</code>.</li>
+<li><code>pub struct Applying { pub participant: Participant, pub stamp_ms: Option&lt;i64&gt; }</code>; <code>pub enum NoEffect { HeldByOther { block: BlockId, holder: Participant }, VersionChanged { block: BlockId }, MissingAnchor { block: BlockId }, NotHolder, Invalid(String) }</code>; <code>pub struct Applied { pub effect: Result&lt;(), NoEffect&gt;, pub read_stamp: bool }</code>; <code>pub fn apply(state: &amp;mut SharedState, entry: &amp;Entry, applying: Applying) -&gt; Applied</code>.</li>
+<li><code>impl Holds { pub fn holder(&amp;self, id: BlockId) -&gt; Option&lt;Participant&gt;; pub fn may_take(&amp;self, id: BlockId, who: Participant, stamp_ms: Option&lt;i64&gt;) -&gt; bool; pub fn take(&amp;mut self, ids: &amp;[BlockId], who: Participant, stamp_ms: Option&lt;i64&gt;); pub fn release(&amp;mut self, ids: &amp;[BlockId], who: Participant); pub fn keep(&amp;mut self, who: Participant, stamp_ms: i64); pub fn held_by(&amp;self, who: Participant) -&gt; Vec&lt;BlockId&gt; }</code>. <code>may_take</code>: free, or own, or <code>stamp_ms - alive_ms[holder] &gt;= STALE_MS</code>, or <code>stamp_ms</code> is <code>None</code> (P6).</li>
+</ul>
+<p>Apply rules (section 3.3): <code>hold</code> takes all or none and reads its stamp; <code>release</code> frees only the sender&rsquo;s; <code>keep</code> sets <code>alive_ms</code> and reads its stamp; <code>blocks</code> applies whole only if every replaced or removed block exists, has <code>base_version</code>, and <code>may_take</code> for the sender (for a table-structure replace, also every nested paragraph), and every anchor exists; then versions of changed blocks go up by one, replaced and inserted paragraphs become held by the sender, <code>last_author</code> becomes the entry&rsquo;s author, and <code>read_stamp</code> is true exactly when a hold changed hands (P5). <code>part</code>, <code>comment</code> and <code>media</code> always apply, last wins.</p>
+<ol class="band">
+<li>&#9744; Write <code>tests/it/entry.rs</code>: <code>every_entry_kind_round_trips</code>; <code>unknown_fields_are_refused</code> (top level and inside an <code>Op</code>); <code>duplicate_keys_are_refused</code>; <code>other_versions_are_refused</code>; <code>entry_over_256_kib_is_not_encoded</code> (262,144 bytes).</li>
+<li>&#9744; Write <code>tests/it/apply.rs</code> (two <code>SharedState</code>s from one base, entries built on one and applied to both in log order): <code>first_hold_in_log_order_wins</code>; <code>hold_is_refused_while_fresh_and_taken_after_30_s_of_log_time</code> (stamps 0 then 29,999 refused, 30,000 taken); <code>keep_extends_the_hold</code>; <code>release_by_another_does_nothing</code>; <code>blocks_entry_is_all_or_nothing</code> (three replaces, the middle one held by someone else: document and versions unchanged); <code>stale_version_has_no_effect</code> (D489: A&rsquo;s replace at version 0 after B&rsquo;s at 0 made it 1 &rarr; <code>VersionChanged</code>); <code>insert_after_a_removed_anchor_has_no_effect</code>; <code>table_structure_needs_every_cell_paragraph_free_or_own</code>; <code>typing_in_a_held_paragraph_does_not_read_the_stamp</code>; <code>split_and_join_give_the_same_document_on_both_editors</code>; <code>new_paragraph_is_held_by_its_maker</code>.</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it -- entry apply</code>; fails.</li>
+<li>&#9744; Implement. Ids for new blocks, and for new blocks nested in tables, come from <code>new_ids</code> in document order (P10).</li>
+<li>&#9744; Run the tests and clippy; pass.</li>
+<li>&#9744; Commit: &ldquo;Send WordCraft changes as wordcraft/1 entries and apply them in log order&rdquo;.</li>
+</ol>
+
+<h2>Task 4: Renumbering and tracked-change identities (WordCraft)</h2>
+<p><b>Files.</b> Modify <code>crates/doc/src/edit.rs</code> (generalise <code>Relink</code>, lines 520&ndash;640: the revision offset becomes a map); create <code>crates/coauthor/src/renumber.rs</code>; tests <code>crates/coauthor/tests/it/renumber.rs</code>.</p>
+<p><b>Interfaces.</b> Produces in <code>wordcraft_doc::edit</code>: <code>#[derive(Default)] pub struct Renumber { pub media: BTreeMap&lt;String, String&gt;, pub nums: BTreeMap&lt;u32, u32&gt;, pub notes: BTreeMap&lt;u32, u32&gt;, pub comments: BTreeMap&lt;u32, u32&gt;, pub revisions: BTreeMap&lt;u32, u32&gt; }</code> and <code>pub fn renumber_block(block: &amp;mut Block, map: &amp;Renumber)</code> (an id absent from a non-empty map is left as is; <code>adopt_with</code> keeps its behaviour). In the coauthor crate: <code>fn settle_numbers(state: &amp;SharedState, entry: &amp;BlocksEntry) -&gt; Renumber</code> (each part, comment, num and abstract id the entry creates that is already taken here gets the next free one by <code>free_id</code>, in entry order), and <code>fn remove_revisions(doc: &amp;mut Document, ids: &amp;mut DocIds, gone: &amp;[LiveId])</code> (removes the records and shifts every run&rsquo;s index locally, P9). Used by Task 3&rsquo;s <code>apply</code>.</p>
+<ol class="band">
+<li>&#9744; Tests: <code>two_people_add_footnotes_at_once_both_survive</code> (both choose part id 7; after both entries in either order: two footnote parts, each anchor shows its own text, both editors equal); <code>two_comments_with_the_same_id_are_renumbered_with_their_replies</code> (the reply&rsquo;s <code>parent</code> inside the same entry follows); <code>new_list_numbering_ids_do_not_clash</code>; <code>tracked_insertions_by_two_people_keep_both_authors</code>; <code>accepting_one_change_renumbers_locally_and_identically</code> (A accepts revision X while B&rsquo;s held paragraph has revision Y: B&rsquo;s paragraph is not in the entry; both documents equal; B&rsquo;s runs still name Y); <code>a_lost_race_leaves_no_orphan_footnote</code> (an entry with no effect adds no part).</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it renumber</code>; fails.</li>
+<li>&#9744; Implement; run those tests, <code>cargo test -p wordcraft-doc</code> (the <code>adopt_with</code> tests must still pass unchanged) and clippy on both crates.</li>
+<li>&#9744; Commit: &ldquo;Renumber clashing ids and carry tracked changes by identity&rdquo;.</li>
+</ol>
+
+<h2>Task 5: The live editor, the draft layer and editors in one process (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/editor.rs</code>, <code>src/coauthor.rs</code>, <code>src/draft.rs</code>, <code>src/notice.rs</code>; tests <code>tests/it/support.rs</code> (adapt GridCraft&rsquo;s <code>crates/engine/tests/support/live.rs</code>: <code>SimulatedServer</code>, <code>DeterministicServer</code>), <code>tests/it/room.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 1&ndash;4 and <code>collab_live::client::{LiveClient, LiveEditor, EntryView, Outcome, Effect, Crash, Mode, Step, Event, LiveConfig, Stamp, Phase}</code>. Produces:</p>
+<ul class="band">
+<li><code>pub struct WordLiveEditor</code> implementing <code>LiveEditor&lt;Snapshot = SharedState&gt;</code> (media bytes stay in the <code>MediaStore</code>, P11); <code>apply</code> decodes, calls <code>apply::apply</code>, maps <code>NoEffect</code> to <code>Effect::NoEffect</code>, and for an own entry with no effect records <code>LostText { block: BlockId, winner: Option&lt;Participant&gt;, text: String }</code> from its payload; a decode error is <code>Crash</code>.</li>
+<li><code>pub enum LiveBase&lt;'a&gt; { Empty, File { bytes: &amp;'a [u8] }, Checkpoint { bytes: &amp;'a [u8], session_data: &amp;'a [u8], stamp: Stamp, compact: bool } }</code> (as GridCraft&rsquo;s <code>host.rs:286</code>).</li>
+<li><code>pub struct WordCoauthor</code>: <code>start(base: LiveBase, config: LiveConfig) -&gt; Result&lt;Self, WordLiveError&gt;</code>, <code>connected(&amp;mut self, now_ms: u64) -&gt; Vec&lt;String&gt;</code>, <code>disconnected(&amp;mut self, now_ms: u64)</code>, <code>receive(&amp;mut self, frame: &amp;str, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>, <code>load_base(&amp;mut self, base: LiveBase) -&gt; Result&lt;(), WordLiveError&gt;</code>, <code>base_ready(&amp;mut self, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>, <code>submit(&amp;mut self, session: &amp;mut Session, id: &amp;str, params: &amp;Value, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>, <code>sync_outside(&amp;mut self, session: &amp;mut Session, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>, <code>show(&amp;mut self, session: &amp;mut Session)</code>, <code>tick(&amp;mut self, now_ms: u64) -&gt; Vec&lt;String&gt;</code>, <code>leave(&amp;mut self, now_ms: u64) -&gt; Vec&lt;String&gt;</code>, <code>take_notices(&amp;mut self) -&gt; Vec&lt;LiveNotice&gt;</code>, <code>phase(&amp;self) -&gt; Phase</code>, <code>can_edit(&amp;self) -&gt; bool</code>, <code>waiting(&amp;self) -&gt; usize</code>, <code>holder_of(&amp;self, id: BlockId) -&gt; Option&lt;Participant&gt;</code>, <code>ids(&amp;self) -&gt; &amp;DocIds</code>, <code>shared(&amp;self) -&gt; &amp;Document</code>, <code>set_crash_note(&amp;mut self, note: CrashNote)</code>.</li>
+<li><code>pub const TYPING_SEND_MS: u64 = 500;</code> <code>pub const IDLE_RELEASE_MS: u64 = 10_000;</code> <code>pub const KEEP_EVERY_MS: u64 = 10_000;</code></li>
+<li><code>pub struct Draft { blocks: BTreeMap&lt;BlockId, Arc&lt;Block&gt;&gt;, first_unsent_ms: Option&lt;u64&gt;, last_edit_ms: u64 }</code> (crate-private API).</li>
+<li><code>#[serde(tag = "kind", rename_all = "snake_case")] pub enum LiveNotice { HeldBy { holder: Participant }, LostRace { winner: Option&lt;Participant&gt;, text: String }, NotKept { text: String }, TooLarge, TableHeld, Unshared { command: String }, UndoLeft { blocks: usize }, UndoRefused { reason: String }, ChangeRefused { reason: RefusedReason }, Paused { entries: u64, bytes: u64 }, Resumed, Returned { not_applied: usize }, ReadOnly { read_only: bool }, CannotOpen, Incompatible, BuildRefused, EngineMismatch, MediaFailed { sha256: String } }</code> (the GridCraft variants keep their wire names).</li>
+<li><code>pub enum WordLiveError { Coauthor(CoauthorError), Client(ClientError), Local(LocalError), Refused(LiveNotice) }</code>.</li>
+</ul>
+<p><code>submit</code>, the part the signatures leave open:</p>
+<pre>edit.undo / edit.undoTo / edit.redo        -&gt; Task 7 (personal history)
+not mutating (spec.mutates false)          -&gt; session.run as usual; send nothing
+before = session.doc.clone(); sel = session.sel.clone()
+session.run(id, params)                    (errors pass through unchanged)
+document id changed                        -&gt; put back, Refused(Unshared) (P14)
+(change, _) = find_changes(shown, session.doc, ids)   shown = shared + draft
+empty                                      -&gt; done
+any touched block held by another (not stale)
+                                           -&gt; put back doc and sel, Refused(HeldBy) (P3)
+table structure touched and a cell paragraph held by another -&gt; put back, Refused(TableHeld)
+typing-only: one Replace of one paragraph this person already holds
+                                           -&gt; update the draft; send nothing yet
+otherwise: flush the draft first, build_entry, encode; too large -&gt; put back, Refused(TooLarge)
+           restore session.doc to shown; client.local(editor, payload, ShowAtOnce, now)
+           show(session)</pre>
+<p><code>show</code> remembers the caret and anchor by identity (<code>pos_to_block</code> on the document it last showed), sets <code>session.doc</code> to the shared document with the draft on top, drops any draft block no longer held by this person (a <code>LostRace</code> or <code>NotKept</code> notice with its text), and puts the selection back by identity. <code>tick</code> flushes a draft at least 500 ms old, sends <code>keep</code> every 10 s while this person holds anything, and releases paragraphs 10 s after their last edit; moving the caret out of a held paragraph releases it at the next <code>submit</code> or <code>tick</code>. <code>leave</code> flushes, releases everything held, then returns the client&rsquo;s leave frame.</p>
+<ol class="band">
+<li>&#9744; Write <code>tests/it/room.rs</code>, two or three <code>WordCoauthor</code>s with sessions over <code>DeterministicServer</code>; &ldquo;in every order&rdquo; means the test enumerates every order in which the server can receive the concurrent frames:
+<code>two_editors_type_in_different_paragraphs_and_agree</code> (each sees the other&rsquo;s words; fingerprints equal);
+<code>own_keystrokes_show_at_once</code>;
+<code>typing_reaches_the_room_at_most_every_500_ms</code> (ten keystrokes 50 ms apart: the first-edit entry and no more until 500 ms, then one);
+<code>typing_in_someone_elses_paragraph_is_refused_and_changes_nothing</code> (<code>HeldBy</code>, document and caret unchanged, no frame);
+<code>race_for_a_free_paragraph_one_keeps_it_other_can_copy</code> (in every order; the loser gets <code>LostRace</code> with exactly their typed text; fingerprints equal);
+<code>enter_mid_paragraph_while_other_types_in_the_next</code> (every order; both new paragraphs and the other&rsquo;s text, in order);
+<code>delete_across_three_free_paragraphs_then_across_a_held_one</code> (first applied; second refused whole);
+<code>cells_of_one_table_typed_at_once_row_add_refused_then_allowed</code>;
+<code>killed_holder_frees_the_paragraph_after_30_s_of_log_time</code>;
+<code>disconnected_typist_rejoins_and_draft_goes_through_or_is_reported</code> (20 s offline: untouched &rarr; applied; taken over after 30 s &rarr; <code>NotKept</code> with the text);
+<code>late_stale_entry_has_no_effect_and_is_reported</code>;
+<code>three_editors_agree_in_every_log_order</code> (typing, Enter and a cell edit at once: all six orders, equal fingerprints);
+<code>commands_that_replace_the_document_are_refused</code> (<code>review.compare</code>);
+<code>caret_stays_in_its_block_when_others_insert_above</code>;
+<code>leaving_releases_holds_before_leave</code>;
+<code>hidden_tab_flushes_draft_on_tick</code> (no <code>submit</code>, only <code>tick</code>: the draft goes out after 500 ms);
+<code>update_all_fields_refused_whole_when_one_paragraph_held</code>;
+<code>oversized_paste_is_taken_back_with_a_notice</code>;
+<code>changes_outside_run_are_shared</code> (edit <code>session.doc</code> directly, call <code>sync_outside</code>).</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it room</code>; fails.</li>
+<li>&#9744; Implement.</li>
+<li>&#9744; Run all <code>wordcraft-coauthor</code> tests, clippy, <code>cargo xtask wasm</code>; pass.</li>
+<li>&#9744; Commit: &ldquo;Edit one WordCraft document together, one person per paragraph&rdquo;.</li>
+</ol>
+
+<h2>Task 6: Same bytes on every editor, and the fingerprint (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/save.rs</code>, <code>src/fingerprint.rs</code>; modify <code>src/coauthor.rs</code>; tests <code>tests/it/save.rs</code>, fixture <code>tests/it/fixtures/checkpoint-digests.json</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>pub struct SaveStamp { pub modified: String, pub last_modified_by: String, pub revision: u32 }</code>; <code>pub fn save_stamp(state: &amp;SharedState, at: Seq) -&gt; SaveStamp</code> (P12; ISO 8601 UTC with <code>chrono</code>); <code>pub fn checkpoint_bytes(doc: &amp;Document, stamp: &amp;SaveStamp) -&gt; Result&lt;Vec&lt;u8&gt;, CoauthorError&gt;</code> (clone, set <code>core</code>, <code>created</code> = <code>modified</code> when empty, keep <code>settings.zoom</code>, <code>wordcraft_docx::write</code>); <code>pub fn fingerprint(doc: &amp;Document, media: &amp;MediaHashes) -&gt; [u8; 32]</code> (SHA-256 of the canonical JSON of body, last section, parts, styles, numbering, comments, revisions, settings, core, sources, custom properties, separators, glossary, and media as key &rarr; SHA-256; <code>MediaHashes</code> caches per key); <code>pub struct WordCheckpoint { pub bytes: Vec&lt;u8&gt;, pub session_data: Vec&lt;u8&gt;, pub sha256: [u8; 32], pub entered: [u8; 32] }</code>; <code>pub enum TicketAnswer { Write { ticket: String, at: Seq, base: Option&lt;String&gt;, checkpoint: WordCheckpoint }, Verify { ticket: String, at: Seq, sha256: [u8; 32], session_sha256: [u8; 32] }, Failed { send: Option&lt;String&gt; } }</code>; <code>WordCoauthor::checkpoint(&amp;self, at: Seq) -&gt; Result&lt;WordCheckpoint, WordLiveError&gt;</code>; <code>WordCoauthor::answer_ticket(&amp;self, event: &amp;Event) -&gt; Option&lt;TicketAnswer&gt;</code> (from <code>agreed_snapshot</code>, as GridCraft&rsquo;s <code>mod.rs:386</code>). The coauthor sends <code>client.fingerprint(at, fingerprint)</code> every 64 entries.</p>
+<ol class="band">
+<li>&#9744; Tests: <code>two_editors_write_identical_checkpoint_bytes</code> (after a session with typing, a comment, a footnote, a tracked change and a picture; SHA-256 equal); <code>checkpoint_stamps_come_from_the_log</code> (editors with different authors and view zooms: same <code>modified</code>, <code>last_modified_by</code> = last content entry&rsquo;s author, <code>revision</code> = position); <code>joiner_from_checkpoint_writes_identical_bytes</code>; <code>fingerprint_covers_media_hashes_not_bytes</code>; <code>fingerprints_are_exchanged_every_64_entries_and_agree</code>; <code>checkpoint_reads_back_as_the_same_content</code> (<code>wordcraft_docx::read</code>, content equal); <code>checkpoint_digests_match_fixture</code> (an ignored writer test <code>write_checkpoint_digests</code> regenerates the fixture natively).</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it save</code>; fails.</li>
+<li>&#9744; Implement. If the writer is not deterministic (comment durable ids, zip times, map order), fix it in <code>crates/docx</code> with a test there, and say so in the report.</li>
+<li>&#9744; Run the tests natively. Then <code>cargo test --target wasm32-unknown-unknown -p wordcraft-coauthor --test it save</code> with <code>$env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER='wasm-bindgen-test-runner'</code>; if the runner is missing, report it and do not install it (P15).</li>
+<li>&#9744; Commit: &ldquo;Write the same checkpoint bytes on every WordCraft editor&rdquo;.</li>
+</ol>
+
+<h2>Task 7: Personal undo (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/undo.rs</code>; modify <code>src/coauthor.rs</code>; tests <code>tests/it/undo.rs</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>pub const PERSONAL_HISTORY_ACTIONS: usize = 100;</code> <code>pub struct GuardedBlock { pub container: Container, pub id: BlockId, pub anchor: Option&lt;BlockId&gt;, pub before: Option&lt;Arc&lt;Block&gt;&gt;, pub after: Option&lt;Arc&lt;Block&gt;&gt;, pub after_version: u64 }</code>; <code>pub enum GuardedDocPart { Style { id: String, before: Option&lt;Style&gt;, after: Option&lt;Style&gt; }, Part { before: DocPart, after: DocPart } }</code>; <code>pub struct UndoAction { pub label: String, pub blocks: Vec&lt;GuardedBlock&gt;, pub doc_parts: Vec&lt;GuardedDocPart&gt; }</code>; <code>pub struct UndoReport { pub left: usize }</code>; <code>pub struct PersonalHistory</code> with <code>record(&amp;mut self, action: UndoAction)</code>, <code>prepare_undo(&amp;mut self, state: &amp;SharedState, me: Participant) -&gt; Result&lt;(Entry, UndoReport), HistoryError&gt;</code>, <code>prepare_redo</code> (same), <code>undo_labels(&amp;self) -&gt; Vec&lt;String&gt;</code>, <code>clear(&amp;mut self)</code>; <code>WordCoauthor::undo(&amp;mut self, session: &amp;mut Session, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>, <code>redo</code> (same), <code>undo_labels(&amp;self) -&gt; Vec&lt;String&gt;</code>.</p>
+<p>An undo puts back <code>before</code> only for blocks whose current content equals <code>after</code> at <code>after_version</code> and that are free or this person&rsquo;s; a removed block comes back after <code>anchor</code>. The entry carries those versions, so the same check runs again when it applies (D489). Typing in one paragraph, across flushes, is one action.</p>
+<ol class="band">
+<li>&#9744; Tests: <code>undo_takes_back_only_my_typing</code> (design check: A types, B types elsewhere, A undoes); <code>undo_leaves_blocks_others_changed_and_says_how_many</code> (<code>UndoLeft { blocks: 1 }</code>); <code>undo_is_refused_on_blocks_held_by_others</code>; <code>undo_restores_a_removed_paragraph_after_its_anchor</code>; <code>undo_entry_is_checked_again_when_applied</code>; <code>typing_run_in_one_paragraph_is_one_action</code>; <code>history_keeps_100_actions</code>; <code>history_clears_on_resync</code>; <code>redo_after_undo_round_trips</code>; <code>alone_undo_uses_the_same_path</code>.</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-coauthor --test it undo</code>; fails. Implement. Pass, with clippy.</li>
+<li>&#9744; Commit: &ldquo;Undo only your own edits while editing together&rdquo;.</li>
+</ol>
+
+<h2>Task 8: The live seat and the web bridge (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/live-seat/</code> (package <code>wordcraft-live-seat</code>; <code>src/lib.rs</code>, <code>tests/it/main.rs</code>, <code>tests/it/seat.rs</code>), adapted from GridCraft&rsquo;s <code>crates/live-seat/src/lib.rs</code> with <code>WordCoauthor</code> in place of <code>GridCoauthor</code>. Create <code>crates/ui-egui/src/live.rs</code>; modify <code>crates/ui-egui/src/lib.rs</code> (<code>WordApp::live</code>), <code>src/app/commands.rs</code> (<code>run</code>, line 41), and the frame loop to call <code>after_frame</code>. Create <code>apps/wordcraft-web/src/live.rs</code> (window message listener, <code>CrashNotes</code> on <code>localStorage</code>, <code>WebLink</code>); modify <code>apps/wordcraft-web/src/main.rs</code>, <code>Cargo.toml</code> (add <code>wordcraft-live-seat</code>, <code>wordcraft-coauthor</code>; <code>web-sys</code> features the listener needs). Test <code>crates/ui-egui/tests/it/live.rs</code>.</p>
+<p><b>Interfaces.</b> Wire messages (prefix <code>wordcraft:</code>, shapes as GridCraft&rsquo;s so <code>web/live-host.js</code> needs no change): page &rarr; editor <code>live-start {document, format, canEdit}</code>, <code>live-open</code>, <code>live-closed</code>, <code>live-frame {frame}</code>, <code>live-tick</code>, <code>live-base {revision, at, bytes, sessionData, stamp}</code>, <code>live-people {people}</code>, <code>live-stop</code>; editor &rarr; page <code>live-send</code>, <code>live-reset {kind}</code>, <code>live-load</code>, <code>live-checkpoint</code>, <code>live-hash</code>, <code>live-notice {notice}</code>, <code>live-state {phase, waiting, canEdit}</code>. Produces:</p>
+<ul class="band">
+<li><code>wordcraft_live_seat::{LivePageMsg, LiveEditorMsg, PageBase, PagePerson, PageBinaries, LiveMsgError, parse_page_msg, is_live_type, LiveSeat, LiveCore, PageQueue, CrashNotes, Refused, accepts_message}</code> with GridCraft&rsquo;s limits (<code>MAX_FRAME_BYTES</code> 2 MiB, <code>MAX_BASE_BYTES</code> 512 MiB, <code>MAX_PEOPLE</code> 256, <code>MAX_QUEUED</code> 4096, <code>MAX_QUEUED_BYTES</code> 16 MiB) and <code>CRASH_NOTE_PREFIX = "wordcraft-live-applying:"</code>. <code>LiveSeat::submit(&amp;mut self, session: &amp;mut Session, id: &amp;str, params: &amp;Value, now_ms: u64) -&gt; Result&lt;Vec&lt;LiveEditorMsg&gt;, Refused&gt;</code>; <code>undo</code>, <code>redo</code>, <code>after_frame(&amp;mut self, session: &amp;mut Session, now_ms: u64) -&gt; Vec&lt;LiveEditorMsg&gt;</code>, <code>others(&amp;self) -&gt; Vec&lt;OtherPlace&gt;</code>.</li>
+<li>In <code>wordcraft_ui_egui::live</code>: <code>pub trait LiveLink { fn may_edit(&amp;self) -&gt; bool; fn offline(&amp;self) -&gt; bool; fn submit(&amp;self, session: &amp;mut Session, id: &amp;str, params: &amp;Value) -&gt; Result&lt;Value, String&gt;; fn undo(&amp;self, session: &amp;mut Session) -&gt; Result&lt;(), String&gt;; fn redo(&amp;self, session: &amp;mut Session) -&gt; Result&lt;(), String&gt;; fn after_frame(&amp;self, session: &amp;mut Session) -&gt; Option&lt;Duration&gt;; fn others(&amp;self) -&gt; Vec&lt;OtherPlace&gt;; fn take_notices(&amp;self) -&gt; Vec&lt;ShownNotice&gt;; fn undo_labels(&amp;self) -&gt; Vec&lt;String&gt;; }</code>; <code>pub struct OtherPlace { pub participant: u32, pub name: String, pub initials: String, pub colour: egui::Color32, pub caret: Option&lt;Pos&gt;, pub anchor: Option&lt;Pos&gt;, pub holds: Vec&lt;(StoryRef, Path)&gt; }</code>; <code>pub enum ShownNotice { HeldBy { name: String }, LostRace { name: String, text: String }, NotKept { text: String }, Message(String) }</code>; <code>WordApp::live: Option&lt;Box&lt;dyn LiveLink&gt;&gt;</code>. <code>after_frame</code> returns when to wake next (draft flush, keep), so egui repaints then.</li>
+</ul>
+<ol class="band">
+<li>&#9744; Port GridCraft&rsquo;s seat tests with the new prefix: <code>live_messages_parse_and_bound_their_fields</code>, <code>frames_over_the_clients_limit_are_refused</code>, <code>unknown_live_messages_are_ignored</code>, <code>people_lists_over_256_are_refused</code>, <code>checkpoint_message_names_ticket_position_and_hash</code>, <code>client_error_asks_the_page_to_reconnect</code>, <code>crash_note_round_trips</code>, <code>every_tick_is_answered_with_state</code>, <code>checkpoint_and_empty_bases_load_in_the_seat</code>, <code>access_change_posts_a_read_only_notice</code>, <code>the_queue_is_bounded_by_bytes_and_overflow_resets</code>, <code>only_the_parent_on_this_origin_is_heard</code>, <code>a_hidden_tab_keeps_applying_frames_and_answering_ticks</code>. Add <code>a_tick_flushes_the_draft_and_sends_keep</code> and <code>stop_releases_holds_before_leaving</code>.</li>
+<li>&#9744; Write <code>crates/ui-egui/tests/it/live.rs</code> with a fake <code>LiveLink</code>: <code>live_room_routes_mutating_commands_through_the_link</code>; <code>undo_and_redo_go_to_the_personal_history</code>; <code>read_only_room_refuses_edits_with_a_notice</code>; <code>caret_moves_stay_local</code>.</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-live-seat --test it</code> and <code>cargo test -p wordcraft-ui-egui --test it live</code>; fail. Implement. Pass.</li>
+<li>&#9744; Run <code>cargo test -p wordcraft-web</code>, clippy on the three crates, <code>cargo xtask layers</code>, <code>cargo xtask wasm</code>, then <code>trunk build --release</code> in <code>apps/wordcraft-web</code> (trunk is already installed for ShareCraft&rsquo;s editor builds; if not, report and stop).</li>
+<li>&#9744; Commit: &ldquo;Join ShareCraft live rooms from WordCraft in the browser&rdquo;.</li>
+</ol>
+
+<h2>Task 9: What people see (WordCraft)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/presence.rs</code>, <code>crates/ui-egui/src/live_draw.rs</code>; modify the page view&rsquo;s paint pass to call it, <code>crates/ui-egui/src/lib.rs</code> (the UI command <code>ui.live.copyMyText</code>); tests <code>crates/coauthor/tests/it/presence.rs</code>, <code>crates/ui-egui/tests/it/live.rs</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>pub struct PresenceNote { pub caret: (BlockId, usize), pub anchor: (BlockId, usize) }</code> with <code>encode(&amp;self) -&gt; String</code> (under 1,024 bytes) and <code>decode(&amp;str) -&gt; Option&lt;PresenceNote&gt;</code>; <code>pub const MIN_PRESENCE_INTERVAL_MS: u64 = 100;</code> <code>WordCoauthor::presence(&amp;mut self, session: &amp;Session, now_ms: u64) -&gt; Option&lt;String&gt;</code> (a frame when the caret moved and 100 ms passed); <code>WordCoauthor::place(&amp;self, note: &amp;PresenceNote) -&gt; Option&lt;(Pos, Pos)&gt;</code>; UI command <code>ui.live.copyMyText</code> (params <code>{text}</code>) puts the text on the clipboard through the app&rsquo;s clipboard service.</p>
+<p>Drawn: a bar in the left margin beside each paragraph another person holds, in their room colour, with their initials (colour is never the only signal); hovering shows their name; their caret and selection in their colour; &ldquo;<i>Name</i> is editing this paragraph&rdquo; beside the caret for a few seconds after a refused edit; a lost race or a change not kept shows &ldquo;<i>Name</i> started editing this paragraph first&rdquo; or a not-kept message with a <b>Copy my text</b> button. Bars expose a role and the name &ldquo;<i>Name</i> is editing this paragraph&rdquo;; notices go through a live region. Text through <code>tl!</code>, colours from <code>theme::Tokens</code> except the room colours, which keep 3:1 against the page.</p>
+<ol class="band">
+<li>&#9744; Tests: <code>presence_notes_stay_under_1024_bytes</code>; <code>presence_is_sent_at_most_every_100_ms</code>; <code>remote_caret_is_placed_by_identity_after_an_insert_above</code>; (ui, <code>egui_kittest</code>) <code>margin_bar_shows_the_holders_initials_and_names_them</code>; <code>remote_caret_is_drawn_in_its_paragraph</code>; <code>held_by_notice_appears_and_is_announced</code>; <code>lost_race_offers_copy_my_text_which_fills_the_clipboard</code>.</li>
+<li>&#9744; Run; fail. Implement. Run the tests, clippy, <code>cargo xtask wasm</code>; pass. Take one <code>ui_shot</code> with two fake people and read its accessibility tree; attach the picture path in the report.</li>
+<li>&#9744; Commit: &ldquo;Show who is editing which paragraph&rdquo;.</li>
+</ol>
+
+<h2>Task 10: Pictures by their SHA-256 (WordCraft, client side)</h2>
+<p><b>Files.</b> Create <code>crates/coauthor/src/media.rs</code>; modify <code>src/build.rs</code> (new media keys become <code>sha256-&lt;hex&gt;</code>, renaming references through <code>Renumber::media</code>), <code>src/apply.rs</code> (record missing pictures), <code>src/coauthor.rs</code> (entries wait for their pictures; tickets wait for missing bytes), <code>crates/live-seat/src/lib.rs</code> (media messages), <code>apps/wordcraft-web/src/live.rs</code>, and the renderer&rsquo;s picture drawing (a grey box of the picture&rsquo;s size for a key with no bytes; reuse an existing missing-picture box if <code>crates/render</code> has one). Tests <code>crates/coauthor/tests/it/media.rs</code>, seat tests.</p>
+<p><b>Interfaces.</b> Messages: editor &rarr; page <code>wordcraft:live-media-put {sha256, mime, bytes}</code> (binary, transferred) and <code>wordcraft:live-media-get {sha256}</code>; page &rarr; editor <code>wordcraft:live-media-stored {sha256, ok}</code> and <code>wordcraft:live-media {sha256, bytes}</code> or <code>{sha256, failed: true}</code>. Produces <code>pub const MAX_MEDIA_BYTES: u64 = 32 &lt;&lt; 20;</code> <code>pub fn media_key(sha256_hex: &amp;str) -&gt; String</code>; <code>pub struct MediaStore</code> with <code>add(&amp;mut self, bytes: Arc&lt;Vec&lt;u8&gt;&gt;) -&gt; String</code> (hex), <code>get(&amp;self, sha256: &amp;str) -&gt; Option&lt;Arc&lt;Vec&lt;u8&gt;&gt;&gt;</code>, <code>fill(&amp;self, doc: &amp;mut Document, missing: &amp;mut BTreeMap&lt;String, MediaRef&gt;)</code>; <code>WordCoauthor::media_stored(&amp;mut self, sha256: &amp;str, ok: bool, now_ms: u64) -&gt; Result&lt;Step, WordLiveError&gt;</code>; <code>WordCoauthor::media_arrived(&amp;mut self, sha256: &amp;str, bytes: Vec&lt;u8&gt;)</code> (checks the hash); <code>WordCoauthor::wanted_media(&amp;mut self) -&gt; Vec&lt;String&gt;</code>.</p>
+<ol class="band">
+<li>&#9744; Tests: <code>pasted_picture_is_keyed_by_its_sha256</code>; <code>entry_waits_until_the_picture_is_stored</code>; <code>failed_upload_takes_back_the_change_with_a_notice</code>; <code>other_editor_shows_a_placeholder_then_the_picture</code>; <code>bytes_with_the_wrong_hash_are_dropped</code>; <code>checkpoint_ticket_with_a_missing_picture_fails_and_asks_for_it</code> (answer <code>Failed</code> with <code>checkpoint_failed</code>, and a <code>live-media-get</code>); <code>picture_over_32_mib_is_refused_before_upload</code>; <code>same_picture_twice_is_uploaded_once</code>; <code>rewind_keeps_fetched_pictures</code> (P11).</li>
+<li>&#9744; Run; fail. Implement. Run the coauthor and seat tests, clippy, <code>cargo xtask wasm</code>; pass.</li>
+<li>&#9744; Commit: &ldquo;Share pictures by their SHA-256 while editing together&rdquo;.</li>
+</ol>
+
+<h2>Task 11: WordCraft in live rooms (ShareCraft)</h2>
+<p><b>Files.</b> <code>crates/server/src/config.rs</code> (<code>live_editors_from</code>, 373&ndash;389), <code>crates/server/src/ws.rs</code> (<code>room_kind</code>, 89&ndash;97), <code>crates/server/src/editors.rs</code> (<code>live_format</code>, 69&ndash;76), <code>crates/server/src/live_room/notices.rs</code> (line 19), <code>crates/protocol/src/live.rs</code> (history comment above <code>LIVE_PROTOCOL</code>), <code>web/editor-host.js</code> (<code>BRIDGES.wordcraft</code>), <code>web/editor-host.test.mjs</code>, <code>crates/server/tests/live_room.rs</code>, <code>editors.html</code>, <code>BUILDING.html</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>SHARECRAFT_LIVE_EDITORS</code> accepts <code>gridcraft</code>, <code>wordcraft</code> or both, each once; <code>fn live_capable(editor: Editor) -&gt; bool</code> in <code>ws.rs</code> (GridCraft, WordCraft) used by <code>room_kind</code>; <code>Manifest::live_format</code> accepts the format of its own editor only (<code>fn expected_live_format(id: &amp;str) -&gt; Option&lt;&amp;'static str&gt;</code>: <code>gridcraft</code> &rarr; <code>gridcraft/1</code>, <code>wordcraft</code> &rarr; <code>wordcraft/1</code>); <code>ENGINE_REQUIRED_FORMAT_PREFIXES: &amp;[&amp;str] = &amp;["gridcraft/", "wordcraft/"]</code>; <code>BRIDGES.wordcraft.live = 'wordcraft/1'</code>.</p>
+<ol class="band">
+<li>&#9744; Tests: unit <code>live_editors_accept_wordcraft_and_both</code> (and an unknown name is still refused); <code>wordcraft_opens_live_only_when_switched_on_and_its_build_is_live</code>; <code>gridcraft_switch_does_not_make_wordcraft_live</code>; <code>manifest_live_format_must_be_its_own_editors</code> (a WordCraft manifest saying <code>gridcraft/1</code> is not live); <code>desktop_wordcraft_without_engine_is_refused</code>; integration <code>wordcraft_document_opens_a_live_room</code> in <code>live_room.rs</code> (installed test manifest with <code>live = { protocol = 3, format = "wordcraft/1" }</code>, two clients join, an entry is relayed, a checkpoint with session data is accepted); JS <code>wordcraft bridge declares its live format</code> in <code>editor-host.test.mjs</code>.</li>
+<li>&#9744; Run through the wrapper: <code>-Cargo "test -j 3 -p server --lib -- config ws editors notices"</code> and <code>-Cargo "test -j 3 -p server --test live_room -- --test-threads=1"</code>; <code>node --test web/editor-host.test.mjs</code>. Fail.</li>
+<li>&#9744; Implement. Docs: <code>editors.html</code> and <code>BUILDING.html</code> say WordCraft co-authors in the browser when listed in <code>SHARECRAFT_LIVE_EDITORS</code>; the protocol history comment records D487 (WordCraft versions in its format, the protocol number stays 3).</li>
+<li>&#9744; Run the same tests, <code>-Cargo "clippy -p server -p protocol --all-targets -- -D warnings"</code>, <code>cargo fmt --all --check</code>; pass.</li>
+<li>&#9744; Commit: &ldquo;Open WordCraft documents in live rooms when switched on&rdquo;.</li>
+</ol>
+
+<h2>Task 12: The live-media endpoint (ShareCraft)</h2>
+<p><b>Files.</b> Create <code>crates/records/migrations/0061_live_media.sql</code>, <code>crates/server/tests/live_media.rs</code>. Modify <code>crates/records/src/live.rs</code> (store, read, sweep; <code>LiveSwept</code> gains <code>media: u64</code>), <code>crates/records/tests/live.rs</code>, <code>crates/server/src/api/content.rs</code>, <code>crates/server/src/api/mod.rs</code> (routes next to <code>live-base</code>; <code>is_room_pass_write</code> also matches <code>live-media/{sha256}</code>), <code>web/live-host.js</code> (<code>parseLiveEditorMessage</code> knows <code>live-media-put</code> and <code>live-media-get</code>; <code>connectLive</code> does the PUT and GET and posts <code>live-media-stored</code> and <code>live-media</code>), <code>web/live-host.test.mjs</code>, and the API routes page that lists <code>live-base</code>.</p>
+<p><b>Interfaces.</b></p>
+<pre>create table live_media (
+  document_id uuid not null references documents(id) on delete cascade,
+  sha256 bytea not null check (octet_length(sha256) = 32),
+  mime text not null,
+  bytes bytea not null,
+  created_at timestamptz not null default now(),
+  primary key (document_id, sha256)
+);</pre>
+<ul class="band">
+<li><code>Db::put_live_media(&amp;self, doc: DocId, sha256: [u8; 32], mime: &amp;str, bytes: &amp;[u8]) -&gt; Result&lt;(), DbError&gt;</code> (an existing row is kept: same hash, same bytes); <code>Db::live_media(&amp;self, doc: DocId, sha256: [u8; 32]) -&gt; Result&lt;Option&lt;(String, Vec&lt;u8&gt;)&gt;, DbError&gt;</code>. <code>sweep_live</code> deletes rows older than <code>LIVE_KEEP_DAYS</code> whose document has no open live session.</li>
+<li><code>PUT /api/docs/{id}/live-media/{sha256}</code> (<code>RoomCaller</code>, edit access, <code>Content-Type</code> an image type, body at most 32 MiB, SHA-256 of the body must equal the path; 204, or 400 on a mismatch, 403 without edit access, 413 over the limit); <code>GET</code> the same (read access; 200 with the stored type and <code>Cache-Control: private, max-age=31536000, immutable</code>, 404 if absent).</li>
+</ul>
+<ol class="band">
+<li>&#9744; Tests: records <code>live_media_round_trips_and_is_kept_once</code>, <code>sweep_removes_old_media_of_closed_rooms_only</code>; server <code>editor_puts_and_reader_gets_a_picture</code>, <code>wrong_hash_is_refused</code>, <code>over_32_mib_is_refused</code>, <code>read_only_person_cannot_put</code>, <code>room_pass_may_put_without_origin</code>, <code>other_documents_pictures_are_not_served</code>; JS <code>media put is uploaded and answered</code>, <code>media get posts the bytes or failed</code>.</li>
+<li>&#9744; Run through the wrapper: <code>-Cargo "test -j 3 -p records --test live -- --test-threads=1"</code>, <code>-Cargo "test -j 3 -p server --test live_media -- --test-threads=1"</code>; <code>node --test web/live-host.test.mjs</code>. Fail.</li>
+<li>&#9744; Implement. Run the tests and clippy on <code>records</code> and <code>server</code>; pass.</li>
+<li>&#9744; Commit: &ldquo;Keep pictures for live rooms by their SHA-256&rdquo;.</li>
+</ol>
+
+<h2>Task 13: Pin, build and try it (controller, with the owner)</h2>
+<ol class="band">
+<li>&#9744; Final whole-branch review of <code>live-coauthoring</code> and <code>wordcraft-coauthoring</code> (Opus), and fixes.</li>
+<li>&#9744; ShareCraft <code>editors.toml</code> <code>[wordcraft]</code>: <code>branch = "live-coauthoring"</code>, <code>checkout = "../WordCraft-live"</code>, <code>commit</code> = the WordCraft head, <code>live_format = "wordcraft/1"</code> (P19). Build: <code>$env:TMP='J:\tmp'; $env:TEMP='J:\tmp'; $env:SHARECRAFT_EDITOR_TARGET_DIR='J:\cargo-target\sharecraft-editors'; cargo xtask editors build wordcraft</code>, then <code>cargo xtask editors verify</code>. Commit: &ldquo;Build WordCraft with live co-authoring&rdquo;.</li>
+<li>&#9744; Local server with <code>SHARECRAFT_LIVE_EDITORS=gridcraft,wordcraft</code>; three browsers on one <code>.docx</code>; every row of design section 8 that needs browsers, with the owner. In a 300-page document, read the keystroke cost the coauthor logs at debug level (diff plus apply): under 5 ms. Record results in the design&rsquo;s status line.</li>
+<li>&#9744; With the owner&rsquo;s go-ahead only: push both branches, run CI (ShareCraft <code>check.yml</code>), merge, set <code>editors.toml</code> back to <code>sharecraft</code> / <code>../WordCraft</code>, and upgrade melli with <code>SHARECRAFT_LIVE_EDITORS=gridcraft,wordcraft</code> by its recipe.</li>
+</ol>
+
+<h2>Not in this plan</h2>
+<ul class="band">
+<li>Desktop WordCraft in the same room (design section 6, D488): DriveCraft&rsquo;s room pass for <code>.docx</code>, <code>--sharecraft</code> for WordCraft, native socket and pipe, engine identity in the join for both builds, and the desktop-versus-browser byte proof. That is plan 2.</li>
+<li>Two people in one paragraph (D469), stage 3&rsquo;s metadata and history work, PdfCraft and SolidCraft co-authoring, a shared live library (D488).</li>
+<li>Open in desktop for live <code>.docx</code> files keeps today&rsquo;s warning.</li>
+</ul>
+
+<h2>Spec coverage</h2>
+<div class="scroll"><table>
+<thead><tr><th>Design item</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td>D469 one person per paragraph</td><td>3 (hold rules), 5</td></tr>
+<tr><td>D470 send changed blocks</td><td>2, 3</td></tr>
+<tr><td>D471 browser first</td><td>This plan; desktop under &ldquo;Not in this plan&rdquo;</td></tr>
+<tr><td>D472 identities, carried in session data</td><td>1</td></tr>
+<tr><td>D473 holds are log entries</td><td>3</td></tr>
+<tr><td>D474 hold on first edit; multi-paragraph all or nothing</td><td>3, 5 (P5)</td></tr>
+<tr><td>D475 release on leaving, 10 s idle, leaving the room; stale after 30 s; keep every 10 s</td><td>3, 5 (P6)</td></tr>
+<tr><td>D476 lost race notice and Copy my text</td><td>5, 9</td></tr>
+<tr><td>D477 500 ms pace and draft layer</td><td>5</td></tr>
+<tr><td>D478 tables: cells alone, structure holds the table</td><td>2, 3, 5 (P10)</td></tr>
+<tr><td>D479 document-level parts last-wins</td><td>3 (refined by P7)</td></tr>
+<tr><td>D480 renumbering</td><td>4</td></tr>
+<tr><td>D481 pictures by SHA-256, live-media endpoint, 32 MiB</td><td>10, 12 (P11)</td></tr>
+<tr><td>D482 author applies own entry</td><td>5 (P17)</td></tr>
+<tr><td>D483 byte-identical checkpoints</td><td>6 (P12, P15)</td></tr>
+<tr><td>D484 personal undo, 100 actions, also alone</td><td>7</td></tr>
+<tr><td>D485 carets by identity and offset, 100 ms, 1,024 bytes</td><td>9</td></tr>
+<tr><td>D486 WordCraft live-seat crate</td><td>8 (P1)</td></tr>
+<tr><td>D487 protocol stays 3</td><td>11 (comment), P2</td></tr>
+<tr><td>D488 shared library waits</td><td>Not in this plan</td></tr>
+<tr><td>D489 versions on every replace, also for undo</td><td>3, 7</td></tr>
+<tr><td>D490 one command one entry; tracked changes by identity</td><td>3, 4 (P8, P9)</td></tr>
+<tr><td>&sect;8 Two browsers type in different paragraphs</td><td>5 <code>two_editors_type_in_different_paragraphs_and_agree</code>; 13</td></tr>
+<tr><td>&sect;8 B types in A&rsquo;s paragraph</td><td>5 <code>typing_in_someone_elses_paragraph_is_refused_and_changes_nothing</code>; 9; 13</td></tr>
+<tr><td>&sect;8 Both start in one free paragraph within 100 ms</td><td>5 <code>race_for_a_free_paragraph_one_keeps_it_other_can_copy</code>; 13</td></tr>
+<tr><td>&sect;8 Enter mid-paragraph while B types next</td><td>5 <code>enter_mid_paragraph_while_other_types_in_the_next</code></td></tr>
+<tr><td>&sect;8 Delete across three free, then across B&rsquo;s</td><td>5 <code>delete_across_three_free_paragraphs_then_across_a_held_one</code></td></tr>
+<tr><td>&sect;8 A types, B types elsewhere, A undoes</td><td>7 <code>undo_takes_back_only_my_typing</code></td></tr>
+<tr><td>&sect;8 A pastes a 3 MB screenshot</td><td>10 <code>other_editor_shows_a_placeholder_then_the_picture</code>; 12; 13</td></tr>
+<tr><td>&sect;8 Two people in cells of one table; one adds a row</td><td>5 <code>cells_of_one_table_typed_at_once_row_add_refused_then_allowed</code></td></tr>
+<tr><td>&sect;8 A&rsquo;s browser killed while holding</td><td>5 <code>killed_holder_frees_the_paragraph_after_30_s_of_log_time</code>; 13</td></tr>
+<tr><td>&sect;8 A disconnects 20 s while typing</td><td>5 <code>disconnected_typist_rejoins_and_draft_goes_through_or_is_reported</code></td></tr>
+<tr><td>&sect;8 Change-finder audit</td><td>2 <code>every_command_reports_exactly_what_changed</code></td></tr>
+<tr><td>&sect;8 Checkpoint bytes (two editors; wasm and native)</td><td>6 <code>two_editors_write_identical_checkpoint_bytes</code>, <code>checkpoint_digests_match_fixture</code>; desktop in plan 2</td></tr>
+<tr><td>&sect;8 Performance, 5 ms on 300 pages</td><td>2 <code>keystroke_cost_does_not_grow_with_document_length</code>; 13 (P16)</td></tr>
+<tr><td>&sect;5 server rows (config, room kind, formats, editors.toml, notices, live-media, protocol)</td><td>11, 12, 13</td></tr>
+<tr><td>&sect;4 browser bridge and pin</td><td>1 (pin), 8, 11</td></tr>
+</tbody></table></div>
+</main>
+</body>
+</html>
