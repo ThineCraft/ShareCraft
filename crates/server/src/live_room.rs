@@ -37,6 +37,7 @@ use crate::room::{
 use records::LiveCheckpointWriter;
 
 mod notices;
+pub(crate) mod rank;
 
 pub(crate) use notices::build_refused;
 
@@ -3723,7 +3724,14 @@ impl<S: LiveStore> LiveRoom<S> {
         let at = OffsetDateTime::now_utc();
         let seed = random_seed()?;
         let witnesses = self.witnesses();
-        let session = self.session.as_ref().ok_or_else(no_session)?.id;
+        let open = self.session.as_ref().ok_or_else(no_session)?;
+        let session = open.id;
+        // The sender's rank: the first place the same person took in this session (D513).
+        let rank = rank::rank_of(
+            open.places.iter().map(|(number, place)| (number.0, place.user)),
+            user,
+        )
+        .unwrap_or(participant.0);
         let payload_len = payload.len();
         self.store
             .append_live_change(
@@ -3755,7 +3763,7 @@ impl<S: LiveStore> LiveRoom<S> {
                 seen,
                 payload,
                 cancelled: false,
-                rank: None,
+                rank: Some(rank),
             },
         };
         self.head = seq;
@@ -4953,6 +4961,7 @@ fn wire_entry(row: LiveEntryRow) -> Result<LiveEntry, DbError> {
             seed,
             payload,
             cancelled_by,
+            rank,
             ..
         } => Ok(LiveEntry {
             seq,
@@ -4969,7 +4978,7 @@ fn wire_entry(row: LiveEntryRow) -> Result<LiveEntry, DbError> {
                     String::from_utf8(payload).map_err(DbError::new)?
                 },
                 cancelled: cancelled_by.is_some(),
-                rank: None,
+                rank: Some(rank),
             },
         }),
         LiveEntryRow::Cancel {

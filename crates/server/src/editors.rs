@@ -26,6 +26,21 @@ use crate::deployment::SameOrigin;
 /// The name of an editor's manifest, in the editor's folder.
 const MANIFEST: &str = "editor.json";
 
+/// The editors that can co-author, each with the one live format this server accepts from it.
+/// Adding an editor here admits it to live rooms (with `SHARECRAFT_LIVE_EDITORS` naming it and
+/// an installed build advertising the format).
+const LIVE_FORMATS: [(Editor, &str); 2] = [
+    (Editor::GridCraft, "gridcraft/1"),
+    (Editor::PdfCraft, "pdfcraft/1"),
+];
+
+/// The live format `editor` co-authors in, or `None` when it cannot co-author.
+pub(crate) fn live_format_of(editor: Editor) -> Option<&'static str> {
+    LIVE_FORMATS
+        .iter()
+        .find(|(candidate, _)| *candidate == editor)
+        .map(|(_, format)| *format)
+}
 /// A Git repository and the commit a build was made from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -71,7 +86,13 @@ impl Manifest {
         self.live
             .as_ref()
             .filter(|live| live.protocol == protocol::live::LIVE_PROTOCOL)
-            .filter(|live| live.format == "gridcraft/1")
+            .filter(|live| {
+                Editor::ALL
+                    .iter()
+                    .find(|editor| editor.id() == self.id)
+                    .and_then(|editor| live_format_of(*editor))
+                    == Some(live.format.as_str())
+            })
             .map(|live| live.format.as_str())
     }
     /// The Content-Security-Policy of this editor's files: its own files, WebAssembly, and the
@@ -381,6 +402,20 @@ mod tests {
         assert_eq!(manifest.live_format(), None);
         manifest.live.as_mut().unwrap().protocol = protocol::live::LIVE_PROTOCOL;
         manifest.live.as_mut().unwrap().format = "gridcraft/2".to_owned();
+        assert_eq!(manifest.live_format(), None);
+    }
+
+    #[test]
+    fn live_format_accepts_pdfcraft_1() {
+        let mut manifest = serde_json::from_str::<Manifest>(include_str!(
+            "../../../xtask/tests/fixtures/editor.json"
+        ))
+        .unwrap();
+        manifest.id = "pdfcraft".to_owned();
+        manifest.live.as_mut().unwrap().format = "pdfcraft/1".to_owned();
+        assert_eq!(manifest.live_format(), Some("pdfcraft/1"));
+        // Each editor advertises only its own format.
+        manifest.live.as_mut().unwrap().format = "gridcraft/1".to_owned();
         assert_eq!(manifest.live_format(), None);
     }
 }

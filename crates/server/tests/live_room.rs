@@ -2440,3 +2440,53 @@ async fn a_restarted_room_takes_the_first_rejoiners_engine() {
     );
     expect_closed(socket).await;
 }
+
+/// `(participant, rank)` of every change entry among `messages`.
+fn change_ranks(messages: &[LiveServerMsg]) -> Vec<(u32, Option<u32>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            LiveServerMsg::Entry { entry } => match &entry.body {
+                EntryBody::Change { participant, rank, .. } => Some((participant.0, *rank)),
+                EntryBody::Cancel { .. } => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stamped_and_replayed_entries_carry_rank() {
+    let server = live_server().await;
+    let (doc, ann, bob) = shared_live(&server).await;
+    let mut a = LiveTestClient::connect(&server, doc, &ann, "a").await;
+    let mut b = LiveTestClient::connect(&server, doc, &bob, "b").await;
+    // Ann opens the file again in a second tab: a new, higher place, the same rank.
+    let mut a2 = LiveTestClient::connect(&server, doc, &ann, "a2").await;
+    a2.insert("ann again").await;
+    a2.pump_until(|c| c.client().agreed_seq() == Seq(1) && c.client().pending() == 0)
+        .await;
+    b.pump_until(|c| c.client().agreed_seq() == Seq(1)).await;
+    b.insert("bob").await;
+    b.pump_until(|c| c.client().agreed_seq() == Seq(2) && c.client().pending() == 0)
+        .await;
+    a.pump_until(|c| c.client().agreed_seq() == Seq(2)).await;
+    let live = change_ranks(&a.messages);
+    assert_eq!(live, vec![(3, Some(1)), (2, Some(2))]);
+
+    // Someone joining later catches up with the same ranks.
+    let late = LiveTestClient::connect(&server, doc, &bob, "late").await;
+    assert_eq!(change_ranks(&late.messages), live);
+
+    // And the stored rows say the same, so a restarted room replays them alike.
+    let loaded = server.records_db().load_live(doc).await.unwrap();
+    let stored = loaded
+        .entries
+        .iter()
+        .filter_map(|row| match row {
+            LiveEntryRow::Change { participant, rank, .. } => Some((*participant, Some(*rank))),
+            LiveEntryRow::Cancel { .. } => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stored, live);
+}

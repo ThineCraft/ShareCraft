@@ -2359,6 +2359,17 @@ mod memory {
             ) {
                 return Err(DbError::new("local already used"));
             }
+            let rank = memory
+                .open_session
+                .as_ref()
+                .filter(|open| open.id == change.session)
+                .and_then(|open| {
+                    crate::live_room::rank::rank_of(
+                        open.participants.iter().map(|p| (p.number, p.user)),
+                        change.user,
+                    )
+                })
+                .unwrap_or(change.participant);
             memory.head = change.seq;
             memory.format = Some(change.format.to_owned());
             memory.entries.push(LiveEntryRow::Change {
@@ -2375,6 +2386,7 @@ mod memory {
                 payload: change.payload.to_vec(),
                 witnesses: change.witnesses.to_vec(),
                 cancelled_by: None,
+                rank,
             });
             memory.unsaved_entries = memory.unsaved_entries.saturating_add(1);
             memory.unsaved_bytes = memory

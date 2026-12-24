@@ -200,6 +200,7 @@ async fn log_reloads_exactly() {
                 payload: payloads[i].to_vec(),
                 witnesses: witnesses[i].to_vec(),
                 cancelled_by: None,
+                rank: 1,
             }
         );
     }

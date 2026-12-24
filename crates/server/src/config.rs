@@ -293,7 +293,7 @@ pub enum ConfigError {
     )]
     BadGithubApi,
     /// A live-editor setting names an editor that cannot co-author.
-    #[error("SHARECRAFT_LIVE_EDITORS names {0:?}; only gridcraft can co-author")]
+    #[error("SHARECRAFT_LIVE_EDITORS names {0:?}; only gridcraft and pdfcraft can co-author")]
     BadLiveEditors(String),
     /// Live editing is asked for in production mode while work it needs there is still open.
     #[error(
@@ -378,12 +378,18 @@ fn live_editors_from(value: Option<&str>) -> Result<Vec<Editor>, ConfigError> {
     for item in value.split(',') {
         match item.trim() {
             "" => {}
-            "gridcraft" => {
-                if !editors.contains(&Editor::GridCraft) {
-                    editors.push(Editor::GridCraft);
+            name => {
+                let editor = Editor::ALL
+                    .iter()
+                    .copied()
+                    .find(|editor| {
+                        editor.id() == name && crate::editors::live_format_of(*editor).is_some()
+                    })
+                    .ok_or_else(|| ConfigError::BadLiveEditors(name.to_owned()))?;
+                if !editors.contains(&editor) {
+                    editors.push(editor);
                 }
             }
-            other => return Err(ConfigError::BadLiveEditors(other.to_owned())),
         }
     }
     Ok(editors)
@@ -717,9 +723,17 @@ mod tests {
             live_editors_from(Some(" gridcraft ")).unwrap(),
             vec![Editor::GridCraft]
         );
-        for value in ["wordcraft", "pdfcraft", "solidcraft", "unknown"] {
+        for value in ["wordcraft", "solidcraft", "unknown"] {
             assert!(live_editors_from(Some(value)).is_err(), "{value}");
         }
+    }
+
+    #[test]
+    fn live_editors_accepts_pdfcraft() {
+        assert_eq!(
+            live_editors_from(Some("gridcraft, pdfcraft,pdfcraft")).unwrap(),
+            vec![Editor::GridCraft, Editor::PdfCraft]
+        );
     }
 
     #[test]

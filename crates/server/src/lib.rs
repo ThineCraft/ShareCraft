@@ -13,6 +13,7 @@ mod auth;
 mod blobs;
 mod brand;
 mod checkpoint;
+mod pdf_probe;
 pub mod cli;
 pub mod config;
 pub mod deployment;

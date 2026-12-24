@@ -259,6 +259,9 @@ pub enum LiveEntryRow {
         payload: Vec<u8>,
         witnesses: Vec<u32>,
         cancelled_by: Option<Seq>,
+        /// The sender's rank: the lowest participant number the same person holds or held in
+        /// the change's session (its own number when the session has no place for it).
+        rank: u32,
     },
     /// A cancel record for the change at `cancels`.
     Cancel {
@@ -470,6 +473,7 @@ fn entry_of(row: &PgRow) -> Result<LiveEntryRow, DbError> {
             let user: Option<Uuid> = row.try_get("user_id")?;
             let witnesses: Vec<i32> = row.try_get("witnesses")?;
             let cancelled_by: Option<i64> = row.try_get("cancelled_by")?;
+            let rank: Option<i32> = row.try_get("rank")?;
             Ok(LiveEntryRow::Change {
                 seq,
                 session,
@@ -487,6 +491,7 @@ fn entry_of(row: &PgRow) -> Result<LiveEntryRow, DbError> {
                     .map(unnumber)
                     .collect::<Result<_, _>>()?,
                 cancelled_by: cancelled_by.map(unsigned).transpose()?.map(Seq),
+                rank: unnumber(rank.ok_or_else(|| missing("rank"))?)?,
             })
         }
         "cancel" => {
@@ -833,8 +838,11 @@ impl Db {
         .collect::<Result<Vec<_>, _>>()?;
         let entries = sqlx::query(
             "select seq, session_id, kind, client_id, local, participant, user_id, seen, at, \
-                    seed, format, payload, witnesses, cancels, reports, cancelled_by \
-             from live_entries where document_id = $1 and seq > $2 order by seq",
+                    seed, format, payload, witnesses, cancels, reports, cancelled_by, \
+                    coalesce((select min(p.number) from live_participants p \
+                              where p.session_id = e.session_id and p.user_id = e.user_id), \
+                             e.participant) as rank \
+             from live_entries e where document_id = $1 and seq > $2 order by seq",
         )
         .bind(doc.0)
         .bind(verified_through)
