@@ -4920,25 +4920,39 @@ async fn run(
                 Some(change) => {
                     room.prepare_access(&change);
                     members::apply_access(&mut room, change);
-                    true
+                    Ok(true)
                 }
                 None => {
                     access_open = false;
-                    true
+                    Ok(true)
                 }
             },
             written = room.written_rx.recv() => match written {
-                Some(command) => room.handle(command).await.is_ok(),
-                None => true,
+                Some(command) => room.handle(command).await.map(|()| true),
+                None => Ok(true),
             },
             command = rx.recv() => match command {
-                Some(command) => room.handle(command).await.is_ok(),
-                None => false,
+                Some(command) => room.handle(command).await.map(|()| true),
+                None => Ok(false),
             },
-            () = sleep_until(wake) => room.expire_due().await.is_ok(),
+            () = sleep_until(wake) => room.expire_due().await.map(|()| true),
         };
-        if !handled || room.settle().await.is_err() {
-            break;
+        let settled = match handled {
+            Ok(true) => room.settle().await.map(|()| true),
+            other => other,
+        };
+        match settled {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) => {
+                // The room is loaded again from the store by the next person to join; the
+                // reason is the only trace of why everyone was sent away.
+                eprintln!(
+                    "sharecraft-server: live document {} stopped: {error}",
+                    doc.0
+                );
+                break;
+            }
         }
         if room.ended_by_dispute()
             || (!room.has_session()
