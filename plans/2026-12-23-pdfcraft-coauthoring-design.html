@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-authoring in PdfCraft: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-authoring in PdfCraft: design</h1>
+<p class="sub">Design, 23 December 2026. Step 7 of the owner’s order (co-authoring in WordCraft, PdfCraft and SolidCraft), alongside the WordCraft work (<code>ShareCraft-wordcraft/plans/2026-12-23-wordcraft-coauthoring-design.html</code>, D469–D490). Builds on GridCraft’s browser co-authoring (<code>co-authoring-approach.html</code>) and desktop co-editing (<code>plans/2026-12-21-gridcraft-desktop-coediting-design.html</code>), and on the PdfCraft fork pinned at <code>fdb209ec9</code> (<code>editors.toml:23-30</code>). Decisions D500 to D549. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude’s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> Several people open the same PDF in ShareCraft and work on it at once. Each comment and each form field can be changed by one person at a time, and editing a page’s own text and pictures is one person per page; everyone else sees a coloured outline with that person’s initials and sees the change appear within about a second. People are ranked by when they first opened the file while the room is open: if two people grab the same comment at practically the same moment, the lower number wins. Steps that change the whole document (moving or deleting pages, redaction, watermarks) happen in one go once nobody is in the middle of something. Underneath, every PDF object gets a lasting identity; after each command PdfCraft compares the objects it changed with how they were and sends those objects (not the command) through the same live room GridCraft uses. Every editor applies the same entries in the same order and so holds the same PDF, which lets ShareCraft’s existing checkpoints save it byte for byte. This design covers the browser; desktop PdfCraft joins the same room in a second plan. The editor-neutral half of the live layer becomes one shared library, used by PdfCraft first.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner promised a customer Office-style co-authoring across the Craft apps. GridCraft has it in the browser and on the desktop; WordCraft is getting it. PdfCraft today gives a PDF one editing seat: <code>room_kind</code> admits only GridCraft (<code>crates/server/src/ws.rs:89-97</code>), <code>SHARECRAFT_LIVE_EDITORS</code> accepts only <code>gridcraft</code> (<code>crates/server/src/config.rs:373-389</code>), and the PdfCraft bridge has no live format (<code>web/editor-host.js:33</code>).</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>Two or more people edit one PDF in ShareCraft’s browser editor at the same time and see each other’s changes within about a second.</li>
+<li>Many people can comment on, and fill in fields on, the same page at the same time; that is what groups mostly do in a PDF (review and form filling).</li>
+<li>Editing a page’s existing text and pictures, adding text and images, page rotation and cropping work while others are in the document, one person per page.</li>
+<li>Whole-document steps (insert, delete, move, split, duplicate pages; redaction; header, footer, watermark, Bates, background; bookmarks; flatten; OCR) work while others are in the document, as single steps.</li>
+<li>Each person’s Undo undoes their own changes only.</li>
+<li>The file in ShareCraft stays current through the room’s checkpoints, as with GridCraft, and checkpoints are the same bytes on every machine.</li>
+<li>The second plan lets desktop PdfCraft, opened through DriveCraft, join the same room.</li>
+</ul>
+<h3>Not in this design</h3>
+<ul class="band">
+<li>Two people changing the same comment, field or page content at once (D500). The comment, the field and the page are the units.</li>
+<li>Digitally signing, changing or removing a password or permissions, and converting to a standard (PDF/A and others) while editing together. These are refused with “Not available while editing together” (D524).</li>
+<li>Dynamic XFA forms: they open read-only in a live room (D529).</li>
+<li>Password-protected PDFs: they stay one person at a time (D527).</li>
+<li>Co-authoring in SolidCraft.</li>
+<li>Moving GridCraft and WordCraft onto the shared live-seat library (D504): that follows after WordCraft ships.</li>
+</ul>
+<h3>Must not happen</h3>
+<ul class="band">
+<li>Two people’s changes to the same comment, field or page content silently overwriting each other, apart from the owner’s race rule (D501), which always tells the loser and keeps their text.</li>
+<li>Undo removing someone else’s work.</li>
+<li>Two machines writing different bytes for the same checkpoint (clock, random ids or object numbering leaking in).</li>
+<li>Redacted content surviving in the saved file.</li>
+<li>A comment’s name (<code>/NM</code>) colliding between two people.</li>
+<li>Names, typed text or file content in logs or Debug output.</li>
+</ul>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>What it trades</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>Send the PDF objects that changed.</b> PdfCraft runs each edit as today; a live layer compares the objects before and after and sends the changed ones, named by lasting identities.</td><td>Covers all 118 edit kinds without rewriting them; form scripts and clocks run once, on the sender; matches WordCraft’s “changed blocks, not commands” (D470) and the plan in <code>co-authoring-approach.html:283-288</code>. Page content edits send the whole page content (about 5–200 KB), acceptable because the page is held.</td><td><b>Chosen</b> (D503, owner).</td></tr>
+<tr><td><b>Send commands, as GridCraft does.</b></td><td>Every <code>Edit</code> (<code>crates/engine/src/edit.rs:20-751</code>, PdfCraft) would have to become serialisable and address by identity instead of page and list index; replay depends on clock, form scripts and XFA layout (<code>session/editing.rs:174-231</code>). Months of work and fragile.</td><td>Rejected.</td></tr>
+<tr><td><b>Commands for comments and fields, objects for the rest.</b></td><td>Slightly smaller comment entries; two paths to build and test.</td><td>Rejected.</td></tr>
+</tbody></table></div>
+<p>For the granularity, the owner chose between one person per page, one person per comment or field (page content per page), and comments and forms only; the owner chose the second (D500).</p>
+
+<h2>3. How it works</h2>
+
+<h3>3.1 Lasting identities and object numbers</h3>
+<ul class="band">
+<li><b>D506 (Claude’s call). Every indirect object has a lasting identity.</b> The identity is <code>LiveId(participant, counter)</code> from <code>collab-live</code> (<code>crates/collab-live/src/ids.rs:17</code>). Objects in the base file are <code>(0, object number)</code>. A new object takes the next identity from its creator’s <code>IdMaker</code>, so an entry can only create its own sender’s identities.</li>
+<li><b>Object numbers are decided at apply, in log order.</b> When an entry adds objects, every editor gives them the next free object numbers in the order the entry lists them. Every editor applies the same log to the same base, so every editor ends up with the same numbers, and the checkpoint can be byte-identical. The sender never puts a local object number in an entry: references inside sent objects are written as identities and turned back into local numbers at apply. This replaces <code>Document::add</code>’s sequential numbering for live changes (<code>craft-libs pdf/src/cos/document/objects.rs:967</code>), which would collide between two machines.</li>
+<li><b>The identity table travels in checkpoint session data</b> (identity ↔ object number, plus each object’s version, D509), as GridCraft’s and WordCraft’s identities do. After a full-rewrite checkpoint (D518) object numbers change and the table is rewritten with them; identities stay.</li>
+<li><b>D507 (Claude’s call). Comment names come from identities.</b> A comment made in a live room gets <code>/NM</code> derived from its identity and the document (for example <code>pc-&lt;document&gt;-&lt;participant&gt;-&lt;counter&gt;</code>), never from the clock-seeded generator (<code>edit/run.rs:347-374</code>), which gives the same name to two people working at the same second. Participant numbers never repeat within a document (<code>crates/server/src/live_store.rs:2296-2303</code>), so names stay unique across room sessions. Existing comments keep their names; comments without one are addressed by identity.</li>
+</ul>
+
+<h3>3.2 What people can do together</h3>
+<p><b>D500 (Owner, 23 Dec 2026). One person per comment or form field; one person per page for the page’s own content.</b> A hold is the right to change one target. Targets:</p>
+<div class="scroll"><table>
+<thead><tr><th>Target</th><th>Covers</th><th>Taken by</th></tr></thead>
+<tbody>
+<tr><td><b>Comment</b></td><td>One annotation object and its popup, appearance stream and rich-text. Each reply is its own comment.</td><td>All Comments tools (<code>catalog.rs:216-255</code>), links, measurements, Fill &amp; Sign marks where they are annotations.</td></tr>
+<tr><td><b>Field</b></td><td>One terminal form field with its widgets and appearance streams. A radio group is one field.</td><td>Filling in a field; moving, resizing or changing a field’s properties.</td></tr>
+<tr><td><b>Page content</b></td><td>A page’s <code>/Contents</code>, <code>/Resources</code>, rotation and page boxes, and the objects only that page uses (images, Form XObjects, added-content streams).</td><td>Edit text and images, add text and image, rotate, crop, page boxes, Fill &amp; Sign marks written as page content.</td></tr>
+<tr><td><b>Document step</b></td><td>The page tree, the catalog, the outline, page labels, and anything a step touches across pages.</td><td>Insert, delete, extract, move, split, duplicate, reverse, replace pages; bookmarks; page labels; header, footer, watermark, Bates, background; redaction; flatten; OCR; metadata. See D511.</td></tr>
+</tbody></table></div>
+<ul class="band">
+<li><b>D508 (Claude’s call). Holds are log entries.</b> As in WordCraft (D473), the protocol has no lock, so a hold is part of the change that first touches the target: the entry carries “hold this” and the change together. The first change to a target takes it, not selecting it.</li>
+<li><b>D514 (Claude’s call). How a hold ends</b>, copied from WordCraft D475: the editor sends a <code>release</code> entry when the person selects something else, leaves the editing tool, goes 10 seconds without a change, or closes the PDF normally. While editing, the editor sends a <code>keep</code> entry every 10 seconds; a hold with no change or <code>keep</code> for 30 seconds of log time is stale and free. The log has no “left the room” entry (<code>EntryBody</code> is only <code>change</code> and <code>cancel</code>, <code>crates/protocol/src/live.rs:633-659</code>), so a crashed or cut-off editor’s holds end by staleness, not at once; adding a server-written leave entry would need a protocol change that older GridCraft builds cannot read. Staleness is judged when a later entry is applied, by that entry’s stamp; a waiting document step (D511) retries every 10 seconds, and its retry is such an entry. Only hold, keep and step read the server stamp.</li>
+<li><b>Others see the hold.</b> A held comment or field has a coloured outline with the holder’s initials; a page whose content is held shows the colour on its thumbnail and a thin frame on the page. Trying to change a held target says “Ana is editing this” and changes nothing.</li>
+</ul>
+
+<h3>3.3 The owner’s race rule: lower number wins</h3>
+<ul class="band">
+<li><b>D501 (Owner, 23 Dec 2026). People are numbered in the order they opened the file; when two change the same comment, the lowest number’s change wins.</b> The number is the participant number ShareCraft already gives in join order.</li>
+<li><b>D502 (Owner, 23 Dec 2026). A person keeps their first number while the room is open.</b> Closing and reopening the PDF does not move them back; a new room session (after everyone has left and the room has closed) starts the numbering afresh in join order.</li>
+<li><b>D512 (Claude’s call). The rule settles races, not holds already in progress.</b> A change to a held target is a race when its sender had not yet seen the hold (the change’s <code>seen</code> is before the hold’s position) and the two reached the server within 2 seconds of each other (server stamps). In a race the lower rank takes the target: its change applies over the earlier one, the earlier holder’s hold ends, and the earlier holder sees “Ana (1) was editing this at the same moment” with a button to copy what they had typed. Outside a race the first in the log holds, so nobody with a lower number takes a comment from someone mid-edit and nobody loses minutes of work to a late reconnect. Same rank (one person in two tabs): first in the log wins. Both sides of the test use only log data, so every editor decides the same way. The same rule applies to fields and page content, so the app behaves one way (Claude’s call).</li>
+<li><b>D513 (Claude’s call). The server stamps the rank.</b> Editors cannot trust a number people claim for themselves, and apply may read only the log. The server adds an optional <code>rank</code> to each change entry: the participant number that person (user account) first received in the current room session. The server records it with the participant rows so a restart keeps it. It is an optional field on <code>EntryBody::Change</code>, which is flattened into the server’s <code>LiveEntry</code> message (<code>crates/protocol/src/live.rs:619-659</code>; server messages do not refuse unknown fields), so GridCraft builds ignore it and <code>LIVE_PROTOCOL</code> stays 3 (D525). A change without a rank (an older server) ranks by its participant number.</li>
+<li><b>D531 (Claude’s call). <code>collab-live</code> passes rank and <code>seen</code> to the editor.</b> Today apply sees only <code>seq</code>, <code>participant</code>, <code>own</code>, <code>stamp</code> and <code>payload</code> (<code>crates/collab-live/src/client.rs:58-71</code>). <code>EntryView</code> gains <code>rank</code> and <code>seen</code>, and the rule that apply reads only log data is widened to name them. These are added fields, so GridCraft keeps building against its pinned revision and needs no re-pin.</li>
+</ul>
+
+<h3>3.4 Entries</h3>
+<ul class="band">
+<li><b>D525 (Claude’s call). Format <code>pdfcraft/1</code>.</b> Strict JSON (unknown or duplicate keys refused), at most 256 KiB per entry (<code>crates/protocol/src/live.rs:23-39</code>), versioned by the format name as WordCraft does (D487). <code>LIVE_PROTOCOL</code> stays 3.</li>
+<li><b>Entry kinds:</b> <code>objects</code> (the change, with any holds it takes and releases), <code>keep</code>, <code>release</code>, <code>step</code> (a document step, D511) and <code>derived</code> (form calculation results, D516).</li>
+<li><b>An <code>objects</code> entry</b> carries: the targets it holds; the objects it sets (identity, the version it was based on, the new body); the objects it adds (new identity, body); the objects it removes (identity, version); list changes (D510); a short label for undo and notices; and an action number for personal undo.</li>
+<li><b>Object bodies</b> are a canonical, reversible JSON form of the PDF object, with references written as identities and stream data inline up to 48 KiB (base64) or by SHA-256 through live media above that (D520). The exact shape is the builder’s; it must round-trip byte for byte through PdfCraft’s object writer.</li>
+<li><b>D509 (Claude’s call). Versions.</b> Each object’s version is the log position of the last entry that changed it. A set or remove whose base version is stale has no effect on that object, except for the race winner in D512. One command is one all-or-nothing entry, as in WordCraft (D490): if any object in it cannot apply, none does, and the sender gets a notice keeping their text.</li>
+<li><b>D510 (Claude’s call). Shared lists are merged, not replaced.</b> Some objects are changed by everyone at once: a page’s <code>/Annots</code> (every new comment adds to it), the AcroForm <code>/Fields</code>, a field’s <code>/Kids</code> and the embedded-files name tree. The live layer takes these keys out of the object diff and sends list changes instead (insert after, remove), ordered with <code>OrderedIds</code> (<code>crates/collab-live/src/ids.rs:214</code>). Two people adding comments to the same page both succeed, with no hold on the page.</li>
+<li><b>Any other change outside the sender’s holds</b> is a programming error caught in tests: the command is refused in live rooms until it is classed (D524).</li>
+<li><b>D511 (Claude’s call). Document steps happen in one go.</b> A <code>step</code> entry takes the whole document, applies and releases in one entry. It applies only if nobody else holds a comment, field or page at that point in the log; otherwise it has no effect and the sender sees “Waiting for Ana and Ben to finish”, with the step offered again when they do. A change arriving after a step whose target was deleted (for example a comment on a deleted page) has no effect, and its author sees a notice keeping their text.</li>
+<li><b>D530 (Claude’s call). The author applies their own entry like everyone else</b> (WordCraft D482): the command runs on the shown copy to produce the change, then the live client rewinds and applies the entry through the same path as remote entries, so the author’s object numbers match everyone’s.</li>
+</ul>
+
+<h3>3.5 Typing, forms and pictures</h3>
+<ul class="band">
+<li><b>D515 (Claude’s call). Text goes out as it is typed.</b> Comment text and field values are sent when committed and at most every 500 ms while typing, each send replacing the target’s text. Because the target is held, nobody else changes it, so WordCraft’s draft layer (D477) is not needed: unsent typing stays in the editor’s text box, which remote entries do not touch. Page text editing (<code>EditTextBlock</code>, <code>EditTextLine</code>) sends when the edit is committed, because it rewrites the page’s content stream.</li>
+<li><b>D516 (Claude’s call). Form calculations.</b> The sender runs the form’s scripts as today; calculated fields that change as a result go out in the same entry as <code>derived</code> objects, which take no hold and where the last in the log wins. After someone else’s field change, the editor with the lowest rank among connected people who may edit (from the room’s <code>people</code> list; this is a decision about sending, so it may use local state) re-runs calculations and sends a <code>derived</code> entry if a result differs, so totals catch up with changes made at the same moment. Two editors doing this at once send the same result, which is harmless.</li>
+<li><b>D520 (Claude’s call). Pictures, fonts and attachments use live media.</b> Stream data over 48 KiB is uploaded with <code>PUT /api/docs/{id}/live-media/{sha256}</code> before the entry is sent, and fetched with <code>GET</code> in the background, the endpoint WordCraft is adding (WordCraft D481, built on branch <code>wordcraft-coauthoring</code>). Apply never waits: an image not yet fetched draws as a grey box, a page whose content is not yet fetched shows a “loading” tint. A checkpoint needs every byte, else <code>checkpoint_failed</code>. The endpoint is shared, not copied (section 5).</li>
+<li><b>D532 (Claude’s call). Live media widened for PDF data.</b> WordCraft’s endpoint accepts only picture types, at most 32 MiB each, within a per-document quota (<code>put_live_media</code>, <code>api/content.rs:575-638</code> on <code>wordcraft-coauthoring</code>). For PDF documents it also accepts raw PDF stream data (<code>application/octet-stream</code>: content streams, fonts, colour profiles, embedded files, any image filter). The per-document quota for a PDF is the larger of WordCraft’s quota and four times the file’s size. A single stream over 32 MiB (in practice a large attached file) is refused while editing together with “Attach files under 32 MB while others are editing”. The PdfCraft plan makes these changes after WordCraft’s endpoint is merged, or on top of that branch if it is not.</li>
+</ul>
+
+<h3>3.6 Undo</h3>
+<ul class="band">
+<li><b>D517 (Claude’s call). Personal guarded undo.</b> In a live room PdfCraft’s whole-document snapshot undo (<code>engine/src/history.rs:128-161</code>) would undo other people’s work, so it is replaced. Each action keeps, per object, the body before and after. Undo sends an ordinary entry restoring “before” only where the object is still at the version your action left and the target is free or yours; anything else is left and reported (“2 changes were left because others changed them since”). Redo is the same in reverse. At most 100 actions and 128 MiB, as in GridCraft and WordCraft (D484). It is also used when you are alone in a live room.</li>
+<li><b>Undoing a document step</b> restores its objects only if nobody has changed any of them since; otherwise it is refused as a whole with a notice.</li>
+</ul>
+
+<h3>3.7 Checkpoints and the base</h3>
+<ul class="band">
+<li><b>D518 (Claude’s call). Byte-identical checkpoints.</b> A checkpoint is one incremental update appended to the room’s base bytes (not a stack of increments, one per checkpoint), with a trailer the writer builds afresh and <code>/Info</code> treated as an ordinary object, so signatures on the original stay valid and saving is fast. It is a full rewrite instead when the log since the base contains a redaction (redacted content must leave the file) or when the room asks for a compacting checkpoint. Nothing comes from the machine: <code>/ModDate</code> and each comment’s <code>/M</code> come from log stamps, and the second <code>/ID</code> string is derived from the base’s SHA-256 and the checkpoint position. No live checkpoint is encrypted (D527). Today’s save stamps the clock and may mix entropy into <code>/ID</code> (<code>session/save.rs:22</code>; <code>craft-libs pdf/src/cos/writer.rs:243-248</code>); the live checkpoint writer takes these from the log instead.</li>
+<li><b>Session data</b> (at most 8 MiB) holds the identity table, object versions, list orders, active holds with their positions and ranks, and the identity counters. It uses the existing <code>live-checkpoint</code> upload and verify routes (<code>crates/server/src/api/content.rs:1100-1231</code>): the writer’s SHA-256 and a second editor’s verification, as for GridCraft.</li>
+<li><b>D519 (Claude’s call). Agreement.</b> Every 64 entries (<code>crates/protocol/src/live.rs:39</code>) each editor reports the SHA-256 of all changed objects in identity order (identity, version, canonical body); a disagreeing editor is resynced, as GridCraft’s is.</li>
+<li><b>D533 (Claude’s call). What redaction cleans.</b> The checkpoint after a redaction is a full rewrite without the redacted content. Earlier saved versions, the room’s earlier entries and live media keep what they had until their usual retention sweep, as a redact-and-save in today’s one-person session leaves earlier versions in history. Redacting a signed PDF is allowed with the same warning PdfCraft gives today that the signatures will no longer be valid, since the full rewrite breaks them (an exception to D528).</li>
+<li><b>D534 (Claude’s call). Apply refreshes only what changed.</b> PdfCraft’s full re-inspection after a change can take seconds on a large file (<code>engine/src/history.rs</code>, the <code>Scope::Content</code> note). Remote entries arrive constantly, so apply picks the refresh scope from the kinds of objects an entry changed (one comment, one field, one page’s content) and does a full refresh only for document steps. This scoped-refresh hook is real engine work, part of build step 3.</li>
+<li><b>The base</b> is loaded with <code>live-base</code> as today; a plain file gets identities <code>(0, object number)</code>. PdfCraft’s repair of a damaged file must give the same object numbers on every machine; if it cannot for a given file, that file opens read-only in the room with a notice (builder to confirm).</li>
+</ul>
+
+<h3>3.8 Presence and read-only people</h3>
+<ul class="band">
+<li><b>D521 (Claude’s call). Presence</b> carries the page in view, the selected object’s identity and the tool in use, at most 1,024 bytes and 10 times a second (<code>crates/protocol/src/live.rs:23-39</code>). PdfCraft draws a coloured outline with initials around others’ selections and held targets, and coloured dots on page thumbnails for where people are.</li>
+<li><b>People who may only read</b> see every change live; editing tools are off, as in GridCraft.</li>
+</ul>
+
+<h3>3.9 Special PDFs</h3>
+<ul class="band">
+<li><b>D527 (Owner, 23 Dec 2026). Password-protected PDFs stay one person at a time for now.</b> In a live room the server would keep readable copies of what people change in its log and live media, which would quietly weaken the password. So a PDF with an <code>/Encrypt</code> entry in its trailer opens in today’s one-editor file session, which already handles password PDFs. ShareCraft decides this when it picks the room kind (<code>ws.rs:107-153</code>), from a check of the file’s trailer kept with each revision; how it detects and stores that is the builder’s. Adding a password while editing together is refused (D524). Live co-authoring with content the server cannot read (changes and media encrypted with a key from the password) can come later; the owner hopes password PDFs will be rare in ShareCraft.</li>
+<li><b>D528 (Claude’s call). Signed PDFs:</b> changes are saved after the signatures (incremental checkpoints), so existing signatures stay valid for what they signed, as in Acrobat. A certified PDF that allows no changes opens read-only in the room.</li>
+<li><b>D529 (Claude’s call). Dynamic XFA forms</b> open read-only in the room; static AcroForm forms are fully supported.</li>
+</ul>
+
+<h3>3.10 Which commands are shared</h3>
+<ul class="band">
+<li><b>D524 (Claude’s call). Every command is classed</b> as Shared (with its target kind from 3.2), Local, or Refused, as GridCraft’s <code>route</code> does; anything not listed is refused with “Not available while editing together”, so a new PdfCraft command is safe by default.</li>
+<li><b>Local:</b> viewing, zoom, search, selection, reading tools, export, print, convert to other formats, compare (reads only).</li>
+<li><b>Refused:</b> digital signing and certificates (they bypass <code>Edit</code>, <code>session/save.rs:358-393</code>), password and permissions, standards conversion, Open and Save As of other files inside the hosted editor.</li>
+<li><b>Shared:</b> everything else in the catalog (<code>crates/engine/src/catalog.rs</code>), each with its target kind.</li>
+</ul>
+
+<h2>4. The browser bridge</h2>
+<ul class="band">
+<li>The page side is unchanged: <code>web/live-host.js</code> is already editor-neutral and owns the socket and HTTP. <code>web/editor-host.js</code>’s pdfcraft bridge gains <code>live: 'pdfcraft/1'</code>, so <code>file.js</code> starts live mode for a <code>session: live</code> PDF (<code>web/file.js:723-728</code>).</li>
+<li>PdfCraft’s web app (<code>apps/pdfcraft-web/src/main.rs:187-289</code>, PdfCraft repo) adds the <code>pdfcraft:live-*</code> messages from the shared seat (D504): page to editor <code>live-start</code>, <code>live-open</code>, <code>live-frame</code>, <code>live-closed</code>, <code>live-base</code>, <code>live-people</code>, <code>live-tick</code>, <code>live-stop</code>; editor to page <code>live-send</code>, <code>live-reset</code>, <code>live-load</code>, <code>live-checkpoint</code>, <code>live-hash</code>, <code>live-notice</code>, <code>live-state</code> (<code>web/live-host.js:370-412, 517-773</code>). In live mode no file arrives through <code>pdfcraft:open</code> and the editor never posts <code>pdfcraft:save</code>.</li>
+<li>Notices: <code>live-host.js</code>’s notice text (<code>:129-197</code>) speaks of sheets, rows and columns. It gains PdfCraft’s notices (page deleted, comment taken in a race, waiting for others, left by undo) and loses the hard-coded “version of GridCraft” wording in favour of the editor’s name.</li>
+</ul>
+
+<h2>5. ShareCraft server</h2>
+<ul class="band">
+<li><b>Admit PdfCraft:</b> <code>SHARECRAFT_LIVE_EDITORS</code> accepts <code>pdfcraft</code> (<code>config.rs:373-389</code>, error text <code>:296</code>); <code>room_kind</code> admits an editor that is listed and installed with a live format, not only GridCraft (<code>ws.rs:89-97</code>); <code>live_format()</code> accepts <code>pdfcraft/1</code> (<code>editors.rs:69-76</code>); the desktop engine check covers <code>pdfcraft/</code> formats (<code>live_room/notices.rs:19-27</code>). WordCraft changes the same four places; whoever lands first turns each into a list so the second only adds a name (section 11).</li>
+<li><b>Password PDFs:</b> a PDF whose trailer has <code>/Encrypt</code> gets a file session, not a live room (D527).</li>
+<li><b>Rank:</b> record each person’s first participant number in the open room session with the participant rows, stamp <code>rank</code> on every change entry (D513), with a migration for the new column.</li>
+<li><b>Live media:</b> the <code>live-media</code> endpoint from the WordCraft branch, shared (D520). If WordCraft has not merged it when the PdfCraft plan reaches that step, the plan takes it from that branch unchanged rather than building a second one.</li>
+<li><b><code>editors.toml</code>:</b> <code>[pdfcraft]</code> gains <code>live_format = "pdfcraft/1"</code> and a new pinned commit once the fork has the live layer.</li>
+<li>No change to checkpoint cadence, tickets, verify or room selection (<code>ws.rs:107-153</code>).</li>
+</ul>
+
+<h2>6. The shared live-seat library</h2>
+<ul class="band">
+<li><b>D504 (Owner, 23 Dec 2026). Build the shared live-seat library now; PdfCraft uses it first; GridCraft and WordCraft move onto it after WordCraft ships.</b> This answers WordCraft D488, which waited for the third editor.</li>
+<li><b>D522 (Claude’s call). It lives in ShareCraft, as <code>crates/live-seat</code></b>, beside <code>collab-live</code> and <code>protocol</code>, not in craft-libs as first suggested in conversation: editors already pin ShareCraft’s live crates at one revision (GridCraft’s workspace <code>Cargo.toml</code>, branch <code>sharecraft</code>), the seat must change with the protocol, and craft-libs is the shared upstream library repository that does not know ShareCraft. The owner can move it.</li>
+<li><b>What goes in</b> (the editor-neutral half of GridCraft’s <code>live-seat</code>): page message parsing and writing with the message prefix as a parameter, the limits, <code>PageQueue</code>, <code>CrashNotes</code>, the <code>LiveCore</code> lend-and-queue pattern, <code>PagePerson</code>, the start, stop and crash-note lifecycle, redacted Debug. Generic over an editor adapter trait (session type, coauthor, notices).</li>
+<li><b>D535 (Claude’s call). The shared seat has no egui or editor dependency.</b> GridCraft’s seat depends on <code>gridcraft-engine</code>, <code>gridcraft-ui-egui</code> and egui, and PdfCraft pins a different egui fork commit, so the shared crate depends only on <code>collab-live</code>, <code>protocol</code>, <code>serde_json</code> and <code>log</code>. The session, presence and person-place types sit behind the adapter trait; each editor wires the lend-and-queue pattern to its own egui app. No egui alignment between the editors is needed.</li>
+<li><b>What stays in each editor:</b> the adapter (identities, entries, apply, undo, checkpoint writer, presence drawing).</li>
+<li>WordCraft’s session is writing its own copy now in <code>WordCraft-live</code>; this design does not touch it. The library is built from GridCraft’s, so the later move is a swap.</li>
+</ul>
+
+<h2>7. Inside PdfCraft</h2>
+<ul class="band">
+<li><b>D523 (Claude’s call). A new crate <code>crates/live</code> in the PdfCraft fork</b> holds the adapter: identities, diffing the object overlay before and after a command, entries, apply, holds and races, list merging, personal undo, the deterministic checkpoint writer and the fingerprint. It implements <code>LiveEditor</code> (<code>crates/collab-live/src/client.rs:28-48</code>).</li>
+<li><b>Small engine hooks:</b> a stamp source the session reads instead of the clock (for <code>/M</code>, <code>/ModDate</code>, <code>/NM</code>); access to the objects changed since a mark (the overlay already records them, <code>craft-libs pdf/src/cos/document/state.rs:318</code>); applying objects by number; turning off snapshot undo in live mode; the command classes of D524.</li>
+<li>PdfCraft’s rules hold: Rust only, no handwritten JS; panels change state only through registered commands (<code>AGENTS.md:26-29</code>, PdfCraft).</li>
+</ul>
+
+<h2>8. Desktop (second plan)</h2>
+<p>As GridCraft’s desktop design: DriveCraft starts PdfCraft with <code>--sharecraft &lt;address&gt; -- &lt;path&gt;</code>, the editor shows the local copy, takes a 5-minute room pass over the named pipe and joins; the room’s state wins and early edits are replayed. The native host uses the same shared seat. <code>web/open-desktop.js:145-158</code> stops warning before opening a live PDF in desktop. DriveCraft does not upload while the PDF is held live. This is a separate plan after the browser works.</p>
+
+<h2>9. How it will be built (browser plan)</h2>
+<ol class="band">
+<li>Shared live seat in ShareCraft <code>crates/live-seat</code>, from GridCraft’s, with its tests.</li>
+<li>Server and <code>collab-live</code>: rank stamping and its migration; <code>rank</code> and <code>seen</code> in <code>EntryView</code>; admitting <code>pdfcraft</code> in the four gates; live media from the WordCraft branch, widened for PDF data (D532).</li>
+<li>PdfCraft engine hooks: stamp source, changed-object access, apply by number, scoped refresh (D534), live-mode undo switch.</li>
+<li><code>pdfcraft-live</code>: identities, canonical object bodies, diff to entry, apply with versions, list merging.</li>
+<li>Holds, keep and release, the race rule, document steps, command classes.</li>
+<li>Deterministic checkpoint writer, session data, fingerprint; byte-identity tests on two simulated editors.</li>
+<li>Personal undo; form calculations; live media for big streams.</li>
+<li>Web app bridge, presence and hold drawing, notices in <code>live-host.js</code>, <code>editor-host.js</code> live format.</li>
+<li>Pin the fork, enable <code>pdfcraft</code> in <code>SHARECRAFT_LIVE_EDITORS</code>, end-to-end checks in two browsers.</li>
+</ol>
+
+<h2>10. How we will know it works</h2>
+<div class="scroll"><table>
+<thead><tr><th>Check</th><th>Expected</th></tr></thead>
+<tbody>
+<tr><td>Two browsers add comments to the same page at the same time.</td><td>Both comments appear for both within about a second; neither is lost; names differ.</td></tr>
+<tr><td>Person 2 and person 1 start editing the same comment within the same second (simulated latency).</td><td>Person 1’s text wins on both screens; person 2 sees the notice and can copy their text.</td></tr>
+<tr><td>Person 1 starts editing a comment person 2 has held for 20 seconds.</td><td>Refused for person 1 with “Ben is editing this”; person 2’s work stands.</td></tr>
+<tr><td>Person 1 closes and reopens the PDF, then races person 2.</td><td>Person 1 still ranks 1 and wins.</td></tr>
+<tr><td>Two people fill different fields of one form; a total field depends on both.</td><td>Both values stand; the total is right on both screens within about a second.</td></tr>
+<tr><td>One person edits page 3’s text while another comments on page 3.</td><td>Both succeed. A third person trying to edit page 3’s text is refused.</td></tr>
+<tr><td>One person deletes page 4 while another holds a comment on page 2.</td><td>The deletion waits with “Waiting for …”, then applies when the comment is released.</td></tr>
+<tr><td>Undo after someone else changed the same comment.</td><td>The comment is left; the notice says so.</td></tr>
+<tr><td>Checkpoint written by one editor, verified by another, after 200 mixed changes including a picture.</td><td>Same SHA-256; ShareCraft saves; reopening shows every change.</td></tr>
+<tr><td>Two people open a password-protected PDF.</td><td>The first edits in the one-editor session; the second can read, as today. No live room is opened.</td></tr>
+<tr><td>Redaction in a live room, then checkpoint.</td><td>The saved file no longer contains the redacted text (searched in the raw bytes).</td></tr>
+<tr><td>A browser reloads mid-edit.</td><td>It rejoins with the same rank, catches up, and its unsent change is resent or reported.</td></tr>
+<tr><td>A 300-page, 50 MB PDF with three people.</td><td>Changes show within about a second; opening is no slower than today’s file session plus the catch-up.</td></tr>
+<tr><td>An older GridCraft build in a GridCraft room on the updated server.</td><td>Unaffected by the new <code>rank</code> field.</td></tr>
+</tbody></table></div>
+
+<h2>11. Risks</h2>
+<div class="scroll"><table>
+<thead><tr><th>Risk</th><th>What we do</th></tr></thead>
+<tbody>
+<tr><td>Some edit changes objects outside its target (a hidden side effect), so the change is refused or misclassed.</td><td>A test runs every shared command in live mode and checks its changed objects fall within its target kind; failures are classed or refused before release.</td></tr>
+<tr><td>PdfCraft’s object writer or repair is not deterministic somewhere, so checkpoints disagree.</td><td>The byte-identity test in step 6 runs on a corpus of real PDFs; verify mismatches lead to the existing dispute handling, never to a silent save.</td></tr>
+<tr><td>Page content entries for complex pages exceed 48 KiB inline.</td><td>They go through live media (D520); the entry stays small.</td></tr>
+<tr><td>WordCraft and PdfCraft both change the same server gates and <code>live-host.js</code> notices.</td><td>Whoever lands first makes the gates list-driven and the notices per editor; the other rebases onto it. The plans say so.</td></tr>
+<tr><td>Live media is not merged from WordCraft when PdfCraft needs it.</td><td>Take it from the WordCraft branch unchanged; one implementation.</td></tr>
+<tr><td>Form scripts behave differently across machines.</td><td>Scripts run only on the sender; results travel as objects (D516).</td></tr>
+</tbody></table></div>
+
+<h2>12. Left to the builder</h2>
+<ul class="band">
+<li>The exact JSON shape of object bodies and entries, as long as it round-trips byte for byte and is strict.</li>
+<li>How to diff the overlay before and after a command (the overlay already records changed objects).</li>
+<li>How PdfCraft’s comment and field text boxes expose their text every 500 ms.</li>
+<li>Tuning constants (500 ms, 2 s race window, 10 s idle, 48 KiB inline) after the two-browser checks.</li>
+<li>Whether a file PdfCraft must repair on open gives stable numbers (3.7).</li>
+</ul>
+
+<h2>13. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th><th>By</th></tr></thead>
+<tbody>
+<tr><td>D500</td><td>One person per comment or form field; one person per page for the page’s own content.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D501</td><td>People are numbered in the order they opened the file; in a race for the same target the lowest number wins.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D502</td><td>A person keeps their first number while the room is open.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D503</td><td>Send the PDF objects that changed, not commands.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D504</td><td>Build the shared live-seat library now; PdfCraft first; GridCraft and WordCraft move after WordCraft ships.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D505</td><td>Browser first; desktop PdfCraft joins in a second plan.</td><td>Owner (task brief)</td></tr>
+<tr><td>D506</td><td>Lasting identities for every object; object numbers assigned at apply in log order; identity table in checkpoint session data.</td><td>Claude’s call</td></tr>
+<tr><td>D507</td><td>Comment names derived from identities, not the clock.</td><td>Claude’s call</td></tr>
+<tr><td>D508</td><td>Holds are log entries, taken by the first change.</td><td>Claude’s call</td></tr>
+<tr><td>D509</td><td>Object versions; stale changes have no effect; one command is one all-or-nothing entry.</td><td>Claude’s call</td></tr>
+<tr><td>D510</td><td>Shared lists (<code>/Annots</code>, <code>/Fields</code>, <code>/Kids</code>, embedded files) merged by list changes.</td><td>Claude’s call</td></tr>
+<tr><td>D511</td><td>Document steps apply in one entry, only when nobody else holds anything.</td><td>Claude’s call</td></tr>
+<tr><td>D512</td><td>The race rule covers changes made without seeing the hold and within 2 s; applies to comments, fields and page content.</td><td>Claude’s call</td></tr>
+<tr><td>D513</td><td>The server stamps <code>rank</code> on change entries.</td><td>Claude’s call</td></tr>
+<tr><td>D514</td><td>Holds end on leaving the target, 10 s idle or leaving the room; stale after 30 s; <code>keep</code> every 10 s.</td><td>Claude’s call</td></tr>
+<tr><td>D515</td><td>Comment and field text sent at most every 500 ms; no draft layer.</td><td>Claude’s call</td></tr>
+<tr><td>D516</td><td>Form calculations run on the sender; derived results last-writer-wins; lowest connected rank recalculates.</td><td>Claude’s call</td></tr>
+<tr><td>D517</td><td>Personal guarded undo replaces snapshot undo in live rooms.</td><td>Claude’s call</td></tr>
+<tr><td>D518</td><td>Byte-identical checkpoints: incremental by default, full rewrite after redaction or compaction; all stamps from the log.</td><td>Claude’s call</td></tr>
+<tr><td>D519</td><td>Agreement fingerprint over changed objects every 64 entries.</td><td>Claude’s call</td></tr>
+<tr><td>D520</td><td>Streams over 48 KiB through the shared live-media endpoint.</td><td>Claude’s call</td></tr>
+<tr><td>D521</td><td>Presence: page, selection and tool; outlines with initials.</td><td>Claude’s call</td></tr>
+<tr><td>D522</td><td>The shared seat lives in ShareCraft <code>crates/live-seat</code>, not craft-libs.</td><td>Claude’s call</td></tr>
+<tr><td>D523</td><td>The adapter is a new PdfCraft crate <code>crates/live</code> with small engine hooks.</td><td>Claude’s call</td></tr>
+<tr><td>D524</td><td>Every command classed Shared, Local or Refused; unlisted refused; signing, passwords and standards refused.</td><td>Claude’s call</td></tr>
+<tr><td>D525</td><td>Format <code>pdfcraft/1</code>; <code>LIVE_PROTOCOL</code> stays 3.</td><td>Claude’s call</td></tr>
+<tr><td>D527</td><td>Password-protected PDFs stay in the one-editor session for now; adding a password while editing together is refused.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D528</td><td>Signed PDFs saved incrementally; no-changes certified PDFs read-only.</td><td>Claude’s call</td></tr>
+<tr><td>D529</td><td>Dynamic XFA forms read-only in a live room.</td><td>Claude’s call</td></tr>
+<tr><td>D530</td><td>The author applies their own entry through the same path as everyone else.</td><td>Claude’s call</td></tr>
+<tr><td>D531</td><td><code>collab-live</code>’s <code>EntryView</code> gains <code>rank</code> and <code>seen</code>; no GridCraft re-pin.</td><td>Claude’s call</td></tr>
+<tr><td>D532</td><td>Live media accepts raw PDF stream data for PDFs; quota the larger of WordCraft’s and four times the file; streams over 32 MiB refused while editing together.</td><td>Claude’s call</td></tr>
+<tr><td>D533</td><td>Redaction cleans the saved file; earlier versions, entries and media follow their usual retention; redacting a signed PDF warns as today.</td><td>Claude’s call</td></tr>
+<tr><td>D534</td><td>Apply refreshes only the kinds of objects that changed; full refresh for document steps.</td><td>Claude’s call</td></tr>
+<tr><td>D535</td><td>The shared seat has no egui or editor dependency.</td><td>Claude’s call</td></tr>
+</tbody></table></div>
+</main>
+</body>
+</html>
