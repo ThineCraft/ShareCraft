@@ -150,7 +150,7 @@ function cleanNotice(notice) {
     case 'page_deleted':
       return { kind, kept_text: keptText(notice.kept_text) };
     case 'held':
-      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) ? { kind, name: notice.name } : null;
+      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) ? { kind, name: notice.name, kept_text: keptText(notice.kept_text) } : null;
     case 'race_lost':
       return shortText(notice.name, MAX_NOTICE_NAME_CHARS) && position(notice.rank)
         ? { kind, name: notice.name, rank: notice.rank, kept_text: keptText(notice.kept_text) }
@@ -194,6 +194,9 @@ const NOT_APPLIED = Object.freeze({
   target_unavailable: "Your change wasn't applied because the cells it was for can't be changed now.",
   changed_since_undo: "Undo wasn't applied because someone changed those cells since.",
   invalid: "Your change wasn't applied because it isn't valid here.",
+  // PdfCraft: someone changed or deleted the comment, field or page first.
+  changed_first: "Your change wasn't applied because someone changed that first.",
+  deleted_first: "Your change wasn't applied because someone deleted what it was for.",
   failed: "Your change couldn't be applied.",
 });
 const REFUSED = Object.freeze({
@@ -309,7 +312,7 @@ export function liveNotice(source, value, context = {}) {
     case 'page_deleted':
       return keeping('change', "Your change wasn't applied because someone deleted that page.", value.kept_text);
     case 'held':
-      return info('change', `${value.name} is editing this`);
+      return keeping('change', `${value.name} is editing this`, value.kept_text);
     case 'race_lost':
       return keeping('change', `${value.name} (${value.rank}) was editing this at the same moment`, value.kept_text);
     case 'waiting':

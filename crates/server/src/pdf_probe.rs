@@ -48,11 +48,7 @@ pub(crate) async fn current_is_protected(state: &AppState, doc: DocId) -> Result
         .read_all(content)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
-    let head = bytes.get(..bytes.len().min(HEAD_BYTES)).unwrap_or_default();
-    let tail = bytes
-        .get(bytes.len().saturating_sub(TAIL_BYTES)..)
-        .unwrap_or_default();
-    let protected = pdf_is_protected(head, tail);
+    let protected = file_is_protected(&bytes);
     if let Ok(mut map) = remembered().lock() {
         if map.len() >= REMEMBERED {
             map.clear();
@@ -62,16 +58,11 @@ pub(crate) async fn current_is_protected(state: &AppState, doc: DocId) -> Result
     Ok(protected)
 }
 
-/// How much of the start of a file is searched.
-pub(crate) const HEAD_BYTES: usize = 4 * 1024;
-/// How much of the end of a file is searched.
-pub(crate) const TAIL_BYTES: usize = 64 * 1024;
-
-/// Whether the name `/Encrypt` appears in `head` (the first [`HEAD_BYTES`]) or `tail` (the
-/// last [`TAIL_BYTES`]). A false positive only keeps the file in the one-editor session, the
-/// safe side.
-pub(crate) fn pdf_is_protected(head: &[u8], tail: &[u8]) -> bool {
-    names_encrypt(head) || names_encrypt(tail)
+/// Whether the PDF file `bytes` is password-protected: the whole file is searched, since a
+/// cross-reference stream's dictionary (which names the encryption) can sit anywhere before a
+/// long stream (review I6). A false positive only keeps the file in the one-editor session.
+pub(crate) fn file_is_protected(bytes: &[u8]) -> bool {
+    names_encrypt(bytes)
 }
 
 /// Whether `bytes` hold the PDF name `/Encrypt` itself, not a longer name such as
@@ -99,31 +90,37 @@ mod tests {
     const PLAIN: &[u8] = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /EncryptMetadata false >>\n\
         endobj\ntrailer\n<< /Size 2 /Root 1 0 R >>\nstartxref\n9\n%%EOF\n";
 
-    fn ends(file: &[u8]) -> (&[u8], &[u8]) {
-        let head = &file[..file.len().min(HEAD_BYTES)];
-        let tail = &file[file.len().saturating_sub(TAIL_BYTES)..];
-        (head, tail)
-    }
+    /// What the probe once searched: the first 4 KiB and the last 64 KiB.
+    const HEAD_BYTES: usize = 4 * 1024;
+    const TAIL_BYTES: usize = 64 * 1024;
 
     #[test]
     fn pdf_probe_finds_encrypt_in_trailer_and_xref_stream() {
-        let (head, tail) = ends(CLASSIC);
-        assert!(pdf_is_protected(head, tail));
-        let (head, tail) = ends(XREF_STREAM);
-        assert!(pdf_is_protected(head, tail));
+        assert!(file_is_protected(CLASSIC));
+        assert!(file_is_protected(XREF_STREAM));
     }
 
     #[test]
     fn pdf_probe_ignores_plain_pdf() {
-        let (head, tail) = ends(PLAIN);
-        assert!(!pdf_is_protected(head, tail));
+        assert!(!file_is_protected(PLAIN));
+    }
+
+    /// A cross-reference stream's dictionary can sit far from the end of a large file, behind
+    /// the stream data (review I6).
+    #[test]
+    fn pdf_probe_finds_encrypt_far_from_the_end() {
+        let mut file = XREF_STREAM[..XREF_STREAM.len() - 30].to_vec();
+        file.extend(std::iter::repeat_n(b' ', TAIL_BYTES * 2));
+        file.extend_from_slice(b"\nstartxref\n9\n%%EOF\n");
+        file.splice(0..0, std::iter::repeat_n(b' ', HEAD_BYTES * 2));
+        assert!(file_is_protected(&file));
+        assert!(!file_is_protected(PLAIN));
     }
 
     #[test]
     fn pdf_probe_finds_encrypt_in_a_linearized_head() {
         let mut file = b"%PDF-1.7\n<< /Linearized 1 >>\ntrailer\n<< /Encrypt 4 0 R >>\n".to_vec();
         file.extend(std::iter::repeat_n(b' ', TAIL_BYTES * 2));
-        let (head, tail) = ends(&file);
-        assert!(pdf_is_protected(head, tail));
+        assert!(file_is_protected(&file));
     }
 }

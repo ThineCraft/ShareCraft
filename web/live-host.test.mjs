@@ -1031,6 +1031,24 @@ test('notice_texts_for_pdfcraft', () => {
   }
 });
 
+test('pdfcraft_refusals_keep_the_typed_text', () => {
+  const pdf = { ...CTX, editorName: 'PdfCraft' };
+  const shown = (notice) => liveNotice('editor', parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice })?.notice, pdf);
+  const held = shown({ kind: 'held', name: 'Ben', kept_text: 'my words' });
+  assert.equal(held.text, 'Ben is editing this');
+  assert.deepEqual(held.actions, ['copy']);
+  assert.equal(held.copy, 'my words');
+  const rows = [
+    ['changed_first', "Your change wasn't applied because someone changed that first."],
+    ['deleted_first', "Your change wasn't applied because someone deleted what it was for."],
+  ];
+  for (const [reason, text] of rows) {
+    const notice = shown({ kind: 'not_applied', seq: 4, reason, kept_text: 'typed' });
+    assert.equal(notice.text, `${text} Your text is kept.`);
+    assert.equal(notice.copy, 'typed');
+  }
+});
+
 test('gridcraft_notices_unchanged', () => {
   assert.equal(liveNotice('editor', { kind: 'undo_left', cells: 2 }, CTX).text, 'Undo left 2 cells as they were, because someone changed them since.');
   assert.equal(
