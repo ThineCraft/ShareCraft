@@ -121,6 +121,10 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 const MAX_KEPT_TEXT_CHARS = 32_767;
 const MAX_NOTICE_TEXT_CHARS = 200;
 const reasonText = (value) => (typeof value === 'string' && /^[a-z_]{1,64}$/.test(value) ? value : null);
+/** Typed text a notice keeps for the person, or null; over the limit it is left out, not cut. */
+const keptText = (text) => (typeof text === 'string' && text.length <= MAX_KEPT_TEXT_CHARS ? text : null);
+/** The longest person's name a notice may carry (the editor's bound). */
+const MAX_NOTICE_NAME_CHARS = 200;
 
 /**
  * The editor's notice (GridCraft's LiveNotice) with only the fields of its kind, each checked
@@ -133,16 +137,31 @@ function cleanNotice(notice) {
     case 'not_applied': {
       const reason = reasonText(notice.reason);
       if (!position(notice.seq) || !reason) return null;
-      const text = notice.kept_text;
-      const kept = typeof text === 'string' && text.length <= MAX_KEPT_TEXT_CHARS ? text : null;
-      return { kind, seq: notice.seq, kept_text: kept, reason };
+      return { kind, seq: notice.seq, kept_text: keptText(notice.kept_text), reason };
     }
     case 'change_refused': {
       const reason = reasonText(notice.reason);
       return reason ? { kind, reason } : null;
     }
     case 'undo_left':
-      return position(notice.cells) ? { kind, cells: notice.cells } : null;
+      // GridCraft counts cells; PdfCraft counts the changes it left.
+      if (position(notice.cells)) return { kind, cells: notice.cells };
+      return position(notice.count) ? { kind, count: notice.count } : null;
+    case 'page_deleted':
+      return { kind, kept_text: keptText(notice.kept_text) };
+    case 'held':
+      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) ? { kind, name: notice.name } : null;
+    case 'race_lost':
+      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) && position(notice.rank)
+        ? { kind, name: notice.name, rank: notice.rank, kept_text: keptText(notice.kept_text) }
+        : null;
+    case 'waiting': {
+      const names = notice.names;
+      if (!Array.isArray(names) || names.length === 0 || names.length > MAX_PEOPLE) return null;
+      return names.every((name) => shortText(name, MAX_NOTICE_NAME_CHARS)) ? { kind, names: [...names] } : null;
+    }
+    case 'media_too_large':
+    case 'not_available':
     case 'undo_refused':
       return { kind, reason: shortText(notice.reason, MAX_NOTICE_TEXT_CHARS) ? notice.reason : '' };
     case 'unshared':
@@ -189,7 +208,7 @@ const STOPS = Object.freeze({
   incompatible: { text: 'This editor is out of date. Reload to keep working together.', actions: ['reload'] },
   // This server no longer refuses desktop builds; kept for older servers that still send it.
   build_refused: { text: "Editing together isn't available in the desktop app yet.", actions: [] },
-  engine_mismatch: { text: 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', actions: ['reload'] },
+  engine_mismatch: { text: (editor) => `This file is open in a different version of ${editor}. Try again when the others have reloaded or closed it.`, actions: ['reload'] },
   cannot_open: {
     text: "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.",
     actions: ['download'],
@@ -208,13 +227,23 @@ const RECONNECTING = 'Reconnecting; your changes are kept.';
 const MISMATCH = 'Two editors saved different files for the same changes. Both are in the history.';
 
 const info = (topic, text, actions = []) => ({ topic, text, role: 'status', actions });
-const stopNotice = (why) => {
+const stopNotice = (why, context = {}) => {
   const known = Object.hasOwn(STOPS, why) ? why : 'repeated';
   const { text, actions } = STOPS[known];
+  const editor = typeof context.editorName === 'string' && context.editorName !== '' ? context.editorName : 'this editor';
   // The not-answering offer has its own topic: it goes when the editor answers again. Every
   // other stop is final.
-  return { topic: known === 'not_answering' ? 'not_answering' : 'stop', text, role: 'alert', actions: [...actions] };
+  return {
+    topic: known === 'not_answering' ? 'not_answering' : 'stop',
+    text: typeof text === 'function' ? text(editor) : text,
+    role: 'alert',
+    actions: [...actions],
+  };
 };
+/** `Ana`, `Ana and Ben`, `Ana, Ben and Cy`. */
+const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
+/** A notice whose typed text the person may copy (never part of the text). */
+const keeping = (topic, text, kept) => (kept ? { ...info(topic, text, ['copy']), copy: kept } : info(topic, text));
 const returningNotice = (participant, context) => {
   const name = (position(participant) && context.nameOf?.(participant)) || 'someone';
   return info('return', `Changes ${name} made while away are arriving. The version before them is kept.`);
@@ -235,7 +264,7 @@ const plural = (n, one, many) => (n === 1 ? one : many);
  * only one that could save) and `canManage` (this person manages the document).
  */
 export function liveNotice(source, value, context = {}) {
-  if (source === 'stop') return stopNotice(String(value));
+  if (source === 'stop') return stopNotice(String(value), context);
   if (source === 'reset') {
     const kind = String(value);
     return info('connection', Object.hasOwn(RESETS, kind) ? RESETS[kind] : RECONNECTING);
@@ -253,7 +282,7 @@ export function liveNotice(source, value, context = {}) {
       case 'incompatible':
       case 'build_refused':
       case 'engine_mismatch':
-        return stopNotice(value.type);
+        return stopNotice(value.type, context);
       case 'saved':
         // Owners only: two editors wrote different files for one position (C6).
         return value.mismatch === true && context.canManage === true ? info('mismatch', MISMATCH, ['activity']) : null;
@@ -272,9 +301,23 @@ export function liveNotice(source, value, context = {}) {
     case 'change_refused':
       return info('change', Object.hasOwn(REFUSED, value.reason) ? REFUSED[value.reason] : "Your change couldn't be shared, so it wasn't kept.");
     case 'undo_left': {
-      const n = value.cells;
-      return info('change', `Undo left ${n} ${plural(n, 'cell as it was', 'cells as they were')}, because someone changed ${plural(n, 'it', 'them')} since.`);
+      const cells = position(value.cells);
+      const n = cells ? value.cells : value.count;
+      const what = cells ? plural(n, 'cell as it was', 'cells as they were') : plural(n, 'change as it was', 'changes as they were');
+      return info('change', `Undo left ${n} ${what}, because someone changed ${plural(n, 'it', 'them')} since.`);
     }
+    case 'page_deleted':
+      return keeping('change', "Your change wasn't applied because someone deleted that page.", value.kept_text);
+    case 'held':
+      return info('change', `${value.name} is editing this`);
+    case 'race_lost':
+      return keeping('change', `${value.name} (${value.rank}) was editing this at the same moment`, value.kept_text);
+    case 'waiting':
+      return info('change', `Waiting for ${listNames(value.names)} to finish`);
+    case 'media_too_large':
+      return info('change', 'Attach files under 32 MB while others are editing');
+    case 'not_available':
+      return info('change', 'Not available while editing together');
     case 'undo_refused':
       return info('change', "Undo isn't possible here, because someone else's changes depend on it.");
     case 'unshared':
@@ -300,7 +343,7 @@ export function liveNotice(source, value, context = {}) {
     case 'incompatible':
     case 'build_refused':
     case 'engine_mismatch':
-      return stopNotice(value.kind);
+      return stopNotice(value.kind, context);
     default:
       // `removed` is shown by the page's own removal; anything else says nothing.
       return null;

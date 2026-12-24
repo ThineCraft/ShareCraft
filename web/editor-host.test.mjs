@@ -908,3 +908,9 @@ test('a version view starts no writable bridge', async () => {
   assert.equal(posted.length, 1);
   assert.equal(posted[0].type, 'gridcraft:open');
 });
+test('pdfcraft_bridge_is_live', () => {
+  assert.equal(BRIDGES.pdfcraft.live, 'pdfcraft/1');
+  assert.equal(BRIDGES.pdfcraft.prefix, 'pdfcraft');
+  assert.equal(BRIDGES.gridcraft.live, 'gridcraft/1');
+  assert.equal(BRIDGES.wordcraft.live, undefined, 'WordCraft goes live in its own work');
+});

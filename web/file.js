@@ -1355,6 +1355,7 @@ function liveContext() {
     nameOf: (participant) => livePeople.find((person) => person?.participant === participant)?.name ?? null,
     onlyEditor: onlyEditor(livePeople, liveCanEdit),
     canManage: can(doc?.access, 'manage_access'),
+    editorName: EDITORS[doc?.editor]?.name ?? null,
   };
 }
 

@@ -30,7 +30,13 @@ export const BRIDGES = Object.freeze({
     query: 'host=parent',
     author: true,
   }),
-  pdfcraft: Object.freeze({ kind: 'craft-web-host', prefix: 'pdfcraft', query: 'host=parent&control', author: true }),
+  pdfcraft: Object.freeze({
+    kind: 'craft-web-host',
+    prefix: 'pdfcraft',
+    query: 'host=parent&control',
+    author: true,
+    live: 'pdfcraft/1',
+  }),
   // SolidCraft takes no author. Times in milliseconds: how often to look for its interface and
   // for how long, how often to ask whether it has unsaved changes, and how long one request may
   // take before the editor counts as not answering (a hidden tab does not draw, so it does not

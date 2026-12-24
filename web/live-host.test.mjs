@@ -713,7 +713,7 @@ test('leaving_warns_while_live_changes_wait', () => {
 
 // ---- notices (Task 13) ----
 
-const CTX = { nameOf: (participant) => (participant === 4 ? 'Ann Tester' : null), onlyEditor: false, canManage: false };
+const CTX = { nameOf: (participant) => (participant === 4 ? 'Ann Tester' : null), onlyEditor: false, canManage: false, editorName: 'GridCraft' };
 
 test('live_notice_wording_for_each_kind', () => {
   const rows = [
@@ -986,4 +986,62 @@ test('the_page_hears_resets_saves_and_its_own_changes', async () => {
   assert.deepEqual(saving, [true, false]);
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'unavailable' });
   assert.deepEqual(resets, ['unavailable']);
+});
+
+test('notice_texts_for_pdfcraft', () => {
+  const pdf = { ...CTX, editorName: 'PdfCraft' };
+  const rows = [
+    [{ kind: 'held', name: 'Ann Tester' }, 'Ann Tester is editing this'],
+    [{ kind: 'race_lost', name: 'Ann Tester', rank: 1 }, 'Ann Tester (1) was editing this at the same moment'],
+    [{ kind: 'waiting', names: ['Ana'] }, 'Waiting for Ana to finish'],
+    [{ kind: 'waiting', names: ['Ana', 'Ben'] }, 'Waiting for Ana and Ben to finish'],
+    [{ kind: 'waiting', names: ['Ana', 'Ben', 'Cy'] }, 'Waiting for Ana, Ben and Cy to finish'],
+    [{ kind: 'media_too_large' }, 'Attach files under 32 MB while others are editing'],
+    [{ kind: 'not_available' }, 'Not available while editing together'],
+    [{ kind: 'page_deleted', kept_text: null }, "Your change wasn't applied because someone deleted that page."],
+    [{ kind: 'undo_left', count: 1 }, 'Undo left 1 change as it was, because someone changed it since.'],
+    [{ kind: 'undo_left', count: 4 }, 'Undo left 4 changes as they were, because someone changed them since.'],
+  ];
+  for (const [notice, text] of rows) {
+    const parsed = parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice });
+    assert.ok(parsed, `the page takes ${JSON.stringify(notice)}`);
+    const shown = liveNotice('editor', parsed.notice, pdf);
+    assert.equal(shown?.text, text, JSON.stringify(notice));
+    assert.equal(shown.role, 'status');
+  }
+  // A race lost or a deleted page keeps the person's text for them to copy, apart from the text.
+  const kept = liveNotice('editor', parseLiveEditorMessage('pdfcraft', {
+    type: 'pdfcraft:live-notice',
+    notice: { kind: 'race_lost', name: 'Ann Tester', rank: 2, kept_text: 'my note' },
+  }).notice, pdf);
+  assert.equal(kept.text, 'Ann Tester (2) was editing this at the same moment');
+  assert.deepEqual(kept.actions, ['copy']);
+  assert.equal(kept.copy, 'my note');
+  // Fields are checked and bounded.
+  for (const notice of [
+    { kind: 'held' },
+    { kind: 'held', name: 'x'.repeat(201) },
+    { kind: 'race_lost', name: 'Ann', rank: -1 },
+    { kind: 'waiting', names: 'Ana' },
+    { kind: 'waiting', names: [7] },
+    { kind: 'waiting', names: Array(257).fill('A') },
+    { kind: 'undo_left', count: 1.5 },
+  ]) {
+    assert.equal(parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice }), null, JSON.stringify(notice));
+  }
+});
+
+test('gridcraft_notices_unchanged', () => {
+  assert.equal(liveNotice('editor', { kind: 'undo_left', cells: 2 }, CTX).text, 'Undo left 2 cells as they were, because someone changed them since.');
+  assert.equal(
+    liveNotice('editor', { kind: 'not_applied', seq: 1, kept_text: null, reason: 'row_deleted' }, CTX).text,
+    "Your change wasn't applied because someone deleted that row.",
+  );
+});
+
+test('build_notice_names_the_editor', () => {
+  const text = (editorName) => liveNotice('stop', 'engine_mismatch', { ...CTX, editorName }).text;
+  assert.equal(text('PdfCraft'), 'This file is open in a different version of PdfCraft. Try again when the others have reloaded or closed it.');
+  assert.equal(text('GridCraft'), 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.');
+  assert.equal(text(undefined), 'This file is open in a different version of this editor. Try again when the others have reloaded or closed it.');
 });
