@@ -940,6 +940,116 @@ async fn report_caught_up(socket: &mut common::Socket) {
     send_live(socket, &LiveClientMsg::Heartbeat { seen: head }).await;
 }
 
+/// Lists WordCraft in `live_editors` and installs a stub build declaring `wordcraft/1`.
+fn live_wordcraft_config(config: &mut server::Config) {
+    live_config(config);
+    config.live_editors = vec![records::Editor::WordCraft];
+    config.live_checkpoint_quiet = Duration::from_millis(50);
+    let manifest_path = common::install_stub_editor(config, "wordcraft").join("editor.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["live"] = serde_json::json!({
+        "protocol": protocol::live::LIVE_PROTOCOL,
+        "format": "wordcraft/1",
+    });
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn wordcraft_document_opens_a_live_room() {
+    const WORD: &str = "wordcraft/1";
+    let server = spawn_server_config(live_wordcraft_config).await;
+    let doc = new_doc();
+    let ann = server.user("Ann").await;
+    let bob = server.user("Bob").await;
+    server
+        .create_document(doc, "letter.docx", records::Editor::WordCraft, &ann)
+        .await;
+    share(&server, &ann, doc, &bob, "editor").await;
+    let answer: serde_json::Value = server
+        .http(Some(&ann))
+        .get(server.url(&format!("/api/docs/{}", doc.0)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["session"], "live");
+
+    let mut sockets = Vec::new();
+    for user in [&ann, &bob] {
+        let mut socket = common::open_socket(server.addr, doc, user).await;
+        send_live(
+            &mut socket,
+            &LiveClientMsg::LiveJoin {
+                client: collab_core::ids::ClientId(uuid::Uuid::new_v4()),
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: WORD.to_owned(),
+                resume: None,
+                seen: None,
+                can_checkpoint: true,
+                build: protocol::live::LiveBuild::Browser,
+                returning_through: None,
+                engine: None,
+            },
+        )
+        .await;
+        next_live(&mut socket, |message| {
+            matches!(message, LiveServerMsg::LiveJoined { .. }).then_some(())
+        })
+        .await;
+        report_caught_up(&mut socket).await;
+        sockets.push(socket);
+    }
+    let mut bob_socket = sockets.pop().unwrap();
+    let mut ann_socket = sockets.pop().unwrap();
+
+    send_live(
+        &mut ann_socket,
+        &LiveClientMsg::Entry {
+            local: LocalNo(1),
+            seen: Seq(0),
+            format: WORD.to_owned(),
+            payload: "typed".to_owned(),
+        },
+    )
+    .await;
+    let relayed = next_live(&mut bob_socket, |message| match message {
+        LiveServerMsg::Entry { entry } => Some(entry),
+        _ => None,
+    })
+    .await;
+    assert_eq!(relayed.seq, Seq(1));
+    assert!(
+        matches!(&relayed.body, EntryBody::Change { payload, .. } if payload == "typed"),
+        "{relayed:?}"
+    );
+    send_live(&mut bob_socket, &LiveClientMsg::Heartbeat { seen: Seq(1) }).await;
+
+    let asked = ticket_to_either(
+        &mut ann_socket,
+        &mut bob_socket,
+        protocol::live::TicketPurpose::Write,
+    )
+    .await;
+    assert_eq!(asked.at, Seq(1));
+    let writer = if asked.first { &ann } else { &bob };
+    let session_data = b"wordcraft identities".to_vec();
+    let file = b"checkpoint document bytes".to_vec();
+    let revision =
+        saved_revision(upload_checkpoint(&server, writer, doc, &asked, &session_data, &file).await)
+            .await;
+    let loaded = server.db.db.load_live(doc).await.unwrap();
+    assert_eq!(loaded.unverified_checkpoints.len(), 1);
+    assert_eq!(loaded.unverified_checkpoints[0].revision, revision);
+    assert_eq!(loaded.unverified_checkpoints[0].session_data, session_data);
+}
+
 #[tokio::test]
 async fn second_participant_hash_verifies_the_checkpoint() {
     use sha2::Digest;

@@ -11,19 +11,22 @@ use super::{LiveRoom, encode};
 use crate::live_store::LiveStore;
 use crate::room::{ConnId, Outbound};
 
-/// Rooms whose format starts with this take a desktop build only when it names its engine.
+/// Rooms whose format starts with one of these take a desktop build only when it names its
+/// engine.
 ///
 /// A desktop build that names none could compute with another maths library from the browser
 /// builds, and the room's copies would drift apart. One that names an engine is held to the
 /// room's engine.
-const ENGINE_REQUIRED_FORMAT_PREFIX: &str = "gridcraft/";
+const ENGINE_REQUIRED_FORMAT_PREFIXES: &[&str] = &["gridcraft/", "wordcraft/"];
 
 /// Whether a join may not enter a room of `format`; the connection answers it `BuildRefused`
 /// and closes before it reaches the room, so no place is given.
 pub(crate) fn build_refused(format: &str, build: LiveBuild, engine: Option<&str>) -> bool {
     build == LiveBuild::Desktop
         && engine.is_none()
-        && format.starts_with(ENGINE_REQUIRED_FORMAT_PREFIX)
+        && ENGINE_REQUIRED_FORMAT_PREFIXES
+            .iter()
+            .any(|prefix| format.starts_with(prefix))
 }
 
 impl<S: LiveStore> LiveRoom<S> {
@@ -145,11 +148,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_unnamed_desktop_builds_of_gridcraft_rooms_are_refused() {
+    fn only_unnamed_desktop_builds_of_co_authoring_rooms_are_refused() {
         assert!(build_refused("gridcraft/1", LiveBuild::Desktop, None));
         assert!(!build_refused("gridcraft/1", LiveBuild::Desktop, Some("a")));
         assert!(!build_refused("gridcraft/1", LiveBuild::Browser, None));
         assert!(!build_refused("stand-in/1", LiveBuild::Desktop, None));
         assert!(!build_refused("gridcraftish/1", LiveBuild::Desktop, None));
+    }
+
+    #[test]
+    fn desktop_wordcraft_without_engine_is_refused() {
+        assert!(build_refused("wordcraft/1", LiveBuild::Desktop, None));
+        assert!(!build_refused("wordcraft/1", LiveBuild::Desktop, Some("a")));
+        assert!(!build_refused("wordcraft/1", LiveBuild::Browser, None));
+        assert!(!build_refused("wordcraftish/1", LiveBuild::Desktop, None));
     }
 }

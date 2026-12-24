@@ -82,12 +82,17 @@ pub(crate) enum RoomKind {
     Live,
 }
 
-/// Which room opens a document of `editor`. Only a co-authoring editor (GridCraft) may use the
-/// live room; one-seat editors keep their file session and its whole-file return rule (C22)
-/// even when listed. `installed_live` says the installed build of the editor declares a live
-/// format; without it the document keeps its file session.
+/// Whether `editor` can be edited by several people at once.
+fn live_capable(editor: Editor) -> bool {
+    matches!(editor, Editor::GridCraft | Editor::WordCraft)
+}
+
+/// Which room opens a document of `editor`. Only a co-authoring editor ([`live_capable`]) may
+/// use the live room; one-seat editors keep their file session and its whole-file return rule
+/// (C22) even when listed. `installed_live` says the installed build of the editor declares a
+/// live format; without it the document keeps its file session.
 pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live: bool) -> RoomKind {
-    if editor == Editor::GridCraft && live_editors.contains(&editor) && installed_live {
+    if live_capable(editor) && live_editors.contains(&editor) && installed_live {
         RoomKind::Live
     } else if editor.is_file() {
         RoomKind::File
@@ -1001,13 +1006,34 @@ mod tests {
     #[test]
     fn one_seat_return_remains_the_file_session_rule() {
         let all = Editor::ALL.to_vec();
-        for editor in [Editor::WordCraft, Editor::PdfCraft, Editor::SolidCraft] {
+        for editor in [Editor::PdfCraft, Editor::SolidCraft] {
             assert_eq!(room_kind(&all, editor, true), RoomKind::File, "{editor:?}");
         }
+        assert_eq!(room_kind(&all, Editor::WordCraft, true), RoomKind::Live);
+        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
+        assert_eq!(room_kind(&all, Editor::WordCraft, false), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::GridCraft, true), RoomKind::Live);
         assert_eq!(room_kind(&[], Editor::GridCraft, true), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::GridCraft, false), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::Text, true), RoomKind::Text);
+    }
+
+    #[test]
+    fn wordcraft_opens_live_only_when_switched_on_and_its_build_is_live() {
+        let on = [Editor::WordCraft];
+        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::Live);
+        assert_eq!(room_kind(&on, Editor::WordCraft, false), RoomKind::File);
+        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
+    }
+
+    #[test]
+    fn gridcraft_switch_does_not_make_wordcraft_live() {
+        let on = [Editor::GridCraft];
+        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::File);
+        assert_eq!(
+            room_kind(&[Editor::WordCraft], Editor::GridCraft, true),
+            RoomKind::File
+        );
     }
 
     #[test]
