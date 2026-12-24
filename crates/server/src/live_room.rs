@@ -568,6 +568,9 @@ pub(crate) struct LiveRoom<S: LiveStore> {
     head: Seq,
     verified_through: Seq,
     base_revision: Option<String>,
+    /// The store has a verified base for this log: without one, the first entry records
+    /// `base_revision` as the base at 0, so the room still names it after a reload.
+    base_recorded: bool,
     _base_session_data: Vec<u8>,
     /// Stored checkpoints after the verified base, without their session data.
     unverified_checkpoints: Vec<records::LiveCheckpointRow>,
@@ -833,8 +836,10 @@ impl<S: LiveStore> LiveRoom<S> {
     ) -> Result<Self, RoomFailed> {
         // A log with no verified checkpoint and no entries has nothing built on any base yet:
         // its first session starts from the document's stored file, which the page loads as a
-        // plain file with fresh identities (live-base answers 204 without session data). With
-        // entries, they were made on the empty base, which stays theirs.
+        // plain file with fresh identities (live-base answers 204 without session data). Its
+        // first entry records that file as the verified base at 0. Entries without that record
+        // were made on the empty base, which stays theirs.
+        let base_recorded = loaded.verified_checkpoint.is_some();
         let base_revision = loaded
             .verified_checkpoint
             .as_ref()
@@ -995,6 +1000,7 @@ impl<S: LiveStore> LiveRoom<S> {
             head: loaded.head,
             verified_through: loaded.verified_through,
             base_revision,
+            base_recorded,
             _base_session_data: base_session_data,
             unverified_checkpoints,
             checkpoint_base,
@@ -2611,7 +2617,12 @@ impl<S: LiveStore> LiveRoom<S> {
                 .and_then(|writer| self.user_of(writer.client));
             self.dispute(&revision).await?;
             if self.charge_dispute(&[writer, Some(user)]).await? {
-                let restore = self.base_revision.clone();
+                // The last verified base, else what the room first loaded, as for a disputed
+                // sole-editor base: a disputed copy never stays the current file.
+                let restore = self
+                    .base_revision
+                    .clone()
+                    .or_else(|| self.first_loaded.clone());
                 self.open_dispute(
                     revision,
                     at,
@@ -2779,6 +2790,45 @@ impl<S: LiveStore> LiveRoom<S> {
             detail: serde_json::json!({ "revision": revision, "through": at.0 }),
         });
         self.notify_saved(revision, at, true, major, false);
+    }
+
+    /// Before a log's first entry: records the stored file the room started from as the verified
+    /// base at 0, so a room loaded again (a restart) still names it. Without the record, entries
+    /// on a log with no verified base are taken as made on the empty document.
+    async fn record_starting_base(
+        &mut self,
+        session: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<(), RoomFailed> {
+        if self.base_recorded || self.head != Seq(0) {
+            return Ok(());
+        }
+        let Some(revision) = self.base_revision.clone() else {
+            return Ok(());
+        };
+        let sha256 = match self.store.describe_live_revision(self.doc, &revision).await {
+            Ok(Some(info)) => info.blob.map_or([0; 32], |blob| blob.sha256),
+            Ok(None) | Err(_) => [0; 32],
+        };
+        self.store
+            .adopt_live_base(
+                self.doc,
+                &NewLiveCheckpoint {
+                    revision: &revision,
+                    through: Seq(0),
+                    sha256,
+                    session,
+                    session_data: &[],
+                    major_reason: None,
+                    major_person: None,
+                    writer: None,
+                    created_at: at,
+                },
+                at,
+            )
+            .await?;
+        self.base_recorded = true;
+        Ok(())
     }
 
     /// The room's base is now the checkpoint `revision` at `at`.
@@ -3725,6 +3775,7 @@ impl<S: LiveStore> LiveRoom<S> {
         let witnesses = self.witnesses();
         let session = self.session.as_ref().ok_or_else(no_session)?.id;
         let payload_len = payload.len();
+        self.record_starting_base(session.0, at).await?;
         self.store
             .append_live_change(
                 self.doc,
@@ -5507,6 +5558,36 @@ mod tests {
         let mut reloaded = LiveRoom::load(doc, store, events, timing()).await.unwrap();
         let bob = join_as(&mut reloaded, 2, 2, 12, "editor", FORMAT, None, None).await;
         assert_eq!(catchup_revision(&bob), Some(None));
+    }
+
+    /// Found in the PdfCraft browser check: a room loaded again (a server restart) with changes
+    /// on the stored file and no checkpoint verified yet named no base, so a newcomer replayed
+    /// the changes on the empty document and the next checkpoint stored a blank file.
+    #[tokio::test(start_paused = true)]
+    async fn changes_on_the_stored_file_keep_it_as_their_base_when_the_room_loads_again() {
+        let store = MemStore::new();
+        let doc = DocId(id(100));
+        let uploaded = store.write_outside(doc, [7; 32]);
+        let (events, _) = EventSink::channel();
+        let mut room = LiveRoom::load(doc, store.clone(), events, timing())
+            .await
+            .unwrap();
+        let ann = join_as(&mut room, 1, 1, 11, "editor", FORMAT, None, None).await;
+        assert_eq!(catchup_revision(&ann), Some(Some(uploaded.clone())));
+        entry(&mut room, &ann, 1, 0, FORMAT, "{\"raw\":1}".into())
+            .await
+            .unwrap();
+        // Ann, the only editor, closes the document; the room is loaded again when she reopens.
+        drop(room);
+
+        let (events, _) = EventSink::channel();
+        let mut reloaded = LiveRoom::load(doc, store, events, timing()).await.unwrap();
+        let again = join_as(&mut reloaded, 2, 2, 11, "editor", FORMAT, None, None).await;
+        assert_eq!(
+            catchup_revision(&again),
+            Some(Some(uploaded)),
+            "the reopened page loads the stored file the changes were made on"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -10059,6 +10140,82 @@ mod tests {
         // The live session ends: everyone is told and joins again.
         assert!(unavailable(&drain(&mut ann.rx)));
         assert!(unavailable(&drain(&mut bob.rx)));
+        assert!(!room.has_session());
+    }
+
+    /// Found in the PdfCraft browser check and WordCraft's final review (C2): with no verified
+    /// base, a dispute left the writer's disputed copy as the current file. It goes back to the
+    /// file the room loaded, as a disputed sole-editor base does.
+    #[tokio::test(start_paused = true)]
+    async fn a_dispute_with_no_verified_base_goes_back_to_the_file_the_room_loaded() {
+        let doc = DocId(id(100));
+        let store = MemStore::new();
+        let stored = store.write_outside(doc, [7; 32]);
+        let mut room = LiveRoom::load(
+            doc,
+            store.clone(),
+            EventSink::discard(),
+            limited(3, 3, u64::MAX / 2, u64::MAX / 2),
+        )
+        .await
+        .unwrap();
+        // A log from before the starting base was recorded names no base.
+        room.base_revision = None;
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Browser).await;
+        let mut ticket = None;
+        for local in 1..=3 {
+            entry(&mut room, &ann, local, local - 1, FORMAT, "x".into())
+                .await
+                .unwrap();
+            if let Some((id, _, _)) = checkpoint_ticket(drain(&mut ann.rx)) {
+                ticket = Some(id);
+            }
+        }
+        let _ = drain(&mut bob.rx);
+        assert!(matches!(
+            upload_on(
+                &mut room,
+                UserId(id(11)),
+                ticket.unwrap(),
+                Seq(3),
+                Some(&stored),
+                9
+            )
+            .await,
+            LiveCheckpointReply::Saved { .. }
+        ));
+        let (verify, _, _) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        assert_eq!(
+            hash(&mut room, UserId(id(12)), verify, Seq(3), 8).await,
+            LiveCheckpointReply::Accepted
+        );
+        let (copy_ticket, _, at, base, _) = ticket_major(drain(&mut bob.rx)).unwrap();
+        let _ = upload_on(
+            &mut room,
+            UserId(id(12)),
+            copy_ticket,
+            at,
+            base.as_deref(),
+            8,
+        )
+        .await;
+        room.settle().await.unwrap();
+        let current = crate::live_store::LiveStore::current_revision(&store, doc)
+            .await
+            .unwrap()
+            .unwrap();
+        let current_sha = store
+            .revisions(doc)
+            .into_iter()
+            .find(|(revision, _)| *revision == current)
+            .unwrap()
+            .1;
+        assert_eq!(
+            current_sha, [7; 32],
+            "the file the room loaded is current again, not a disputed copy"
+        );
+        assert_ne!(current, stored, "stored again on top of the kept copies");
         assert!(!room.has_session());
     }
 
