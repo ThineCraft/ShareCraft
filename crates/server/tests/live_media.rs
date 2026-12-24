@@ -11,8 +11,8 @@
 mod common;
 
 use collab_core::ids::DocId;
-use common::{TestServer, TestUser, spawn_server};
-use records::{Principal, pkce_challenge};
+use common::{TestServer, TestUser, enable_live_gridcraft, spawn_server_config};
+use records::{Editor, Principal, pkce_challenge};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -28,6 +28,11 @@ fn hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// A server whose GridCraft files open in a live room.
+async fn live_server() -> TestServer {
+    spawn_server_config(enable_live_gridcraft).await
 }
 
 fn path(doc: DocId, sha256: &str) -> String {
@@ -93,7 +98,7 @@ fn assert_guarded(answer: &reqwest::Response, mime: &str) {
 
 #[tokio::test]
 async fn editor_puts_and_reader_gets_a_picture() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let bob = server.user("bob").await;
     let eve = server.user("eve").await;
@@ -120,7 +125,7 @@ async fn editor_puts_and_reader_gets_a_picture() {
 
 #[tokio::test]
 async fn svg_is_served_so_that_it_cannot_run() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
@@ -134,7 +139,7 @@ async fn svg_is_served_so_that_it_cannot_run() {
 
 #[tokio::test]
 async fn only_picture_types_are_kept() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     for (n, mime) in [
@@ -174,8 +179,24 @@ async fn only_picture_types_are_kept() {
 }
 
 #[tokio::test]
+async fn a_document_with_no_live_room_takes_no_pictures() {
+    let server = live_server().await;
+    let ann = server.user("ann").await;
+    for (name, editor) in [("notes.txt", Editor::Text), ("paper.pdf", Editor::PdfCraft)] {
+        let doc = DocId(Uuid::new_v4());
+        server.create_document(doc, name, editor, &ann).await;
+        let answer = put(&server, &ann, doc, &hex(b"no"), PNG, b"no").await;
+        assert_eq!(answer.status(), StatusCode::CONFLICT, "{name}");
+        let body: Value = answer.json().await.unwrap();
+        assert_eq!(body["error"], "not_live", "{name}");
+        let answer = get(&server, &ann, doc, &hex(b"no")).await;
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{name}");
+    }
+}
+
+#[tokio::test]
 async fn wrong_hash_is_refused() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     let other = hex(b"other");
@@ -189,7 +210,7 @@ async fn wrong_hash_is_refused() {
 
 #[tokio::test]
 async fn over_32_mib_is_refused() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     let mut bytes = vec![7u8; MAX_PICTURE];
@@ -231,7 +252,7 @@ async fn over_32_mib_is_refused() {
 
 #[tokio::test]
 async fn full_document_is_refused() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     sqlx::query(
@@ -249,7 +270,7 @@ async fn full_document_is_refused() {
 
 #[tokio::test]
 async fn read_only_person_cannot_put() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let bob = server.user("bob").await;
     let doc = document(&server, &ann).await;
@@ -292,7 +313,7 @@ async fn room_pass(server: &TestServer, user: &TestUser, doc: DocId) -> String {
 
 #[tokio::test]
 async fn room_pass_may_put_without_origin() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let doc = document(&server, &ann).await;
     let other = document(&server, &ann).await;
@@ -318,7 +339,7 @@ async fn room_pass_may_put_without_origin() {
 
 #[tokio::test]
 async fn other_documents_pictures_are_not_served() {
-    let server = spawn_server().await;
+    let server = live_server().await;
     let ann = server.user("ann").await;
     let bob = server.user("bob").await;
     let anns = document(&server, &ann).await;

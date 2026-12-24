@@ -63,6 +63,7 @@ use crate::s3_write::object_key;
 use crate::scan::require_available;
 use crate::source_write::{Place, Store, create_staged, staged_path, writable_place, write_limit};
 use crate::tree;
+use crate::ws::{RoomKind, room_kind_of};
 use crate::{AppState, auth::Signed};
 
 /// The request header carrying the seat token. It is never logged, stored or echoed.
@@ -572,8 +573,9 @@ pub(crate) async fn live_base(
 }
 
 /// `PUT /api/docs/{id}/live-media/{sha256}`: keeps a picture pasted while editing together, for
-/// the document's other editors to fetch. The caller must be able to edit the document. The body
-/// is the picture, of a type in [`LIVE_PICTURE_TYPES`] (`400` otherwise), at most 32 MiB
+/// the document's other editors to fetch. The caller must be able to edit the document, which
+/// must open in a live room: `409 source_read_only` in a connected library that takes no live
+/// checkpoint, `409 not_live` for any other document with no live room. The body is the picture, of a type in [`LIVE_PICTURE_TYPES`] (`400` otherwise), at most 32 MiB
 /// (`413`), and its SHA-256 must be the one in the path, 64 lowercase hexadecimal digits
 /// (`400`). `204` once it is kept, also when it was already; `507 quota_exceeded` when the
 /// document's pictures would pass [`records::MAX_LIVE_MEDIA_BYTES`]. No site quota is used.
@@ -594,6 +596,18 @@ pub(crate) async fn put_live_media(
         .ok_or(ApiError::NotFound)?;
     if !access.can_edit() {
         return Err(access.refusal().into());
+    }
+    super::nodes::require_live_allowed(state.db(), doc).await?;
+    let editor = state
+        .db()
+        .document(doc)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?
+        .editor;
+    let saves = crate::source_write::saves_to(&state, doc).await?;
+    if room_kind_of(&state, doc, editor, saves).await? != RoomKind::Live {
+        return Err(ApiError::NotLive);
     }
     let sha256 = parse_sha256(&sha256).ok_or(ApiError::BadRequest)?;
     let mime = headers

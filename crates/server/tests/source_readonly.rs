@@ -562,10 +562,7 @@ const ROUTES: &[(&str, Decision)] = &[
     ("GET /api/docs/{id}/content", Read),
     ("GET /api/docs/{id}/live-base", Read),
     ("GET /api/docs/{id}/live-media/{sha256}", Read),
-    (
-        "PUT /api/docs/{id}/live-media/{sha256}",
-        Allowed("keeps a live room's picture in ShareCraft; nothing reaches the library"),
-    ),
+    ("PUT /api/docs/{id}/live-media/{sha256}", Guarded),
     ("GET /api/docs/{id}/history", Read),
     ("POST /api/docs/{id}/history/restore", Guarded),
     ("PUT /api/docs/{id}/content", Guarded),
@@ -966,6 +963,7 @@ enum Act {
     Save,
     LiveCheckpoint,
     LiveHash,
+    LiveMedia,
     RenameFolder,
     RenameLibrary,
     DeleteFolder,
@@ -1188,6 +1186,15 @@ const ROWS: &[Row] = &[
         READ_ONLY,
         Succeeds,
     ),
+    // A picture for the live room of `live.docx`, whose editor (WordCraft) is the one this
+    // server opens in a live room; any other connected library refuses it first.
+    row(
+        Act::LiveMedia,
+        "PUT /api/docs/{id}/live-media/{sha256}",
+        204,
+        READ_ONLY,
+        Succeeds,
+    ),
     // Through the bucket like a file's rename, but a save below it waits to be written: the
     // test seeds a failed one of read-me.txt that waits a day, so the answer does not hang on
     // how long the rows above take.
@@ -1251,6 +1258,7 @@ const SHARE_RW: &[(Act, S3rw)] = &[
     (Act::Save, Succeeds),
     (Act::LiveCheckpoint, Succeeds),
     (Act::LiveHash, Succeeds),
+    (Act::LiveMedia, Succeeds),
     (Act::RenameFolder, Succeeds),
     (Act::RenameLibrary, READ_ONLY),
     (Act::DeleteFolder, Succeeds),
@@ -1270,6 +1278,7 @@ const DOCS_FILES: &[&str] = &[
     "bulk-move-out.txt",
     "bulk-delete.txt",
     "sheet.xlsx",
+    "live.docx",
     "read-me.txt",
 ];
 /// Files of `docs` that are in the recycle bin once the fixture is made.
@@ -1291,6 +1300,19 @@ fn bytes_of(name: &str) -> Vec<u8> {
 
 fn sha_hex(bytes: &[u8]) -> String {
     BlobRef::of(bytes).hex()
+}
+
+/// Lists WordCraft in `live_editors` and installs a stub build declaring `wordcraft/1`, so a
+/// `.docx` file opens in a live room; the rows' other files open as they did.
+fn enable_live_wordcraft(config: &mut server::Config) {
+    config.live_editors = vec![records::Editor::WordCraft];
+    let path = common::install_stub_editor(config, "wordcraft").join("editor.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["live"] = json!({
+        "protocol": protocol::live::LIVE_PROTOCOL,
+        "format": "wordcraft/1",
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 }
 
 /// A server, a fake GitHub, an administrator, Olive (owner of the site), Bob (no access) and
@@ -1350,6 +1372,7 @@ impl Env {
             c.graph_test_bases = Some(bases);
             // History's restore waits for a save's room to close.
             c.room_grace = common::SHORT_GRACE;
+            enable_live_wordcraft(c);
         })
         .await;
         let admin = server.admin("Ada Admin").await;
@@ -2080,6 +2103,7 @@ impl Env {
                 json!({ "template": self.template, "parent": fx.docs }),
             ),
             Act::HistoryRestore => return self.restore_version(fx, user).await,
+            Act::LiveMedia => return self.put_picture(fx, user).await,
             Act::Save => return self.save(fx, user).await,
             Act::LiveCheckpoint => (
                 Method::PUT,
@@ -2123,6 +2147,23 @@ impl Env {
         };
         let body = (!body.is_null()).then_some(body);
         self.call(user, method, &path, body).await
+    }
+
+    /// A picture put for the live room of `live.docx` by `user`.
+    async fn put_picture(&self, fx: &Fixture, user: &TestUser) -> (StatusCode, Value) {
+        let doc = fx.item("live.docx");
+        let bytes = b"picture";
+        let path = format!("/api/docs/{doc}/live-media/{}", sha_hex(bytes));
+        let response = self
+            .server
+            .http(Some(user))
+            .put(self.server.url(&path))
+            .header(reqwest::header::CONTENT_TYPE, "image/png")
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .unwrap();
+        answer(response).await
     }
 
     /// A restore of a version of `sheet.xlsx` through History, by `user`: the oldest version
@@ -2222,6 +2263,7 @@ const GITHUB_RW: &[(Act, S3rw)] = &[
     // ticket check, as in a SharePoint library.
     (Act::LiveCheckpoint, Succeeds),
     (Act::LiveHash, Succeeds),
+    (Act::LiveMedia, Succeeds),
     (Act::RenameFolder, Succeeds),
     (Act::RenameLibrary, READ_ONLY),
     (Act::DeleteFolder, Succeeds),
