@@ -987,3 +987,65 @@ test('the_page_hears_resets_saves_and_its_own_changes', async () => {
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'unavailable' });
   assert.deepEqual(resets, ['unavailable']);
 });
+
+test('media put is uploaded and answered', async () => {
+  let answer = new Response(null, { status: 204 });
+  const { page, fetched } = live({
+    routes: { '/api/docs/doc-1/live-media/': () => answer },
+  });
+  const bytes = new Uint8Array([1, 2, 3]);
+  page.fromEditor({ type: 'gridcraft:live-media-put', sha256: SHA, mime: 'image/png', bytes });
+  await settle();
+  const call = fetched.calls.at(-1);
+  assert.equal(call.url, `/api/docs/doc-1/live-media/${SHA}`);
+  assert.equal(call.init.method, 'PUT');
+  assert.equal(call.init.credentials, 'same-origin');
+  assert.equal(call.init.headers['content-type'], 'image/png');
+  assert.deepEqual([...call.init.body], [1, 2, 3]);
+  assert.deepEqual(page.posted.at(-1), { type: 'gridcraft:live-media-stored', sha256: SHA, ok: true });
+
+  for (const refused of [new Response(null, { status: 507 }), null]) {
+    answer = refused;
+    page.posted.length = 0;
+    page.fromEditor({ type: 'gridcraft:live-media-put', sha256: SHA, mime: 'image/png', bytes });
+    await settle();
+    assert.deepEqual(page.posted, [{ type: 'gridcraft:live-media-stored', sha256: SHA, ok: false }]);
+  }
+
+  const before = fetched.calls.length;
+  for (const bad of [
+    { sha256: '../content', mime: 'image/png', bytes },
+    { sha256: SHA, mime: 7, bytes },
+    { sha256: SHA, mime: 'image/png', bytes: [1] },
+    { sha256: SHA, mime: 'image/png', bytes: new Uint8Array(32 * 1024 * 1024 + 1) },
+  ]) {
+    assert.equal(parseLiveEditorMessage('gridcraft', { type: 'gridcraft:live-media-put', ...bad }), null);
+    page.fromEditor({ type: 'gridcraft:live-media-put', ...bad });
+  }
+  assert.equal(parseLiveEditorMessage('gridcraft', { type: 'gridcraft:live-media-get', sha256: 'AB'.repeat(32) }), null);
+  await settle();
+  assert.equal(fetched.calls.length, before);
+});
+
+test('media get posts the bytes or failed', async () => {
+  let answer = new Response(new Uint8Array([4, 5]), { status: 200 });
+  const { page, fetched } = live({
+    routes: { '/api/docs/doc-1/live-media/': () => answer },
+  });
+  page.fromEditor({ type: 'gridcraft:live-media-get', sha256: SHA });
+  await settle();
+  assert.equal(fetched.calls.at(-1).url, `/api/docs/doc-1/live-media/${SHA}`);
+  const got = page.posted.at(-1);
+  assert.equal(got.type, 'gridcraft:live-media');
+  assert.equal(got.sha256, SHA);
+  assert.deepEqual([...got.bytes], [4, 5]);
+  assert.equal('failed' in got, false);
+
+  for (const refused of [new Response(null, { status: 404 }), null]) {
+    answer = refused;
+    page.posted.length = 0;
+    page.fromEditor({ type: 'gridcraft:live-media-get', sha256: SHA });
+    await settle();
+    assert.deepEqual(page.posted, [{ type: 'gridcraft:live-media', sha256: SHA, failed: true }]);
+  }
+});

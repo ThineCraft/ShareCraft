@@ -561,6 +561,11 @@ const ROUTES: &[(&str, Decision)] = &[
     ("GET /api/docs/{id}", Read),
     ("GET /api/docs/{id}/content", Read),
     ("GET /api/docs/{id}/live-base", Read),
+    ("GET /api/docs/{id}/live-media/{sha256}", Read),
+    (
+        "PUT /api/docs/{id}/live-media/{sha256}",
+        Allowed("keeps a live room's picture in ShareCraft; nothing reaches the library"),
+    ),
     ("GET /api/docs/{id}/history", Read),
     ("POST /api/docs/{id}/history/restore", Guarded),
     ("PUT /api/docs/{id}/content", Guarded),
@@ -887,7 +892,7 @@ fn a_route_list_guard() {
         unclassified.is_empty() && gone.is_empty(),
         "routes not classified in ROUTES: {unclassified:?}; recorded but not registered: {gone:?}"
     );
-    assert_eq!(routes.len(), 246, "the number of registered routes changed");
+    assert_eq!(routes.len(), 248, "the number of registered routes changed");
     let mut mounts_sorted = mounts.clone();
     mounts_sorted.sort();
     let mut expected: Vec<String> = MOUNTS.iter().map(|m| (*m).to_owned()).collect();

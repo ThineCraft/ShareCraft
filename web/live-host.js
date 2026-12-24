@@ -27,6 +27,8 @@ const MAX_REVISION_CHARS = 128;
 const MAX_PHASE_CHARS = 32;
 const MAX_BASE_BYTES = 512 * 1024 * 1024;
 const MAX_SESSION_DATA_BYTES = 8 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 32 * 1024 * 1024;
+const MAX_MIME_CHARS = 64;
 const MAX_PEOPLE = 256;
 const SHA256 = /^[0-9a-f]{64}$/;
 
@@ -399,6 +401,15 @@ export function parseLiveEditorMessage(prefix, data) {
       if (typeof data.sessionSha256 !== 'string' || !SHA256.test(data.sessionSha256)) return null;
       return { kind: 'hash', ticket: data.ticket, at: data.at, sha256: data.sha256, sessionSha256: data.sessionSha256 };
     }
+    case 'media-put': {
+      if (typeof data.sha256 !== 'string' || !SHA256.test(data.sha256) || !shortText(data.mime, MAX_MIME_CHARS)) return null;
+      const bytes = copyBytes(data.bytes, MAX_MEDIA_BYTES);
+      return bytes ? { kind: 'media-put', sha256: data.sha256, mime: data.mime, bytes } : null;
+    }
+    case 'media-get':
+      return typeof data.sha256 === 'string' && SHA256.test(data.sha256)
+        ? { kind: 'media-get', sha256: data.sha256 }
+        : null;
     case 'notice': {
       const notice = cleanNotice(data.notice);
       return notice ? { kind: 'notice', notice } : null;
@@ -697,6 +708,25 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
     if (response?.ok !== true) send(JSON.stringify({ type: 'checkpoint_failed', ticket }));
   };
 
+  // A picture pasted while editing together: kept by the server for the other editors, who ask
+  // for it by its hash. The editor checks the bytes it gets against the hash.
+  const putMedia = async ({ sha256, mime, bytes }) => {
+    const response = await fetchFrom(`/live-media/${sha256}`, {
+      method: 'PUT',
+      headers: { 'content-type': mime },
+      body: bytes,
+    });
+    if (!finished) live('media-stored', { sha256, ok: response?.ok === true });
+  };
+
+  const getMedia = async ({ sha256 }) => {
+    const response = await fetchFrom(`/live-media/${sha256}`);
+    const bytes = response?.status === 200 ? await bytesOf(response, MAX_MEDIA_BYTES) : null;
+    if (finished) return;
+    if (bytes) post({ type: `${prefix}:live-media`, sha256, bytes }, [bytes.buffer]);
+    else live('media', { sha256, failed: true });
+  };
+
   const onMessage = (event) => {
     const source = frame.contentWindow;
     if (source === null || source === undefined || event.source !== source || event.origin !== origin) return;
@@ -722,6 +752,12 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
         break;
       case 'hash':
         hash(message);
+        break;
+      case 'media-put':
+        putMedia(message);
+        break;
+      case 'media-get':
+        getMedia(message);
         break;
       case 'notice':
         handlers.notice?.(message.notice);

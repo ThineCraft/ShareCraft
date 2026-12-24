@@ -13,8 +13,8 @@ use common::{Gate, tree, user, wait_blocked};
 use records::test_support::TestDb;
 use records::{
     GoneReason, LiveCheckpointRow, LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLocal,
-    LiveReturnTombstoneRow, LiveSessionDataRow, NewLiveCancel, NewLiveChange, NewLiveCheckpoint,
-    RevisionRecord,
+    LiveMediaPut, LiveReturnTombstoneRow, LiveSessionDataRow, MAX_LIVE_MEDIA_BYTES, NewLiveCancel,
+    NewLiveChange, NewLiveCheckpoint, RevisionRecord,
 };
 use serde_json::json;
 use sqlx::Connection;
@@ -2786,4 +2786,111 @@ async fn migration_0028_keeps_the_entry_stamp_on_existing_checkpoints() {
         Some((at(2), u32::MAX - 2))
     );
     assert_eq!(test.db.live_base_stamp(doc, Seq(0)).await.unwrap(), None);
+}
+
+/// A digest standing for a picture's hash; `records` does not compute it.
+fn digest(of: u8) -> [u8; 32] {
+    [of; 32]
+}
+
+async fn age_media(s: &Setup, days: i32) {
+    sqlx::query("update live_media set created_at = now() - make_interval(days => $2) where document_id = $1")
+        .bind(s.doc.0)
+        .bind(days)
+        .execute(s.test.db.test_pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn live_media_round_trips_and_is_kept_once() {
+    let s = setup().await;
+    let other = tree(&s.test, s.ann).await.doc;
+    let db = &s.test.db;
+    assert_eq!(db.live_media(s.doc, digest(1)).await.unwrap(), None);
+    for _ in 0..2 {
+        let put = db
+            .put_live_media(s.doc, digest(1), "image/png", b"picture")
+            .await
+            .unwrap();
+        assert_eq!(put, LiveMediaPut::Kept);
+    }
+    assert_eq!(
+        db.live_media(s.doc, digest(1)).await.unwrap(),
+        Some(("image/png".to_owned(), b"picture".to_vec()))
+    );
+    assert_eq!(db.live_media(other, digest(1)).await.unwrap(), None);
+    let rows: i64 = sqlx::query_scalar("select count(*) from live_media")
+        .fetch_one(db.test_pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[tokio::test]
+async fn live_media_is_capped_per_document() {
+    let s = setup().await;
+    let db = &s.test.db;
+    // All but ten bytes of the cap, made by the database itself.
+    sqlx::query(
+        "insert into live_media (document_id, sha256, mime, bytes) \
+         values ($1, $2, 'image/png', convert_to(repeat('x', $3), 'UTF8'))",
+    )
+    .bind(s.doc.0)
+    .bind(digest(1).as_slice())
+    .bind(i32::try_from(MAX_LIVE_MEDIA_BYTES - 10).unwrap())
+    .execute(db.test_pool())
+    .await
+    .unwrap();
+    let put =
+        |of: u8, bytes: &'static [u8]| db.put_live_media(s.doc, digest(of), "image/png", bytes);
+    assert_eq!(put(2, b"eleven byte").await.unwrap(), LiveMediaPut::Full);
+    assert_eq!(db.live_media(s.doc, digest(2)).await.unwrap(), None);
+    assert_eq!(put(3, b"ten bytes!").await.unwrap(), LiveMediaPut::Kept);
+    assert_eq!(put(4, b"x").await.unwrap(), LiveMediaPut::Full);
+    // A picture already there is taken again however full the document is.
+    assert_eq!(put(3, b"ten bytes!").await.unwrap(), LiveMediaPut::Kept);
+}
+
+#[tokio::test]
+async fn sweep_removes_old_media_of_closed_rooms_only() {
+    let s = setup().await;
+    let db = &s.test.db;
+    let put = || db.put_live_media(s.doc, digest(1), "image/png", b"picture");
+    let sweep = || async {
+        db.sweep_live(OffsetDateTime::now_utc())
+            .await
+            .unwrap()
+            .media
+    };
+    put().await.unwrap();
+
+    // Not yet past retention.
+    age_media(&s, 29).await;
+    assert_eq!(sweep().await, 0);
+    // Put again: its age starts over.
+    age_media(&s, 31).await;
+    put().await.unwrap();
+    assert_eq!(sweep().await, 0);
+    age_media(&s, 31).await;
+
+    // An open room keeps it.
+    let room = session(&s, 0).await;
+    assert_eq!(sweep().await, 0);
+
+    // So does an entry still in the log, which may name it.
+    db.append_live_change(s.doc, &change(1, room, client(), s.ann, 1, b"change", &[]))
+        .await
+        .unwrap();
+    db.end_live_session(room, at(1)).await.unwrap();
+    assert_eq!(sweep().await, 0);
+    assert!(db.live_media(s.doc, digest(1)).await.unwrap().is_some());
+
+    sqlx::query("delete from live_entries where document_id = $1")
+        .bind(s.doc.0)
+        .execute(db.test_pool())
+        .await
+        .unwrap();
+    assert_eq!(sweep().await, 1);
+    assert_eq!(db.live_media(s.doc, digest(1)).await.unwrap(), None);
 }
