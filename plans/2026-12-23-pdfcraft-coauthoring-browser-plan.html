@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-authoring in PdfCraft: browser plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-authoring in PdfCraft: browser plan</h1>
+<p class="sub">Implementation plan, 23 December 2026. Implements <code>plans/2026-12-23-pdfcraft-coauthoring-design.html</code> (D500–D535, approved by the owner on 23 December 2026), sections 1–7 and 9–10; desktop (design section 8) is a later plan. Read the design alongside this plan: the plan argues from it and does not repeat its reasons.</p>
+
+<div class="note">
+<p><b>For agentic workers.</b> Required sub-skill: <code>superpowers:subagent-driven-development</code> (recommended) or <code>superpowers:executing-plans</code>, task by task. Steps are checkboxes. Every subagent is told: never use the Bash tool or Monitor, PowerShell only; and is given an explicit model.</p>
+</div>
+
+<p><b>Goal.</b> Several people edit one PDF at once in ShareCraft’s browser editor, seeing each other’s changes within about a second, under the owner’s rules: one person per comment or field, one per page for page content, lower number wins a race.</p>
+<p><b>Architecture.</b> PdfCraft runs each command as today; a new <code>pdfcraft-live</code> crate diffs the PDF objects before and after, sends the changed objects (by lasting identity) as <code>pdfcraft/1</code> entries through ShareCraft’s existing live room, and applies everyone’s entries in log order. The editor-neutral page-message layer moves into a shared ShareCraft crate, <code>live-seat</code>. The server gains a stamped <code>rank</code>, admits PdfCraft, and keeps password PDFs in file sessions.</p>
+<p><b>Tech stack.</b> Rust (ShareCraft workspace; PdfCraft fork workspace, wasm via <code>apps/pdfcraft-web</code>), <code>collab-live</code>, <code>protocol</code>, <code>serde_json</code>, egui (PdfCraft’s fork), plain ES modules with <code>node --test</code> for <code>web/</code>.</p>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Shell: PowerShell only. Never the Bash tool or Monitor. Subagents get the same rule and an explicit model.</li>
+<li>Build output on J:, never C:. ShareCraft: <code>$env:CARGO_TARGET_DIR='J:\cargo-target\sharecraft-pdfcraft-live'</code>. PdfCraft: <code>$env:CARGO_TARGET_DIR='J:\cargo-target\pdfcraft-live'</code>.</li>
+<li>Where the work happens. ShareCraft: this worktree, branch <code>pdfcraft-coauthoring</code>. PdfCraft: a new worktree <code>H:\Source\repos\ThineCraft\PdfCraft-live</code> on a new branch <code>live-coauthoring</code> from <code>sharecraft</code> (made in Task 6). Never touch <code>H:\Source\repos\ThineCraft\WordCraft-live</code> or <code>H:\Source\repos\ThineCraft\ShareCraft-wordcraft</code>.</li>
+<li>Commit on the work branch after each task. Every commit message ends with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Pushing, merging, creating repositories and installing tools each need the owner’s go-ahead.</li>
+<li>Never print <code>.env</code> contents, database URLs or passwords. Debug output and logs never show names, typed text, payloads or file bytes (lengths only), as <code>EntryView</code>’s Debug does today.</li>
+<li>Values pinned by the design: format <code>pdfcraft/1</code>; <code>LIVE_PROTOCOL</code> stays 3; entry at most 256 KiB; inline stream data at most 48 KiB; live media item at most 32 MiB; race window 2,000 ms; hold stale after 30,000 ms of log time; <code>keep</code> every 10,000 ms; idle release after 10,000 ms; typing sent at most every 500 ms; fingerprint every 64 entries; undo at most 100 actions and 128 MiB; session data at most 8 MiB; presence at most 1,024 bytes and 10 per second.</li>
+<li>User-facing text, exactly: “Not available while editing together”, “&lt;Name&gt; is editing this”, “&lt;Name&gt; (&lt;n&gt;) was editing this at the same moment”, “Waiting for &lt;names&gt; to finish”, “Attach files under 32 MB while others are editing”.</li>
+<li>PdfCraft rules (<code>AGENTS.md</code>, PdfCraft): Rust only, no handwritten JS; panels change state only through registered commands.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Inputs the design implies but the ordinary task tests would miss, most likely to bite first. Each has a named test in the owning task.</p>
+<ol class="band">
+<li><b>A late reconnect.</b> A lower-ranked person’s queued change arrives a minute later with an old <code>seen</code>. Expected: outside the 2 s window, so it does not take the comment; it is refused with the kept text. Test <code>stale_reconnect_is_not_a_race</code>, Task 9.</li>
+<li><b>A page is deleted while someone types a comment on it.</b> Expected: the step waits while the comment is held; if the comment was not held (just released), the later comment change has no effect and the author keeps their text. Test <code>comment_on_deleted_page_keeps_text</code>, Task 9.</li>
+<li><b>Base files with comments that have no <code>/NM</code>, or two with the same <code>/NM</code>.</b> Expected: both are addressable by identity and editable independently. Test <code>base_comments_without_or_with_duplicate_names</code>, Task 7.</li>
+<li><b>A command that touches more than its target</b> (for example flatten, or a field edit whose script changes a non-calculated field). Expected: classed as a document step, or refused, never sent half-held. Test <code>every_shared_command_stays_in_its_target</code>, Task 8.</li>
+<li><b>A large file.</b> Applying a remote comment on a 300-page, 50 MB PDF must not re-inspect the whole document. Test <code>remote_comment_refreshes_one_page</code>, Task 6.</li>
+</ol>
+
+<h2>File map</h2>
+<div class="scroll"><table>
+<thead><tr><th>Where</th><th>File</th><th>Responsibility</th></tr></thead>
+<tbody>
+<tr><td>ShareCraft</td><td><code>crates/protocol/src/live.rs</code></td><td><code>EntryBody::Change</code> gains optional <code>rank</code>.</td></tr>
+<tr><td>ShareCraft</td><td><code>crates/collab-live/src/client.rs</code></td><td><code>EntryView</code> gains <code>rank</code> and <code>seen</code>.</td></tr>
+<tr><td>ShareCraft</td><td><code>crates/server/src/live_room.rs</code>, <code>live_room/rank.rs</code> (new)</td><td>Stamp <code>rank</code> on every change sent or replayed.</td></tr>
+<tr><td>ShareCraft</td><td><code>crates/server/src/config.rs</code>, <code>ws.rs</code>, <code>editors.rs</code>, <code>live_room/notices.rs</code>, <code>pdf_probe.rs</code> (new)</td><td>Admit PdfCraft; password PDFs to file sessions.</td></tr>
+<tr><td>ShareCraft</td><td><code>crates/live-seat/</code> (new crate)</td><td>Shared, editor-neutral seat.</td></tr>
+<tr><td>ShareCraft</td><td><code>crates/server/src/api/content.rs</code></td><td>Live media widened for PDF data (after WordCraft’s endpoint is present).</td></tr>
+<tr><td>ShareCraft</td><td><code>web/editor-host.js</code>, <code>web/live-host.js</code>, their <code>.test.mjs</code></td><td>Live format for PdfCraft; notices per editor.</td></tr>
+<tr><td>ShareCraft</td><td><code>editors.toml</code></td><td><code>live_format</code> and new pin (Task 13).</td></tr>
+<tr><td>PdfCraft</td><td><code>crates/engine/src/live_hooks.rs</code> (new), <code>session/editing.rs</code>, <code>history.rs</code>, <code>catalog.rs</code></td><td>Stamp source, changed objects, apply objects, scoped refresh, undo switch, routes.</td></tr>
+<tr><td>PdfCraft</td><td><code>crates/live/</code> (new crate <code>pdfcraft-live</code>): <code>ids.rs</code>, <code>body.rs</code>, <code>entry.rs</code>, <code>diff.rs</code>, <code>lists.rs</code>, <code>apply.rs</code>, <code>holds.rs</code>, <code>editor.rs</code>, <code>checkpoint.rs</code>, <code>undo.rs</code>, <code>calc.rs</code>, <code>media.rs</code>, <code>routes.rs</code></td><td>The adapter.</td></tr>
+<tr><td>PdfCraft</td><td><code>apps/pdfcraft-web/src/live.rs</code> (new), <code>main.rs</code>; <code>crates/ui-egui/src/live/</code> (new)</td><td>Page bridge through <code>live-seat</code>; presence, holds and notices on screen.</td></tr>
+</tbody></table></div>
+
+<h2>Tasks</h2>
+
+<h3>Task 1: Rank and <code>seen</code> reach the editor</h3>
+<p><b>Files:</b> modify <code>crates/protocol/src/live.rs:636-659</code> (and its Debug at <code>:661</code>), <code>crates/collab-live/src/client.rs:58-83</code> and the four <code>EntryView</code> constructions (<code>:535</code>, <code>:1103</code>, <code>:1798</code>, <code>:1814</code>); update the doc comment at <code>:1-6</code>. Tests in the same files’ test modules.</p>
+<p><b>Interfaces.</b> Produces: <code>EntryBody::Change { …, rank: Option&lt;u32&gt; }</code> with <code>#[serde(default, skip_serializing_if = "Option::is_none")]</code>; <code>EntryView { …, pub rank: Option&lt;u32&gt;, pub seen: Seq }</code> where <code>rank</code> is <code>None</code> while the entry waits for the server (the editor then returns <code>read_stamp: true</code>) and falls back to the participant number when the server sent none.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>change_without_rank_parses</code> (the existing JSON at <code>live.rs:1140</code> parses with <code>rank == None</code>); <code>change_with_rank_round_trips</code> (<code>"rank":2</code> survives write then parse); <code>entry_view_carries_rank_and_seen</code> (a received change with <code>rank: Some(1)</code>, <code>seen: Seq(4)</code> gives a view with those values); <code>pending_entry_has_no_rank</code>; <code>missing_rank_falls_back_to_participant</code>.</li>
+<li>[ ] Run <code>cargo test -p protocol -p collab-live</code>; expect the new tests to fail to compile or fail.</li>
+<li>[ ] Add the fields; fix every match on <code>EntryBody::Change</code> in the workspace (<code>cargo check --workspace</code> lists them; the server sets <code>rank: None</code> until Task 2).</li>
+<li>[ ] Run <code>cargo test -p protocol -p collab-live</code> and <code>cargo check --workspace</code>; all pass.</li>
+<li>[ ] Commit: “Pass rank and seen to live editors”.</li>
+</ul>
+
+<h3>Task 2: The server stamps rank, admits PdfCraft, and keeps password PDFs in file sessions</h3>
+<p><b>Files:</b> create <code>crates/server/src/live_room/rank.rs</code>, <code>crates/server/src/pdf_probe.rs</code>; modify <code>live_room.rs</code> (stamping at <code>:3751</code> and every place a <code>LiveEntryRow::Change</code> becomes a <code>LiveEntry</code>, including catch-up), <code>config.rs:296, 373-389</code>, <code>ws.rs:89-153, 999-1010</code>, <code>editors.rs:69-76</code>, <code>live_room/notices.rs:19-27</code>.</p>
+<p><b>Interfaces.</b> Consumes Task 1. Produces:</p>
+<ul class="band">
+<li><code>pub(crate) fn rank_of(session: &amp;LiveSessionRow, user: UserId) -&gt; Option&lt;u32&gt;</code>: the lowest <code>number</code> among that session’s participant rows with that user. No migration: <code>LiveParticipantRow</code> already stores <code>user</code> and every <code>LiveEntryRow::Change</code> stores <code>session</code> and <code>user</code> (<code>crates/records/src/live.rs:233-262</code>).</li>
+<li><code>pub(crate) const LIVE_CAPABLE: &amp;[(Editor, &amp;str)] = &amp;[(Editor::GridCraft, "gridcraft/1"), (Editor::PdfCraft, "pdfcraft/1")]</code> used by config, <code>room_kind</code> and <code>live_format()</code>, so WordCraft only adds a row.</li>
+<li><code>pub(crate) fn room_kind(live_editors: &amp;[Editor], editor: Editor, installed_live: bool, protected: bool) -&gt; RoomKind</code>: <code>Live</code> only when the editor is in <code>LIVE_CAPABLE</code>, listed, installed with its live format, and not <code>protected</code>.</li>
+<li><code>pub(crate) fn pdf_is_protected(head: &amp;[u8], tail: &amp;[u8]) -&gt; bool</code>: true when <code>/Encrypt</code> appears as a name in the first 4 KiB or the last 64 KiB. A false positive only means a file session, the safe side. Memoised per document and revision SHA in the room registry.</li>
+</ul>
+<ul class="band">
+<li>[ ] Write failing tests: <code>rank_is_first_number_of_same_person</code> (rows 1:A, 2:B, 3:A gone, 4:A ⇒ A ranks 1, B ranks 2); <code>rank_is_per_session</code>; <code>stamped_and_replayed_entries_carry_rank</code> (live room test: a change sent, then a catch-up, both have <code>rank</code>); <code>pdfcraft_is_live_when_listed</code>; <code>protected_pdf_gets_file_session</code>; <code>pdf_probe_finds_encrypt_in_trailer_and_xref_stream</code> (two small fixture PDFs under <code>crates/server/tests/fixtures/</code>, one classic trailer, one cross-reference stream); <code>pdf_probe_ignores_plain_pdf</code>; <code>live_editors_accepts_pdfcraft</code> (config); <code>live_format_accepts_pdfcraft_1</code>; <code>desktop_without_engine_refused_for_any_live_format</code>.</li>
+<li>[ ] Run <code>cargo test -p server rank pdf_probe room_kind live_editors live_format notices</code>; expect failures.</li>
+<li>[ ] Implement; update the config error text at <code>config.rs:296</code> to list both names.</li>
+<li>[ ] Run <code>cargo test -p server</code>; all pass, including the GridCraft room tests.</li>
+<li>[ ] Commit: “Stamp rank, admit PdfCraft to live rooms, keep password PDFs in file sessions”.</li>
+</ul>
+
+<h3>Task 3: Shared live seat</h3>
+<p><b>Files:</b> create <code>crates/live-seat/Cargo.toml</code>, <code>src/lib.rs</code>, <code>src/messages.rs</code>, <code>src/queue.rs</code>, <code>src/core.rs</code>, <code>src/seat.rs</code>; add to the workspace <code>Cargo.toml</code>. Source to port: GridCraft <code>sharecraft:crates/live-seat/src/lib.rs</code> (read with <code>git -C H:\Source\repos\ThineCraft\GridCraft show sharecraft:crates/live-seat/src/lib.rs</code>), keeping its tests that are editor-neutral.</p>
+<p><b>Interfaces.</b> Dependencies only <code>collab-live</code>, <code>collab-core</code>, <code>protocol</code>, <code>serde_json</code>, <code>log</code> (D535). Produces:</p>
+<pre>pub trait SeatAdapter {
+    type Editor: collab_live::client::LiveEditor;
+    type Presence;
+    fn prefix(&amp;self) -&gt; &amp;'static str;          // "pdfcraft"
+    fn format(&amp;self) -&gt; &amp;'static str;          // "pdfcraft/1"
+    fn load_base(&amp;mut self, base: PageBase) -&gt; Result&lt;Self::Editor, String&gt;;
+    fn answer_ticket(&amp;mut self, editor: &amp;Self::Editor, ticket: Ticket) -&gt; TicketAnswer;
+    fn fingerprint(&amp;self, editor: &amp;Self::Editor, at: Seq) -&gt; [u8; 32];
+    fn presence_in(&amp;mut self, raw: &amp;str) -&gt; Option&lt;Self::Presence&gt;;
+}
+pub struct LiveSeat&lt;A: SeatAdapter&gt;;   // new(adapter, notes), handle(msg, now_ms) -&gt; Vec&lt;LiveEditorMsg&gt;,
+                                      // submit(payload, mode, now_ms), presence(String), may_edit(), offline()
+pub enum LivePageMsg { Start{document, format, can_edit}, Open, Closed, Frame(String), Tick, Base(PageBase), People(Vec&lt;PagePerson&gt;), Stop }
+pub enum LiveEditorMsg { Send(String), Reset{kind}, Load{revision, at}, Checkpoint{ticket, at, base, bytes, session_data, sha256}, Hash{ticket, at, sha256, session_sha256}, Notice(String), State{phase, waiting, can_edit} }
+pub fn parse_page_msg(prefix: &amp;str, value: &amp;serde_json::Value, binaries: PageBinaries) -&gt; Result&lt;LivePageMsg, LiveMsgError&gt;;
+pub struct PageQueue; pub trait CrashNotes { fn read(&amp;self) -&gt; Option&lt;String&gt;; fn write(&amp;mut self, note: &amp;str); fn remove(&amp;mut self); }
+pub struct LiveCore&lt;S&gt;;  // hear, drain, lend, give_back, during, is_lent; generic over the session type</pre>
+<p>Limits copied from GridCraft’s seat: <code>MAX_FRAME_BYTES</code> 2 MiB, <code>MAX_BASE_BYTES</code> 512 MiB, <code>MAX_PEOPLE</code> 256, <code>MAX_QUEUED</code> 4,096, <code>MAX_QUEUED_BYTES</code> 16 MiB.</p>
+<ul class="band">
+<li>[ ] Port GridCraft’s editor-neutral tests, renaming the prefix to a parameter; add <code>prefix_is_a_parameter</code> (a <code>pdfcraft:live-frame</code> parses with prefix <code>pdfcraft</code> and is refused with prefix <code>gridcraft</code>) and <code>seat_debug_hides_payloads</code>. Use a test adapter built on <code>collab-live</code>’s stand-in editor (<code>stand_in.rs:141-160</code>).</li>
+<li>[ ] Run <code>cargo test -p live-seat</code>; expect failures.</li>
+<li>[ ] Implement by moving GridCraft’s code; leave every GridCraft-specific name (<code>GridCoauthor</code>, <code>CellId</code>, <code>OtherPlace</code>, <code>origin_year</code>) behind <code>SeatAdapter</code>.</li>
+<li>[ ] Run <code>cargo test -p live-seat</code> and <code>cargo clippy -p live-seat -- -D warnings</code>; pass.</li>
+<li>[ ] Commit: “Add the shared live seat”.</li>
+</ul>
+
+<h3>Task 4: Live media for PDF data</h3>
+<p><b>Precondition.</b> Check local <code>main</code> for the endpoint: <code>git grep -n "live-media" main -- crates/server/src</code> (no fetch). If WordCraft’s <code>live-media</code> endpoint is not on local <code>main</code>, stop and ask the owner whether to merge it from <code>wordcraft-coauthoring</code> or to wait; do not copy it.</p>
+<p><b>Files:</b> modify <code>crates/server/src/api/content.rs</code> (<code>put_live_media</code>, about <code>:575-638</code> on the WordCraft branch).</p>
+<p><b>Interfaces.</b> Produces: for documents whose editor is PdfCraft, <code>PUT /api/docs/{id}/live-media/{sha256}</code> also accepts <code>application/octet-stream</code>; the per-document quota is <code>max(MAX_LIVE_MEDIA_BYTES, 4 × current file size)</code>; items over 32 MiB are refused with 413 as today.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>pdf_doc_accepts_octet_stream_media</code>; <code>word_doc_still_refuses_octet_stream</code>; <code>pdf_quota_scales_with_file_size</code> (a 100 MiB-equivalent size record allows 400 MiB); <code>media_over_32_mib_refused</code>.</li>
+<li>[ ] Run <code>cargo test -p server live_media</code>; expect failures. Implement. Run again; pass.</li>
+<li>[ ] Commit: “Accept PDF stream data as live media”.</li>
+</ul>
+
+<h3>Task 5: Page side for PdfCraft</h3>
+<p><b>Files:</b> modify <code>web/editor-host.js:33</code>, <code>web/live-host.js:129-197</code> (<code>web/open-desktop.js</code> belongs to the desktop plan); tests in <code>web/editor-host.test.mjs</code> and <code>web/live-host.test.mjs</code> (create if missing, in the style of <code>web/activity.test.mjs</code>).</p>
+<p><b>Interfaces.</b> Produces: the pdfcraft bridge entry gains <code>live: 'pdfcraft/1'</code>; <code>cleanNotice(notice, editorName)</code> takes the editor’s display name and knows PdfCraft notice kinds <code>page_deleted</code>, <code>race_lost{name, rank}</code>, <code>held{name}</code>, <code>waiting{names}</code>, <code>undo_left{count}</code>, <code>media_too_large</code>, <code>not_available</code>, with the exact texts from Global constraints. The “version of GridCraft” text uses <code>editorName</code>.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>pdfcraft_bridge_is_live</code>; <code>notice_texts_for_pdfcraft</code> (each kind gives its exact text); <code>gridcraft_notices_unchanged</code>; <code>build_notice_names_the_editor</code>.</li>
+<li>[ ] Run <code>node --test web/editor-host.test.mjs web/live-host.test.mjs</code>; expect failures. Implement. Run again; pass.</li>
+<li>[ ] Commit: “Start live mode for PdfCraft and give it its notices”.</li>
+</ul>
+
+<h3>Task 6: PdfCraft engine hooks</h3>
+<p><b>Setup (once).</b> <code>git -C H:\Source\repos\ThineCraft\PdfCraft worktree add ..\PdfCraft-live -b live-coauthoring sharecraft</code>. Until the owner approves pushing ShareCraft’s branch, PdfCraft reaches <code>collab-live</code>, <code>protocol</code> and <code>live-seat</code> through an uncommitted <code>PdfCraft-live\.cargo\config.toml</code> <code>[patch."https://github.com/ThineCraft/ShareCraft"]</code> pointing at this ShareCraft worktree; <code>Cargo.toml</code> carries the git dependencies with a placeholder rev replaced in Task 13.</p>
+<p><b>Files:</b> create <code>crates/engine/src/live_hooks.rs</code>; modify <code>crates/engine/src/session/editing.rs:152-463, 663, 761</code>, <code>crates/engine/src/history.rs</code>, <code>crates/engine/src/edit/run.rs:347-415</code> (clock and <code>/NM</code> through the stamp source), <code>crates/engine/src/session/save.rs:22</code>.</p>
+<p><b>Interfaces.</b> Produces, on <code>Session</code> (behind a <code>live</code> mode flag; nothing changes when off):</p>
+<pre>pub trait StampSource { fn now(&amp;self) -&gt; Stamp; fn annotation_name(&amp;mut self) -&gt; String; }
+pub fn set_stamp_source(&amp;mut self, id: DocId, source: Box&lt;dyn StampSource&gt;);
+pub fn run_for_live(&amp;mut self, id: DocId, edit: Edit) -&gt; Result&lt;ChangedObjects, EditError&gt;; // runs on a copy, returns before/after per ObjRef, does not commit
+pub fn apply_objects(&amp;mut self, id: DocId, set: Vec&lt;(ObjRef, Object)&gt;, remove: Vec&lt;ObjRef&gt;, scope: RefreshScope) -&gt; Result&lt;(), EditError&gt;;
+pub fn next_object_number(&amp;self, id: DocId) -&gt; u32;
+pub enum RefreshScope { Comment { page: usize }, Field, Page { page: usize }, Document }
+pub fn set_live_undo(&amp;mut self, id: DocId, on: bool); // on: snapshot undo stack off
+pub struct ChangedObjects { pub before: BTreeMap&lt;ObjRef, Option&lt;Arc&lt;Object&gt;&gt;&gt;, pub after: BTreeMap&lt;ObjRef, Option&lt;Arc&lt;Object&gt;&gt;&gt;, pub label: Label }</pre>
+<p>If listing changed objects needs a public overlay iterator that <code>craft-pdf</code>’s <code>Document</code> (craft-libs <code>pdf/src/cos/document/state.rs:318</code>) does not expose, stop and ask the owner before changing craft-libs (another repository); otherwise compare the two overlays from PdfCraft.</p>
+<ul class="band">
+<li>[ ] Write failing tests in <code>crates/engine/tests/live_hooks.rs</code>: <code>run_for_live_does_not_commit</code>; <code>run_for_live_reports_added_comment_and_annots</code> (adding a sticky note reports the new annotation and the page’s changed <code>/Annots</code>); <code>stamp_source_sets_m_and_nm</code> (no clock in <code>/M</code>, <code>/NM</code> from the source); <code>apply_objects_matches_running_the_edit</code> (objects from <code>run_for_live</code> applied to a second session give the same <code>Document</code> bytes); <code>live_undo_switch_stops_snapshots</code>; Review focus 5: <code>remote_comment_refreshes_one_page</code> (on <code>tests/fixtures</code>’ largest multi-page PDF, <code>apply_objects</code> with <code>RefreshScope::Comment</code> does not call the full refresh; assert through a refresh counter in debug builds).</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-engine --test live_hooks</code>; expect failures. Implement. Run again plus <code>cargo test -p pdfcraft-engine</code>; all pass.</li>
+<li>[ ] Commit: “Add live hooks to the engine”.</li>
+</ul>
+
+<h3>Task 7: Identities and object bodies</h3>
+<p><b>Files:</b> create <code>crates/live/Cargo.toml</code> (package <code>pdfcraft-live</code>), <code>src/lib.rs</code>, <code>src/ids.rs</code>, <code>src/body.rs</code>; add to the workspace.</p>
+<p><b>Interfaces.</b> Consumes Task 6. Produces:</p>
+<pre>pub struct IdTable;  // from_base(&amp;Document) -&gt; Self  (every object (0, number))
+                     // id_of(ObjRef) -&gt; Option&lt;LiveId&gt;; num_of(LiveId) -&gt; Option&lt;ObjRef&gt;
+                     // assign(LiveId, next_number: u32) -&gt; ObjRef   (numbers given at apply, in entry order)
+                     // to_session_data(&amp;self) -&gt; Vec&lt;u8&gt;; from_session_data(&amp;[u8]) -&gt; Result&lt;Self, IdError&gt;
+pub fn comment_name(document: &amp;str, id: LiveId) -&gt; String;      // "pc-&lt;document&gt;-&lt;participant&gt;-&lt;counter&gt;"
+pub const INLINE_STREAM_MAX: usize = 48 * 1024;
+pub fn encode(obj: &amp;Object, ids: &amp;IdTable) -&gt; Result&lt;Body, BodyError&gt;;  // refs as identities; stream data inline or Media{sha256,len}
+pub fn decode(body: &amp;Body, ids: &amp;IdTable, media: &amp;dyn MediaSource) -&gt; Result&lt;Object, BodyError&gt;;
+pub enum Body (serde, deny_unknown_fields) // shape is the implementer's; strict and canonical</pre>
+<ul class="band">
+<li>[ ] Write failing tests: <code>every_object_round_trips</code> (for each object of each PDF in PdfCraft’s test corpus, <code>decode(encode(o)) == o</code> and re-encoding gives the same JSON string); <code>refs_become_identities</code>; <code>large_stream_goes_to_media</code> (49 KiB stream encodes as a media reference, 48 KiB inline); <code>session_data_round_trips</code>; <code>comment_names_differ_per_person</code>; Review focus 3: <code>base_comments_without_or_with_duplicate_names</code> (a fixture with one nameless comment and two sharing <code>/NM</code>: three distinct identities).</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-live</code>; expect failures. Implement. Run again; pass.</li>
+<li>[ ] Commit: “Give PDF objects lasting identities and a canonical body”.</li>
+</ul>
+
+<h3>Task 8: Entries, diff, list merging and apply</h3>
+<p><b>Files:</b> create <code>src/entry.rs</code>, <code>src/diff.rs</code>, <code>src/lists.rs</code>, <code>src/apply.rs</code>, <code>src/routes.rs</code>, <code>src/editor.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 1, 6, 7. Produces:</p>
+<pre>pub const FORMAT: &amp;str = "pdfcraft/1";
+pub const MAX_ENTRY_BYTES: usize = 256 * 1024;
+pub enum Target { Comment(LiveId), Field(LiveId), Page(LiveId), Document }
+pub enum Entry { Objects(Change), Keep { targets: Vec&lt;Target&gt; }, Release { targets: Vec&lt;Target&gt; }, Step(Change), Derived(Change) }
+pub struct Change { pub action: u64, pub label: String, pub holds: Vec&lt;Target&gt;,
+                    pub set: Vec&lt;SetObject&gt;, pub add: Vec&lt;AddObject&gt;, pub remove: Vec&lt;RemoveObject&gt;, pub lists: Vec&lt;ListChange&gt; }
+pub fn parse(payload: &amp;str) -&gt; Result&lt;Entry, EntryError&gt;;  pub fn write(entry: &amp;Entry) -&gt; String;
+pub fn diff(changed: &amp;ChangedObjects, ids: &amp;mut IdTable, maker: &amp;mut IdMaker, versions: &amp;Versions) -&gt; Result&lt;Change, DiffError&gt;;
+pub enum Route { Shared(TargetKind), Step, Local, Refused }
+pub fn route(command_id: &amp;str) -&gt; Route;     // every id in crates/engine/src/catalog.rs listed; unlisted =&gt; Refused
+pub struct PdfLiveEditor;  // impl LiveEditor; Snapshot = (Document, IdTable, Versions, Holds, ListOrders)</pre>
+<p>List keys merged by <code>lists.rs</code> (D510): a page’s <code>/Annots</code>, the AcroForm <code>/Fields</code>, a field’s <code>/Kids</code>, the <code>/EmbeddedFiles</code> name tree; ordered with <code>collab_live::ids::OrderedIds</code>. Versions are the log position of the last change to each object (D509). One entry applies all or nothing. The author’s own entry goes through the same <code>apply</code> (D530).</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>entry_round_trips_and_refuses_unknown_keys</code>; <code>entry_over_256_kib_refused_at_send</code>; <code>two_comments_same_page_both_apply</code> (two editors, interleaved, same final bytes and both comments present); <code>stale_set_has_no_effect_and_keeps_text</code>; <code>all_or_nothing</code>; <code>object_numbers_match_on_every_editor</code> (three simulated editors, 50 random shared commands, identical <code>Document</code> serialisation); <code>own_entry_applied_like_others</code>; <code>unlisted_command_refused</code>; <code>certified_no_changes_opens_read_only</code> (D528); <code>dynamic_xfa_opens_read_only</code> (D529); Review focus 4: <code>every_shared_command_stays_in_its_target</code> (for each <code>Route::Shared</code> command run on a corpus file, every changed object belongs to its target kind or a merged list; anything else fails the test until rerouted to <code>Step</code> or <code>Refused</code>).</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-live</code>; expect failures. Implement. Run again; pass.</li>
+<li>[ ] Commit: “Send and apply changed PDF objects”.</li>
+</ul>
+
+<h3>Task 9: Holds, races and document steps</h3>
+<p><b>Files:</b> create <code>src/holds.rs</code>; modify <code>src/apply.rs</code>, <code>src/editor.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 1 and 8. Produces:</p>
+<pre>pub const RACE_WINDOW_MS: i64 = 2_000;  pub const STALE_MS: i64 = 30_000;
+pub const KEEP_EVERY_MS: i64 = 10_000;  pub const IDLE_RELEASE_MS: i64 = 10_000;
+pub struct Holder { pub participant: ParticipantNo, pub rank: u32, pub since: Seq, pub at_ms: i64, pub last_ms: i64 }
+pub enum Verdict { Free, Yours, RaceWon { loser: Holder }, Held { by: Holder } }
+impl Holds { pub fn judge(&amp;self, target: &amp;Target, sender: &amp;Sender, seen: Seq, at_ms: i64) -&gt; Verdict;
+             pub fn step_blocked_by(&amp;self, sender: &amp;Sender, at_ms: i64) -&gt; Vec&lt;Holder&gt;; }</pre>
+<p>Race (D512): a change to a held target is a race when <code>seen &lt; holder.since</code> and <code>at_ms - holder.at_ms &lt;= RACE_WINDOW_MS</code>; lower rank wins, equal rank first in log. A hold with no change or <code>keep</code> for <code>STALE_MS</code> of log time is free when the next entry is judged (D514). A step applies only when <code>step_blocked_by</code> is empty (D511); the sender retries every 10 s while waiting.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>first_change_takes_hold</code>; <code>held_target_refused_with_holder</code>; <code>race_lower_rank_wins</code> (rank 2 first in log, rank 1 within 2 s without having seen it ⇒ rank 1’s text on every editor, rank 2 gets <code>race_lost</code> with its text); <code>race_same_rank_first_wins</code>; <code>rejoined_person_keeps_rank</code> (rank stays 1 after a new participant number); Review focus 1: <code>stale_reconnect_is_not_a_race</code> (rank 1 with old <code>seen</code> arriving 60 s later is refused); <code>hold_goes_stale_after_30_s</code>; <code>release_frees_at_once</code>; <code>step_waits_for_holds</code>; Review focus 2: <code>comment_on_deleted_page_keeps_text</code>; <code>page_content_hold_leaves_comments_open</code>.</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-live holds</code>; expect failures. Implement. Run <code>cargo test -p pdfcraft-live</code>; pass.</li>
+<li>[ ] Commit: “Hold comments, fields and pages, and settle races by rank”.</li>
+</ul>
+
+<h3>Task 10: Checkpoints and agreement</h3>
+<p><b>Files:</b> create <code>src/checkpoint.rs</code>; modify <code>src/editor.rs</code>.</p>
+<p><b>Interfaces.</b> Consumes Tasks 7–9. Produces:</p>
+<pre>pub struct CheckpointOut { pub bytes: Vec&lt;u8&gt;, pub session_data: Vec&lt;u8&gt;, pub sha256: [u8; 32], pub session_sha256: [u8; 32] }
+pub fn write_checkpoint(base: &amp;[u8], state: &amp;LiveState, at: Seq, stamp: Stamp, full: bool) -&gt; Result&lt;CheckpointOut, CheckpointError&gt;;
+pub fn fingerprint(state: &amp;LiveState) -&gt; [u8; 32];   // SHA-256 over (identity, version, canonical body) of changed objects, identity order
+pub const MAX_SESSION_DATA: usize = 8 * 1024 * 1024;</pre>
+<p>One incremental update appended to the room’s base (D518); full rewrite when the log since the base holds a redaction or the ticket asks to compact. <code>/ModDate</code>, <code>/M</code> from log stamps; second <code>/ID</code> string from the base’s SHA-256 and <code>at</code>; trailer rebuilt; no clock and no randomness anywhere.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>checkpoints_are_byte_identical</code> (two editors, 200 mixed changes including a 100 KiB picture, same <code>sha256</code> and <code>session_sha256</code>); <code>checkpoint_reopens_with_every_change</code>; <code>checkpoint_keeps_signature_valid</code> (signed fixture; PdfCraft’s signature check still passes for the signed range); <code>redaction_checkpoint_removes_text</code> (search the raw bytes, decompressed, for the redacted string: absent); <code>session_data_under_8_mib_for_corpus</code>; <code>fingerprint_matches_across_editors</code>.</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-live checkpoint</code>; expect failures. Implement. Run <code>cargo test -p pdfcraft-live</code>; pass.</li>
+<li>[ ] Commit: “Write byte-identical live checkpoints”.</li>
+</ul>
+
+<h3>Task 11: Personal undo, form calculations and media</h3>
+<p><b>Files:</b> create <code>src/undo.rs</code>, <code>src/calc.rs</code>, <code>src/media.rs</code>; modify <code>src/editor.rs</code>.</p>
+<p><b>Interfaces.</b> Produces: <code>PersonalHistory</code> (<code>MAX_ACTIONS = 100</code>, <code>MAX_BYTES = 128 * 1024 * 1024</code>) with <code>undo(&amp;mut self, state: &amp;LiveState) -&gt; Option&lt;(Change, UndoReport)&gt;</code> and <code>redo</code>, where <code>UndoReport { restored: usize, left: usize }</code>; <code>calc::should_recalculate(me: ParticipantNo, people: &amp;[PagePerson], ranks: &amp;Ranks) -&gt; bool</code> (lowest rank among connected people who may edit); <code>media::MediaStore</code> with <code>needed(&amp;Change) -&gt; Vec&lt;[u8;32]&gt;</code>, <code>have(&amp;[u8;32]) -&gt; bool</code>, a placeholder draw for missing images and a “loading” tint for missing page content.</p>
+<ul class="band">
+<li>[ ] Write failing tests: <code>undo_restores_own_change</code>; <code>undo_leaves_what_others_changed</code> (report <code>left == 1</code>); <code>undo_never_touches_others_hold</code>; <code>undo_step_refused_if_any_object_changed</code>; <code>history_capped_at_100</code>; <code>calculated_total_catches_up</code> (two editors fill two fields at once; after the recalculating editor’s derived entry both show the right total); <code>only_lowest_editing_rank_recalculates</code>; <code>checkpoint_fails_without_media</code>; <code>attachment_over_32_mib_refused_with_text</code>.</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-live</code>; expect failures. Implement. Run again; pass.</li>
+<li>[ ] Commit: “Add personal undo, form recalculation and live media”.</li>
+</ul>
+
+<h3>Task 12: The editor on screen</h3>
+<p><b>Files:</b> create <code>apps/pdfcraft-web/src/live.rs</code>, <code>crates/ui-egui/src/live/mod.rs</code>, <code>presence.rs</code>, <code>holds_view.rs</code>; modify <code>apps/pdfcraft-web/src/main.rs:187-289</code>, <code>crates/ui-egui/src/app.rs</code> (command dispatch goes through <code>route</code> in live mode).</p>
+<p><b>Interfaces.</b> Consumes Tasks 3, 8–11. <code>PdfSeatAdapter: live_seat::SeatAdapter</code> with prefix <code>pdfcraft</code> and format <code>pdfcraft/1</code>; <code>SessionNotes</code> implements <code>CrashNotes</code> on <code>sessionStorage</code>; listens only to a same-origin parent. Presence JSON <code>{page, selected, tool}</code> at most 1,024 bytes, sent at most 10 per second. Held targets drawn as a coloured outline with initials; page-content holds as a coloured thumbnail edge and thin page frame; others’ positions as dots on thumbnails. Comment and field text sent at most every 500 ms while typing (D515). In live mode <code>pdfcraft:open</code> is ignored and <code>pdfcraft:save</code> never posted.</p>
+<ul class="band">
+<li>[ ] Write failing tests (<code>crates/ui-egui/tests/live_ui.rs</code>, headless egui as the crate’s other UI tests do): <code>refused_command_shows_not_available</code>; <code>held_comment_shows_holder</code>; <code>typing_sends_at_most_every_500_ms</code>; <code>presence_under_1024_bytes</code>; <code>live_mode_ignores_open_and_never_saves</code> (pdfcraft-web unit test).</li>
+<li>[ ] Run <code>cargo test -p pdfcraft-ui-egui --test live_ui</code> and <code>cargo test -p pdfcraft-web</code>; expect failures. Implement. Run again; pass. Build the wasm app the way <code>xtask</code> does for <code>editors.toml</code>, output on J:.</li>
+<li>[ ] Commit: “Show co-authors, holds and notices in PdfCraft”.</li>
+</ul>
+
+<h3>Task 13: Pin, enable and check in two browsers</h3>
+<p><b>Owner go-ahead needed</b> before pushing ShareCraft’s <code>pdfcraft-coauthoring</code> and PdfCraft’s <code>live-coauthoring</code>, which the git pins require. Until then, run the checks below on the local build with the uncommitted <code>[patch]</code>.</p>
+<p><b>Files:</b> <code>editors.toml</code> <code>[pdfcraft]</code> (<code>live_format = "pdfcraft/1"</code>, new commit); PdfCraft <code>Cargo.toml</code> (real ShareCraft rev); the local <code>.env</code> gains <code>pdfcraft</code> in <code>SHARECRAFT_LIVE_EDITORS</code> (edit without printing the file).</p>
+<ul class="band">
+<li>[ ] Build and install the editor with ShareCraft’s editor build (<code>xtask/src/editors.rs</code>; target on J:); start ShareCraft locally as the project’s run notes say.</li>
+<li>[ ] Run every check in the design’s section 10 in two browser profiles (the built-in browser plus a second tab signed in as another test user); record each result in a banded table in <code>plans/2026-12-23-pdfcraft-coauthoring-checks.html</code>.</li>
+<li>[ ] Run <code>cargo test --workspace</code> in both repositories and <code>node --test web/</code>; all pass.</li>
+<li>[ ] Commit: “Enable live co-authoring for PdfCraft and record the browser checks”.</li>
+</ul>
+
+<h2>Order and parallel work</h2>
+<p>Tasks 1 → 2 and 1 → 3 are ShareCraft and can run in either order after 1; Task 4 waits on WordCraft’s endpoint; Task 5 is independent. Tasks 6 → 7 → 8 → 9 → 10 → 11 → 12 are PdfCraft and in order; 6 and 7 can start once Task 1 is done. Task 13 needs all.</p>
+
+<h2>Self-review</h2>
+<div class="scroll"><table>
+<thead><tr><th>Design part</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td>D500, D508, D514 (holds and their ending)</td><td>9, 12</td></tr>
+<tr><td>D501, D502, D512, D513, D531 (rank and races)</td><td>1, 2, 9</td></tr>
+<tr><td>D503, D506, D507, D509, D510, D525, D530 (objects, identities, entries)</td><td>7, 8</td></tr>
+<tr><td>D504, D522, D535 (shared seat)</td><td>3, 12</td></tr>
+<tr><td>D511 (document steps)</td><td>9</td></tr>
+<tr><td>D515 (typing)</td><td>12</td></tr>
+<tr><td>D516 (form calculations)</td><td>11</td></tr>
+<tr><td>D517 (undo)</td><td>6, 11</td></tr>
+<tr><td>D518, D519, D533 (checkpoints, agreement, redaction)</td><td>10</td></tr>
+<tr><td>D520, D532 (live media)</td><td>4, 11</td></tr>
+<tr><td>D521 (presence)</td><td>12</td></tr>
+<tr><td>D523, D534 (engine hooks, scoped refresh)</td><td>6</td></tr>
+<tr><td>D524 (routes)</td><td>8, 12</td></tr>
+<tr><td>D527 (password PDFs in file sessions)</td><td>2</td></tr>
+<tr><td>D528, D529 (signed, certified, XFA)</td><td>8 (routes: certified no-changes and dynamic XFA open read-only), 10 (signature test)</td></tr>
+<tr><td>Server gates and page side (design sections 4–5)</td><td>2, 5, 13</td></tr>
+</tbody></table></div>
+</main>
+</body>
+</html>
