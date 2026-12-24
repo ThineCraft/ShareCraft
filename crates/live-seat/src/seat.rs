@@ -40,7 +40,12 @@ pub enum BaseKind<'a> {
     File { bytes: &'a [u8] },
     /// A durable checkpoint with its identity data, loaded under its stamp. With `compact`, the
     /// identities it recorded as deleted are forgotten as it loads.
-    Checkpoint { bytes: &'a [u8], session_data: &'a [u8], stamp: Stamp, compact: bool },
+    Checkpoint {
+        bytes: &'a [u8],
+        session_data: &'a [u8],
+        stamp: Stamp,
+        compact: bool,
+    },
 }
 
 /// The exact agreed state at a log position, for a checkpoint or a fingerprint.
@@ -93,11 +98,19 @@ pub trait SeatAdapter {
     /// A new editor at `base`. Work is done in a new editor, so a base that cannot be opened
     /// leaves the current one as it was.
     fn load_base(&mut self, base: BaseKind<'_>) -> Result<Self::Editor, String>;
-    /// A checkpoint of the agreed `state`.
-    fn checkpoint(&self, state: Agreed<'_, Self::Editor>) -> Result<Checkpoint, String>;
-    /// The entered digest of the agreed `state`, reported every [`AGREEMENT_EVERY`] entries.
-    fn entered(&self, state: Agreed<'_, Self::Editor>) -> Option<[u8; 32]> {
-        self.checkpoint(state).ok().map(|checkpoint| checkpoint.entered)
+    /// A checkpoint of the agreed `state` at log position `at`.
+    fn checkpoint(&self, state: Agreed<'_, Self::Editor>, at: Seq) -> Result<Checkpoint, String>;
+    /// The entered digest of the agreed `state` at `at`, reported every [`AGREEMENT_EVERY`]
+    /// entries.
+    fn entered(&self, state: Agreed<'_, Self::Editor>, at: Seq) -> Option<[u8; 32]> {
+        self.checkpoint(state, at)
+            .ok()
+            .map(|checkpoint| checkpoint.entered)
+    }
+    /// The room gave this client its participant number `participant` (again after every step,
+    /// and a new one after a return): the editor makes its new identities under it.
+    fn placed(&mut self, editor: &mut Self::Editor, participant: u32) {
+        let _ = (editor, participant);
     }
     /// Where the person is now, as an opaque note for the others; `None` sends nothing.
     fn presence(&self, editor: &Self::Editor) -> Option<String> {
@@ -197,7 +210,10 @@ pub struct Refused {
 
 impl Refused {
     fn alone(error: SeatError) -> Self {
-        Self { error, out: Vec::new() }
+        Self {
+            error,
+            out: Vec::new(),
+        }
     }
 }
 
@@ -243,7 +259,11 @@ impl<A: SeatAdapter> LiveSeat<A> {
             compact_base: false,
             people: Vec::new(),
             crashed_at: None,
-            last_state: Some(LiveEditorMsg::State { phase: "idle", waiting: 0, can_edit: false }),
+            last_state: Some(LiveEditorMsg::State {
+                phase: "idle",
+                waiting: 0,
+                can_edit: false,
+            }),
             finished: None,
             room_can_edit: BTreeMap::new(),
             presence: BTreeMap::new(),
@@ -269,6 +289,13 @@ impl<A: SeatAdapter> LiveSeat<A> {
         self.live.as_mut().map(|live| &mut live.editor.editor)
     }
 
+    /// The adapter and the shown editor together, for the screen to settle what only the
+    /// adapter knows about the editor.
+    pub fn adapter_and_editor(&mut self) -> Option<(&mut A, &mut A::Editor)> {
+        let live = self.live.as_mut()?;
+        Some((&mut self.adapter, &mut live.editor.editor))
+    }
+
     /// Whether a live session runs.
     pub fn is_active(&self) -> bool {
         self.live.is_some()
@@ -286,12 +313,18 @@ impl<A: SeatAdapter> LiveSeat<A> {
 
     /// Whether the person may make shared changes: the page and the room both allow it.
     pub fn may_edit(&self) -> bool {
-        self.page_may_edit && self.live.as_ref().is_some_and(|live| live.client.can_edit())
+        self.page_may_edit
+            && self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.client.can_edit())
     }
 
     /// Whether the connection is not in its live phase (dropped, reconnecting, catching up).
     pub fn offline(&self) -> bool {
-        self.live.as_ref().is_some_and(|live| live.client.phase() != Phase::Live)
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.client.phase() != Phase::Live)
     }
 
     /// Where the client is in its session; `None` while no session runs.
@@ -318,14 +351,20 @@ impl<A: SeatAdapter> LiveSeat<A> {
         prepare: impl FnOnce(&mut A::Editor, &mut IdMaker<'_>) -> Result<(String, Mode), String>,
     ) -> Result<Vec<LiveEditorMsg>, Refused> {
         let may_edit = self.page_may_edit;
-        let live = self.live.as_mut().ok_or(Refused::alone(SeatError::NotLive))?;
+        let live = self
+            .live
+            .as_mut()
+            .ok_or(Refused::alone(SeatError::NotLive))?;
         if !may_edit || (live.client.phase() == Phase::Live && !live.client.can_edit()) {
             return Err(Refused::alone(SeatError::Local(LocalError::ReadOnly)));
         }
         let client = &mut live.client;
         let prepared = prepare(&mut live.editor.editor, &mut |count| client.new_ids(count));
         let result = match prepared {
-            Ok((payload, mode)) => live.client.local(&mut live.editor, payload, mode, now_ms).map_err(SeatError::Local),
+            Ok((payload, mode)) => live
+                .client
+                .local(&mut live.editor, payload, mode, now_ms)
+                .map_err(SeatError::Local),
             Err(text) => Err(SeatError::Editor(text)),
         };
         let mut out = Vec::new();
@@ -350,7 +389,11 @@ impl<A: SeatAdapter> LiveSeat<A> {
         let mut out = Vec::new();
         let tick = matches!(message, LivePageMsg::Tick);
         match message {
-            LivePageMsg::Start { document, format, can_edit } => self.start(&document, &format, can_edit, &mut out),
+            LivePageMsg::Start {
+                document,
+                format,
+                can_edit,
+            } => self.start(&document, &format, can_edit, &mut out),
             LivePageMsg::People(people) => self.people = people,
             LivePageMsg::Stop => self.stop(&mut out),
             other => self.handle_live(other, now_ms, &mut out),
@@ -367,14 +410,22 @@ impl<A: SeatAdapter> LiveSeat<A> {
     fn handle_live(&mut self, message: LivePageMsg, now_ms: u64, out: &mut Vec<LiveEditorMsg>) {
         let Some(live) = self.live.as_mut() else {
             if !matches!(message, LivePageMsg::Tick) {
-                log::info!("live: {} before the session started; ignored", message.name());
+                log::info!(
+                    "live: {} before the session started; ignored",
+                    message.name()
+                );
             }
             return;
         };
         match message {
             LivePageMsg::Open => {
                 live.forget_presence();
-                out.extend(live.client.connected(now_ms).into_iter().map(LiveEditorMsg::Send));
+                out.extend(
+                    live.client
+                        .connected(now_ms)
+                        .into_iter()
+                        .map(LiveEditorMsg::Send),
+                );
             }
             LivePageMsg::Closed => {
                 live.forget_presence();
@@ -385,11 +436,20 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 self.after(result.map_err(SeatError::Client), out);
             }
             LivePageMsg::Base(base) => self.load_base(base, now_ms, out),
-            LivePageMsg::Tick | LivePageMsg::Start { .. } | LivePageMsg::People(_) | LivePageMsg::Stop => {}
+            LivePageMsg::Tick
+            | LivePageMsg::Start { .. }
+            | LivePageMsg::People(_)
+            | LivePageMsg::Stop => {}
         }
     }
 
-    fn start(&mut self, document: &str, format: &str, can_edit: bool, out: &mut Vec<LiveEditorMsg>) {
+    fn start(
+        &mut self,
+        document: &str,
+        format: &str,
+        can_edit: bool,
+        out: &mut Vec<LiveEditorMsg>,
+    ) {
         if self.live.is_some() {
             log::warn!("live: a second start while a session runs; ignored");
             return;
@@ -400,7 +460,10 @@ impl<A: SeatAdapter> LiveSeat<A> {
             return;
         }
         let key = crash_note_key(self.adapter.prefix(), document);
-        self.crashed_at = self.notes.read(&key).and_then(|note| note.trim().parse::<u64>().ok());
+        self.crashed_at = self
+            .notes
+            .read(&key)
+            .and_then(|note| note.trim().parse::<u64>().ok());
         let editor = match self.adapter.load_base(BaseKind::Empty) {
             Ok(editor) => editor,
             Err(_) => {
@@ -409,7 +472,10 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 return;
             }
         };
-        let config = LiveConfig { format: self.adapter.format().to_string(), crashed_at: self.crashed_at.map(Seq) };
+        let config = LiveConfig {
+            format: self.adapter.format().to_string(),
+            crashed_at: self.crashed_at.map(Seq),
+        };
         let mut client = LiveClient::new(config).with_live_capabilities(true, self.adapter.build());
         if let Some(engine) = self.adapter.engine() {
             client = client.with_engine(engine);
@@ -463,11 +529,20 @@ impl<A: SeatAdapter> LiveSeat<A> {
 
     /// Runs `f` with `session` (the shown session, lent to the screen) moved into the seat and
     /// back: a move, never a copy.
-    pub fn with_session<T>(&mut self, session: &mut A::Session, f: impl FnOnce(&mut Self) -> T) -> T {
+    pub fn with_session<T>(
+        &mut self,
+        session: &mut A::Session,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         self.swap_session(session);
         let result = f(self);
         self.swap_session(session);
         result
+    }
+
+    /// Everyone the page named, with their colour and initials, for an editor to name holders.
+    pub fn people(&self) -> &[PagePerson] {
+        &self.people
     }
 
     /// Other people's places: those with a presence note, connected, named by the page.
@@ -478,7 +553,11 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 let note = self.presence.get(&person.participant)?;
                 Some(Other {
                     person: person.clone(),
-                    can_edit: self.room_can_edit.get(&person.participant).copied().unwrap_or(true),
+                    can_edit: self
+                        .room_can_edit
+                        .get(&person.participant)
+                        .copied()
+                        .unwrap_or(true),
                     note: note.clone(),
                 })
             })
@@ -487,7 +566,10 @@ impl<A: SeatAdapter> LiveSeat<A> {
 
     fn load_base(&mut self, base: PageBase, now_ms: u64, out: &mut Vec<LiveEditorMsg>) {
         if self.expected_base.as_ref() != Some(&(base.revision.clone(), base.at)) {
-            log::warn!("live: a base for position {} that was not asked for; ignored", base.at);
+            log::warn!(
+                "live: a base for position {} that was not asked for; ignored",
+                base.at
+            );
             return;
         }
         // No revision is the empty document, whatever bytes come with it, so a page fault
@@ -495,24 +577,33 @@ impl<A: SeatAdapter> LiveSeat<A> {
         let kind = match (&base.revision, &base.session_data, base.stamp) {
             (None, _, _) => {
                 if !base.bytes.is_empty() || base.session_data.is_some() {
-                    log::warn!("live: a base with no revision carried content; the empty document is used");
+                    log::warn!(
+                        "live: a base with no revision carried content; the empty document is used"
+                    );
                 }
                 BaseKind::Empty
             }
-            (Some(_), Some(session_data), Some((at_ms, seed))) if !session_data.is_empty() => BaseKind::Checkpoint {
-                bytes: &base.bytes,
-                session_data,
-                stamp: Stamp { at_ms, seed },
-                compact: self.compact_base,
-            },
+            (Some(_), Some(session_data), Some((at_ms, seed))) if !session_data.is_empty() => {
+                BaseKind::Checkpoint {
+                    bytes: &base.bytes,
+                    session_data,
+                    stamp: Stamp { at_ms, seed },
+                    compact: self.compact_base,
+                }
+            }
             (Some(_), _, _) => BaseKind::File { bytes: &base.bytes },
         };
         let loaded = self.adapter.load_base(kind);
-        let Some(live) = self.live.as_mut() else { return };
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
         match loaded {
             Ok(editor) => live.editor.editor = editor,
             Err(_) => {
-                log::warn!("live: the base for position {} could not be opened", base.at);
+                log::warn!(
+                    "live: the base for position {} could not be opened",
+                    base.at
+                );
                 out.push(LiveEditorMsg::Reset { kind: "base" });
                 return;
             }
@@ -534,17 +625,30 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 return;
             }
         };
-        let Some(live) = self.live.as_mut() else { return };
-        self.adapter.after(&mut live.editor.editor, &step, &mut live.notices);
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if let Some(participant) = live.client.participant() {
+            self.adapter.placed(&mut live.editor.editor, participant.0);
+        }
+        self.adapter
+            .after(&mut live.editor.editor, &step, &mut live.notices);
         report_agreement(&self.adapter, live, &mut step);
         out.extend(step.send.iter().cloned().map(LiveEditorMsg::Send));
         let mut returned: Option<usize> = None;
         for event in &step.events {
             match event {
-                Event::LoadBase { revision, at, compact } => {
+                Event::LoadBase {
+                    revision,
+                    at,
+                    compact,
+                } => {
                     self.expected_base = Some((revision.clone(), at.0));
                     self.compact_base = *compact;
-                    out.push(LiveEditorMsg::Load { revision: revision.clone(), at: at.0 });
+                    out.push(LiveEditorMsg::Load {
+                        revision: revision.clone(),
+                        at: at.0,
+                    });
                 }
                 Event::CheckpointRequested { .. } | Event::VerifyRequested { .. } => {
                     if let Some(answer) = answer_ticket(&self.adapter, live, event) {
@@ -554,13 +658,20 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 Event::ArchiveReturn { .. } => {
                     // The room keeps the person's old copy below the current file: it carries
                     // no identity data, so it is never loaded as a base.
-                    live.archived = self.adapter.checkpoint(Agreed::Editor(&live.editor.editor)).ok().map(|copy| Checkpoint {
-                        session_data: Vec::new(),
-                        ..copy
-                    });
+                    let at = live.client.agreed_seq();
+                    live.archived = self
+                        .adapter
+                        .checkpoint(Agreed::Editor(&live.editor.editor), at)
+                        .ok()
+                        .map(|copy| Checkpoint {
+                            session_data: Vec::new(),
+                            ..copy
+                        });
                     live.notices.push(json!({ "kind": "archived_return" }));
                 }
-                Event::Applied { own: true, effect, .. } => {
+                Event::Applied {
+                    own: true, effect, ..
+                } => {
                     if let Some(count) = returned.as_mut()
                         && matches!(effect, collab_live::client::Effect::NoEffect { .. })
                     {
@@ -568,15 +679,20 @@ impl<A: SeatAdapter> LiveSeat<A> {
                     }
                 }
                 Event::Refused { reason, .. } => live.notices.push(refused_notice(*reason)),
-                Event::DroppedPending { count } if *count > 0 => live.notices.push(refused_notice(RefusedReason::ReadOnly)),
+                Event::DroppedPending { count } if *count > 0 => {
+                    live.notices.push(refused_notice(RefusedReason::ReadOnly))
+                }
                 Event::Returned { .. } => {
                     returned = Some(0);
                     live.forget_presence();
                 }
-                Event::AccessChanged { can_edit } => live.notices.push(json!({ "kind": "read_only", "read_only": !can_edit })),
+                Event::AccessChanged { can_edit } => live
+                    .notices
+                    .push(json!({ "kind": "read_only", "read_only": !can_edit })),
                 Event::ChangesPaused { entries, bytes } => {
                     if !std::mem::replace(&mut live.paused_told, true) {
-                        live.notices.push(json!({ "kind": "paused", "entries": entries, "bytes": bytes }));
+                        live.notices
+                            .push(json!({ "kind": "paused", "entries": entries, "bytes": bytes }));
                     }
                 }
                 Event::ChangesResumed => {
@@ -587,27 +703,44 @@ impl<A: SeatAdapter> LiveSeat<A> {
                 Event::CannotOpen { .. } => live.notices.push(json!({ "kind": "cannot_open" })),
                 Event::Incompatible { .. } => live.notices.push(json!({ "kind": "incompatible" })),
                 Event::BuildRefused => live.notices.push(json!({ "kind": "build_refused" })),
-                Event::EngineMismatch { .. } => live.notices.push(json!({ "kind": "engine_mismatch" })),
+                Event::EngineMismatch { .. } => {
+                    live.notices.push(json!({ "kind": "engine_mismatch" }))
+                }
                 Event::Removed { .. } => live.notices.push(json!({ "kind": "removed" })),
                 Event::Returning { participant } => {
-                    live.notices.push(json!({ "kind": "others_returning", "participant": participant.0 }));
+                    live.notices
+                        .push(json!({ "kind": "others_returning", "participant": participant.0 }));
                 }
                 Event::Expired => out.push(LiveEditorMsg::Reset { kind: "expired" }),
                 // The room cannot take this join now: the client is offline with its waiting
                 // work kept; the page waits and joins again.
-                Event::Unavailable { .. } => out.push(LiveEditorMsg::Reset { kind: "unavailable" }),
+                Event::Unavailable { .. } => out.push(LiveEditorMsg::Reset {
+                    kind: "unavailable",
+                }),
                 Event::People(people) => {
-                    self.room_can_edit = people.iter().map(|person| (person.participant.0, person.can_edit)).collect();
+                    self.room_can_edit = people
+                        .iter()
+                        .map(|person| (person.participant.0, person.can_edit))
+                        .collect();
                     // A person whose connection dropped is shown nowhere at once.
-                    let connected: Vec<u32> =
-                        people.iter().filter(|person| person.connected).map(|person| person.participant.0).collect();
-                    self.presence.retain(|participant, _| connected.contains(participant));
+                    let connected: Vec<u32> = people
+                        .iter()
+                        .filter(|person| person.connected)
+                        .map(|person| person.participant.0)
+                        .collect();
+                    self.presence
+                        .retain(|participant, _| connected.contains(participant));
                 }
-                Event::Presence { participant, payload } => match payload {
+                Event::Presence {
+                    participant,
+                    payload,
+                } => match payload {
                     // Bounded: a room holds at most MAX_PEOPLE people, so a flood of notes for
                     // other participant numbers cannot grow the map.
                     Some(note) => {
-                        if self.presence.len() < MAX_PEOPLE || self.presence.contains_key(&participant.0) {
+                        if self.presence.len() < MAX_PEOPLE
+                            || self.presence.contains_key(&participant.0)
+                        {
                             self.presence.insert(participant.0, note.clone());
                         }
                     }
@@ -619,15 +752,23 @@ impl<A: SeatAdapter> LiveSeat<A> {
             }
         }
         if let Some(not_applied) = returned {
-            live.notices.push(json!({ "kind": "returned", "not_applied": not_applied }));
+            live.notices
+                .push(json!({ "kind": "returned", "not_applied": not_applied }));
         }
     }
 
     /// Frames waiting in the client (heartbeats, unsent changes, presence) and notices for the
     /// page.
     fn flush(&mut self, now_ms: u64, out: &mut Vec<LiveEditorMsg>) {
-        let Some(live) = self.live.as_mut() else { return };
-        out.extend(live.client.tick(now_ms).into_iter().map(LiveEditorMsg::Send));
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        out.extend(
+            live.client
+                .tick(now_ms)
+                .into_iter()
+                .map(LiveEditorMsg::Send),
+        );
         if let Some(frame) = presence_frame(&self.adapter, live, now_ms) {
             out.push(LiveEditorMsg::Send(frame));
         }
@@ -636,7 +777,11 @@ impl<A: SeatAdapter> LiveSeat<A> {
 
     fn state(&self) -> LiveEditorMsg {
         match &self.live {
-            None => LiveEditorMsg::State { phase: "idle", waiting: 0, can_edit: false },
+            None => LiveEditorMsg::State {
+                phase: "idle",
+                waiting: 0,
+                can_edit: false,
+            },
             Some(live) => LiveEditorMsg::State {
                 phase: phase_name(live.client.phase()),
                 waiting: live.client.pending(),
@@ -659,12 +804,20 @@ fn agreed<'a, E: LiveEditor>(live: &'a Live<E>, at: Seq) -> Result<Agreed<'a, E>
 /// disagrees. Only an editing, live client reports, and only exactly at that position.
 fn report_agreement<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, step: &mut Step) {
     let at = live.client.agreed_seq();
-    let reached = step.events.iter().any(|event| matches!(event, Event::Applied { seq, .. } if *seq == at));
-    if !reached || at.0 == 0 || !at.0.is_multiple_of(AGREEMENT_EVERY) || !live.client.can_edit() || live.client.phase() != Phase::Live {
+    let reached = step
+        .events
+        .iter()
+        .any(|event| matches!(event, Event::Applied { seq, .. } if *seq == at));
+    if !reached
+        || at.0 == 0
+        || !at.0.is_multiple_of(AGREEMENT_EVERY)
+        || !live.client.can_edit()
+        || live.client.phase() != Phase::Live
+    {
         return;
     }
     let Ok(state) = agreed(live, at) else { return };
-    if let Some(entered) = adapter.entered(state)
+    if let Some(entered) = adapter.entered(state, at)
         && let Ok(frame) = live.client.fingerprint(at, entered)
     {
         step.send.push(frame);
@@ -673,10 +826,18 @@ fn report_agreement<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, step: &
 
 /// Answers a checkpoint or verify ticket from the exact agreed state at its position. A failure
 /// is answered with the `checkpoint_failed` frame only.
-fn answer_ticket<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, event: &Event) -> Option<Vec<LiveEditorMsg>> {
+fn answer_ticket<A: SeatAdapter>(
+    adapter: &A,
+    live: &Live<A::Editor>,
+    event: &Event,
+) -> Option<Vec<LiveEditorMsg>> {
     let failed = |ticket| {
         log::warn!("live: a checkpoint ticket could not be honoured");
-        serde_json::to_string(&LiveClientMsg::CheckpointFailed { ticket }).ok().map(LiveEditorMsg::Send).into_iter().collect()
+        serde_json::to_string(&LiveClientMsg::CheckpointFailed { ticket })
+            .ok()
+            .map(LiveEditorMsg::Send)
+            .into_iter()
+            .collect()
     };
     let write = |ticket: String, at: Seq, base: Option<String>, checkpoint: Checkpoint| {
         vec![LiveEditorMsg::Checkpoint {
@@ -688,7 +849,13 @@ fn answer_ticket<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, event: &Ev
             session_data: checkpoint.session_data,
         }]
     };
-    if let Event::CheckpointRequested { ticket, at, base, major: Some(MajorReason::ReturningClientArchive) } = event {
+    if let Event::CheckpointRequested {
+        ticket,
+        at,
+        base,
+        major: Some(MajorReason::ReturningClientArchive),
+    } = event
+    {
         // The room keeps the person's old copy below the current file: answer with the copy
         // written when the return was archived, never the agreed state.
         return Some(match live.archived.clone() {
@@ -697,11 +864,16 @@ fn answer_ticket<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, event: &Ev
         });
     }
     let (ticket, at, writes, base) = match event {
-        Event::CheckpointRequested { ticket, at, base, .. } => (*ticket, *at, true, base.clone()),
+        Event::CheckpointRequested {
+            ticket, at, base, ..
+        } => (*ticket, *at, true, base.clone()),
         Event::VerifyRequested { ticket, at, base } => (*ticket, *at, false, base.clone()),
         _ => return None,
     };
-    let Some(checkpoint) = agreed(live, at).ok().and_then(|state| adapter.checkpoint(state).ok()) else {
+    let Some(checkpoint) = agreed(live, at)
+        .ok()
+        .and_then(|state| adapter.checkpoint(state, at).ok())
+    else {
         return Some(failed(ticket));
     };
     Some(if writes {
@@ -719,7 +891,11 @@ fn answer_ticket<A: SeatAdapter>(adapter: &A, live: &Live<A::Editor>, event: &Ev
 /// The frame carrying the person's presence note when it changed since the last one sent, at
 /// most one every [`MIN_PRESENCE_INTERVAL_MS`]. Presence is best effort: a note over the wire's
 /// limit is dropped quietly.
-fn presence_frame<A: SeatAdapter>(adapter: &A, live: &mut Live<A::Editor>, now_ms: u64) -> Option<String> {
+fn presence_frame<A: SeatAdapter>(
+    adapter: &A,
+    live: &mut Live<A::Editor>,
+    now_ms: u64,
+) -> Option<String> {
     // Before the client is live there is no place to show, and the editor may still be the
     // blank one from before the base.
     if live.client.phase() != Phase::Live {
@@ -730,7 +906,10 @@ fn presence_frame<A: SeatAdapter>(adapter: &A, live: &mut Live<A::Editor>, now_m
         return None;
     }
     // A clock that went back counts as the interval having passed, so presence never freezes.
-    if live.presence_sent_at.is_some_and(|sent| now_ms >= sent && now_ms - sent < MIN_PRESENCE_INTERVAL_MS) {
+    if live
+        .presence_sent_at
+        .is_some_and(|sent| now_ms >= sent && now_ms - sent < MIN_PRESENCE_INTERVAL_MS)
+    {
         return None;
     }
     live.presence_sent = Some(note.clone());
@@ -750,10 +929,12 @@ fn refused_notice(reason: RefusedReason) -> Json {
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
-    bytes.iter().fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
 }
 
 /// The kind of an error that makes the page reconnect; never its text.

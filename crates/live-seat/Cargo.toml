@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 collab-core = { path = "../collab-core" }
 collab-live = { path = "../collab-live" }
-log = "0.4.35"
+log = "0.4"
 protocol = { path = "../protocol" }
 serde_json = "1.0.154"
 
