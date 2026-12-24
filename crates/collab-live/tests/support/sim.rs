@@ -391,6 +391,7 @@ impl Sim {
             seen,
             payload,
             cancelled: false,
+            rank: None,
         };
         self.append(body);
     }

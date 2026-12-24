@@ -648,6 +648,10 @@ pub enum EntryBody {
         payload: String,
         /// Whether a later `Cancel` entry cancelled it.
         cancelled: bool,
+        /// The sender's rank: the participant number the same person first had in this
+        /// session. Missing from older servers; editors then use `participant`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<u32>,
     },
     /// Cancels the change at `cancels`, which editors reported they could not apply.
     Cancel {
@@ -669,6 +673,7 @@ impl std::fmt::Debug for EntryBody {
                 seen,
                 payload,
                 cancelled,
+                rank,
             } => f
                 .debug_struct("Change")
                 .field("participant", participant)
@@ -677,6 +682,7 @@ impl std::fmt::Debug for EntryBody {
                 .field("seen", seen)
                 .field("payload", &Redacted(payload.len()))
                 .field("cancelled", cancelled)
+                .field("rank", rank)
                 .finish(),
             EntryBody::Cancel { cancels, reports } => f
                 .debug_struct("Cancel")
@@ -790,6 +796,7 @@ mod tests {
                 seen: Seq(4),
                 payload: payload.to_owned(),
                 cancelled: false,
+                rank: None,
             },
         }
     }
@@ -1156,6 +1163,29 @@ mod tests {
             "{\"seq\":6,\"at_ms\":1,\"seed\":0,\"kind\":\"cancel\",\"cancels\":5,\"reports\":2}"
         );
         assert_eq!(serde_json::from_str::<LiveEntry>(&json).unwrap(), cancel);
+    }
+
+    #[test]
+    fn change_without_rank_parses() {
+        let json = "{\"seq\":5,\"at_ms\":1763290000000,\"seed\":42,\"kind\":\"change\",\
+             \"participant\":2,\"client\":\"00000000-0000-0000-0000-000000000001\",\
+             \"local\":7,\"seen\":4,\"payload\":\"x\",\"cancelled\":false}";
+        let entry = serde_json::from_str::<LiveEntry>(json).unwrap();
+        let EntryBody::Change { rank, .. } = entry.body else {
+            panic!("not a change");
+        };
+        assert_eq!(rank, None);
+    }
+
+    #[test]
+    fn change_with_rank_round_trips() {
+        let mut entry = change("x");
+        if let EntryBody::Change { rank, .. } = &mut entry.body {
+            *rank = Some(2);
+        }
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains("\"rank\":2"), "{json}");
+        assert_eq!(serde_json::from_str::<LiveEntry>(&json).unwrap(), entry);
     }
 
     #[test]

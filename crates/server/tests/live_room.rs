@@ -317,6 +317,7 @@ async fn log_survives_server_restart() {
                     seen,
                     payload,
                     cancelled,
+                    ..
                 },
                 LiveEntryRow::Change {
                     seq,

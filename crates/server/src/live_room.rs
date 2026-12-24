@@ -3755,6 +3755,7 @@ impl<S: LiveStore> LiveRoom<S> {
                 seen,
                 payload,
                 cancelled: false,
+                rank: None,
             },
         };
         self.head = seq;
@@ -4968,6 +4969,7 @@ fn wire_entry(row: LiveEntryRow) -> Result<LiveEntry, DbError> {
                     String::from_utf8(payload).map_err(DbError::new)?
                 },
                 cancelled: cancelled_by.is_some(),
+                rank: None,
             },
         }),
         LiveEntryRow::Cancel {

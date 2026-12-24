@@ -213,6 +213,8 @@ mod tests {
             own: false,
             stamp,
             payload,
+            rank: stamp.map(|_| 1),
+            seen: Seq(0),
         }
     }
 
