@@ -957,7 +957,7 @@ pub(crate) async fn preview_answer(
 }
 
 /// At most the first `limit` bytes of `stored`'s content.
-async fn read_start(
+pub(crate) async fn read_start(
     state: &AppState,
     revision: &RevisionId,
     content: &Content,

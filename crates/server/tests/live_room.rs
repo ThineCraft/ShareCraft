@@ -959,6 +959,48 @@ fn live_wordcraft_config(config: &mut server::Config) {
     .unwrap();
 }
 
+/// A password-protected Word document is edited one person at a time (the owner's ruling): its
+/// stored file is a compound file, not a zip, and it opens in the file session, where Save works.
+#[tokio::test]
+async fn a_password_protected_word_document_opens_its_file_session() {
+    let server = spawn_server_config(live_wordcraft_config).await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let mut locked = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    locked.resize(512, 0);
+    let mut session_of = Vec::new();
+    for (name, bytes) in [
+        ("locked.docx", locked),
+        ("open.docx", b"PK\x03\x04 a package".to_vec()),
+    ] {
+        let uploaded = server
+            .http(Some(&ann))
+            .post(server.url(&format!("/api/docs/upload?parent={}&name={name}", home.0)))
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status(), reqwest::StatusCode::CREATED, "{name}");
+        let id: serde_json::Value = uploaded.json().await.unwrap();
+        let answer: serde_json::Value = server
+            .http(Some(&ann))
+            .get(server.url(&format!("/api/docs/{}", id["id"].as_str().unwrap())))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["editor"], "wordcraft", "{answer}");
+        session_of.push(answer["session"].clone());
+    }
+    assert_eq!(
+        session_of,
+        ["file", "live"],
+        "only the password-protected one keeps its seat"
+    );
+}
+
 #[tokio::test]
 async fn wordcraft_document_opens_a_live_room() {
     const WORD: &str = "wordcraft/1";

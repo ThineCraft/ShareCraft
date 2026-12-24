@@ -160,6 +160,7 @@ function cleanNotice(notice) {
     case 'resumed':
     case 'archived_return':
     case 'cannot_open':
+    case 'encrypted':
     case 'incompatible':
     case 'build_refused':
     case 'engine_mismatch':
@@ -195,6 +196,12 @@ const STOPS = Object.freeze({
   cannot_open: {
     text: "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.",
     actions: ['download'],
+  },
+  // The editor found a password: such a document is edited one person at a time, in the page's
+  // file session with its Save. The server opens it there, so a reload asks it again.
+  encrypted: {
+    text: 'Password-protected documents are edited one person at a time. Reload to edit this one.',
+    actions: ['reload'],
   },
   not_answering: { text: "The editor isn't answering.", actions: ['reloadEditor'] },
 });
@@ -299,6 +306,7 @@ export function liveNotice(source, value, context = {}) {
     case 'read_only':
       return info('access', value.read_only ? 'You can now only view this document.' : 'You can edit this document again.');
     case 'cannot_open':
+    case 'encrypted':
     case 'incompatible':
     case 'build_refused':
     case 'engine_mismatch':
@@ -760,6 +768,13 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
         getMedia(message);
         break;
       case 'notice':
+        // The editor left the room for a password-protected document: the page stops for good,
+        // and the stop says how to edit it one person at a time.
+        if (message.notice.kind === 'encrypted') {
+          finish();
+          handlers.stopped?.('encrypted');
+          break;
+        }
         handlers.notice?.(message.notice);
         break;
       case 'state':

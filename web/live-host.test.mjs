@@ -383,6 +383,23 @@ test('an_engine_mismatch_stops_the_page_and_does_not_reconnect', () => {
   });
 });
 
+test('a_password_protected_document_stops_the_page_for_its_file_session', () => {
+  const notices = [];
+  const { page, socket, sockets, clock, seen } = live({ handlers: { notice: (notice) => notices.push(notice) } });
+  page.fromEditor({ type: 'gridcraft:live-notice', notice: { kind: 'encrypted' } });
+  assert.deepEqual(seen.stopped, ['encrypted'], 'the page leaves live mode for good');
+  assert.deepEqual(notices, [], 'not shown as a change that cannot be applied');
+  const sent = socket().sent.length;
+  page.fromEditor({ type: 'gridcraft:live-send', frame: '{"type":"heartbeat","seen":1}' });
+  assert.equal(socket().sent.length, sent, 'nothing more goes to the room');
+  clock.advance(600_000);
+  assert.equal(sockets.made.length, 1, 'no reconnect');
+  const stop = liveNotice('stop', 'encrypted', CTX);
+  assert.equal(stop.role, 'alert');
+  assert.match(stop.text, /one person at a time/);
+  assert.deepEqual(stop.actions, ['reload'], 'a reload opens it with its Save');
+});
+
 test('a_reset_closes_and_reconnects_after_back_off', () => {
   const { page, socket, sockets, clock, seen } = live();
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'desync' });
@@ -771,6 +788,8 @@ test('live_notice_wording_for_each_kind', () => {
     ['stop', 'incompatible', 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['stop', 'build_refused', "Editing together isn't available in the desktop app yet.", 'alert'],
     ['stop', 'cannot_open', "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
+    ['stop', 'encrypted', 'Password-protected documents are edited one person at a time. Reload to edit this one.', 'alert'],
+    ['editor', { kind: 'encrypted' }, 'Password-protected documents are edited one person at a time. Reload to edit this one.', 'alert'],
     ['stop', 'not_answering', "The editor isn't answering.", 'alert'],
   ];
   for (const [source, value, text, role] of rows) {

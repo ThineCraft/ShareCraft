@@ -135,7 +135,8 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
 
 /// [`room_kind_for`] for the document `doc`: a GitHub file stored with Git LFS (D177) never
 /// opens in a live room, whose checkpoints could not be saved, but in the file session with a
-/// read-only seat (see [`crate::api::nodes::seat_may_edit`]).
+/// read-only seat (see [`crate::api::nodes::seat_may_edit`]). A WordCraft document whose stored
+/// file is a compound file, as a password-protected one is, opens in the file session too.
 ///
 /// # Errors
 /// `503 unavailable` when the records cannot say.
@@ -154,7 +155,35 @@ pub(crate) async fn room_kind_of(
     {
         return Ok(RoomKind::File);
     }
+    // A password-protected Word document is edited one person at a time (the owner's ruling):
+    // its file session keeps Save working, where a live room could not open it.
+    if kind == RoomKind::Live
+        && editor == Editor::WordCraft
+        && stored_compound_file(state, doc).await?
+    {
+        return Ok(RoomKind::File);
+    }
     Ok(kind)
+}
+
+/// The first bytes of an OLE compound file.
+const COMPOUND_FILE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Whether the stored current version of `doc` is a compound file rather than a zip package.
+/// A Word document saved with a password is one, and so is a Word 97-2003 file; WordCraft's live
+/// room opens neither. Only the first eight bytes are read.
+async fn stored_compound_file(state: &AppState, doc: DocId) -> Result<bool, ApiError> {
+    let Some(stored) = crate::api::content::blocking(state, move |store| store.load(doc)).await?
+    else {
+        return Ok(false);
+    };
+    let start =
+        crate::api::content::read_start(state, &stored.revision, &stored.content, 8).await?;
+    Ok(is_compound_file(&start))
+}
+
+fn is_compound_file(start: &[u8]) -> bool {
+    start.starts_with(&COMPOUND_FILE_MAGIC)
 }
 
 /// The queue kind of `saves` when a live room of it stages its checkpoints for the queue
