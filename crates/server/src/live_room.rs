@@ -3728,7 +3728,9 @@ impl<S: LiveStore> LiveRoom<S> {
         let session = open.id;
         // The sender's rank: the first place the same person took in this session (D513).
         let rank = rank::rank_of(
-            open.places.iter().map(|(number, place)| (number.0, place.user)),
+            open.places
+                .iter()
+                .map(|(number, place)| (number.0, place.user)),
             user,
         )
         .unwrap_or(participant.0);

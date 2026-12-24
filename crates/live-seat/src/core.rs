@@ -25,7 +25,12 @@ impl<A: SeatAdapter> LiveCore<A> {
 
     /// With the live flag the host reads at Save.
     pub fn with_flag(seat: LiveSeat<A>, active: Rc<Cell<bool>>) -> Self {
-        Self { seat: RefCell::new(seat), queue: RefCell::default(), active, lent: Cell::new(false) }
+        Self {
+            seat: RefCell::new(seat),
+            queue: RefCell::default(),
+            active,
+            lent: Cell::new(false),
+        }
     }
 
     pub fn seat(&self) -> &RefCell<LiveSeat<A>> {
@@ -53,7 +58,9 @@ impl<A: SeatAdapter> LiveCore<A> {
         if self.lent.get() {
             return Vec::new();
         }
-        let Ok(mut seat) = self.seat.try_borrow_mut() else { return Vec::new() };
+        let Ok(mut seat) = self.seat.try_borrow_mut() else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         loop {
             let next = self.queue.borrow_mut().pop();
@@ -71,7 +78,9 @@ impl<A: SeatAdapter> LiveCore<A> {
         if self.lent.get() {
             return;
         }
-        let Ok(mut seat) = self.seat.try_borrow_mut() else { return };
+        let Ok(mut seat) = self.seat.try_borrow_mut() else {
+            return;
+        };
         if let Some(finished) = seat.take_finished() {
             *session = finished;
         }
@@ -85,7 +94,9 @@ impl<A: SeatAdapter> LiveCore<A> {
         if !self.lent.get() {
             return;
         }
-        let Ok(mut seat) = self.seat.try_borrow_mut() else { return };
+        let Ok(mut seat) = self.seat.try_borrow_mut() else {
+            return;
+        };
         seat.swap_session(session);
         self.lent.set(false);
     }
@@ -94,7 +105,12 @@ impl<A: SeatAdapter> LiveCore<A> {
     /// a hidden tab may skip drawing, so no lend may outlive the call it was made for, or the
     /// seat would stop applying frames and answering ticks. Returns what was handled before and
     /// after the call, with the call's own result.
-    pub fn during<T>(&self, session: &mut A::Session, now_ms: u64, call: impl FnOnce(&mut A::Session) -> T) -> (Vec<LiveEditorMsg>, T) {
+    pub fn during<T>(
+        &self,
+        session: &mut A::Session,
+        now_ms: u64,
+        call: impl FnOnce(&mut A::Session) -> T,
+    ) -> (Vec<LiveEditorMsg>, T) {
         let mut out = self.drain(now_ms);
         self.lend(session);
         let result = call(session);

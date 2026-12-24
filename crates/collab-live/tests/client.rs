@@ -3105,7 +3105,8 @@ impl LiveEditor for RankSeen {
 }
 
 fn ranked_entry(seq: u64, participant: u32, client: ClientId, seen: u64, rank: u32) -> String {
-    let mut frame: Value = serde_json::from_str(&entry(seq, participant, client, 1, seen, "x")).unwrap();
+    let mut frame: Value =
+        serde_json::from_str(&entry(seq, participant, client, 1, seen, "x")).unwrap();
     frame["entry"]["rank"] = json!(rank);
     frame.to_string()
 }
@@ -3114,7 +3115,9 @@ fn ranked_entry(seq: u64, participant: u32, client: ClientId, seen: u64, rank: u
 fn entry_view_carries_rank_and_seen() {
     let mut doc = RankSeen(Vec::new());
     let mut client = live(&mut doc, 4);
-    client.receive(&mut doc, &ranked_entry(1, 2, other(2), 0, 1), 10).unwrap();
+    client
+        .receive(&mut doc, &ranked_entry(1, 2, other(2), 0, 1), 10)
+        .unwrap();
     let mut second: Value = serde_json::from_str(&ranked_entry(2, 3, other(3), 1, 3)).unwrap();
     second["entry"]["local"] = json!(1);
     client.receive(&mut doc, &second.to_string(), 11).unwrap();
@@ -3125,7 +3128,9 @@ fn entry_view_carries_rank_and_seen() {
 fn pending_entry_has_no_rank() {
     let mut doc = RankSeen(Vec::new());
     let mut client = live(&mut doc, 1);
-    client.local(&mut doc, "mine".to_owned(), Mode::ShowAtOnce, 10).unwrap();
+    client
+        .local(&mut doc, "mine".to_owned(), Mode::ShowAtOnce, 10)
+        .unwrap();
     assert_eq!(doc.0, vec![(None, Seq(0))]);
 }
 
@@ -3133,6 +3138,8 @@ fn pending_entry_has_no_rank() {
 fn missing_rank_falls_back_to_participant() {
     let mut doc = RankSeen(Vec::new());
     let mut client = live(&mut doc, 4);
-    client.receive(&mut doc, &entry(1, 2, other(2), 1, 0, "x"), 10).unwrap();
+    client
+        .receive(&mut doc, &entry(1, 2, other(2), 1, 0, "x"), 10)
+        .unwrap();
     assert_eq!(doc.0, vec![(Some(2), Seq(0))]);
 }

@@ -40,7 +40,11 @@ impl PageQueue {
         let base = matches!(message, LivePageMsg::Base(_));
         let cost = cost(&message);
         let fits = self.items.len() < MAX_QUEUED
-            && if base { !self.has_base } else { self.bytes.saturating_add(cost) <= MAX_QUEUED_BYTES };
+            && if base {
+                !self.has_base
+            } else {
+                self.bytes.saturating_add(cost) <= MAX_QUEUED_BYTES
+            };
         if fits {
             self.has_base |= base;
             self.bytes = self.bytes.saturating_add(cost);
@@ -58,7 +62,12 @@ impl PageQueue {
     fn push_lifecycle(&mut self, message: LivePageMsg) {
         let socket = matches!(message, LivePageMsg::Open | LivePageMsg::Closed);
         self.overflowed = false;
-        if socket && matches!(self.items.back(), Some(LivePageMsg::Open | LivePageMsg::Closed)) {
+        if socket
+            && matches!(
+                self.items.back(),
+                Some(LivePageMsg::Open | LivePageMsg::Closed)
+            )
+        {
             self.items.pop_back();
         }
         if self.items.len() >= MAX_QUEUED {
@@ -101,7 +110,10 @@ impl PageQueue {
 }
 
 fn is_lifecycle(message: &LivePageMsg) -> bool {
-    matches!(message, LivePageMsg::Start { .. } | LivePageMsg::Open | LivePageMsg::Closed | LivePageMsg::Stop)
+    matches!(
+        message,
+        LivePageMsg::Start { .. } | LivePageMsg::Open | LivePageMsg::Closed | LivePageMsg::Stop
+    )
 }
 
 /// What a waiting message costs against [`MAX_QUEUED_BYTES`]; a base is bounded on its own.

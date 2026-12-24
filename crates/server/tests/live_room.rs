@@ -2447,7 +2447,9 @@ fn change_ranks(messages: &[LiveServerMsg]) -> Vec<(u32, Option<u32>)> {
         .iter()
         .filter_map(|message| match message {
             LiveServerMsg::Entry { entry } => match &entry.body {
-                EntryBody::Change { participant, rank, .. } => Some((participant.0, *rank)),
+                EntryBody::Change {
+                    participant, rank, ..
+                } => Some((participant.0, *rank)),
                 EntryBody::Cancel { .. } => None,
             },
             _ => None,
@@ -2484,7 +2486,9 @@ async fn stamped_and_replayed_entries_carry_rank() {
         .entries
         .iter()
         .filter_map(|row| match row {
-            LiveEntryRow::Change { participant, rank, .. } => Some((*participant, Some(*rank))),
+            LiveEntryRow::Change {
+                participant, rank, ..
+            } => Some((*participant, Some(*rank))),
             LiveEntryRow::Cancel { .. } => None,
         })
         .collect::<Vec<_>>();

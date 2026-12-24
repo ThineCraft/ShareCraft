@@ -48,6 +48,6 @@ pub use crate::messages::{
 };
 pub use crate::queue::{MAX_QUEUED, MAX_QUEUED_BYTES, Overloaded, PageQueue};
 pub use crate::seat::{
-    Agreed, BaseKind, Checkpoint, CrashNotes, IdMaker, LiveSeat, MIN_PRESENCE_INTERVAL_MS,
-    Other, Refused, SeatAdapter, SeatError, crash_note_key,
+    Agreed, BaseKind, Checkpoint, CrashNotes, IdMaker, LiveSeat, MIN_PRESENCE_INTERVAL_MS, Other,
+    Refused, SeatAdapter, SeatError, crash_note_key,
 };

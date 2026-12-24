@@ -36,7 +36,11 @@ pub(crate) async fn current_is_protected(state: &AppState, doc: DocId) -> Result
         Current::None => return Ok(false),
     };
     let key = (doc, revision);
-    if let Some(known) = remembered().lock().ok().and_then(|map| map.get(&key).copied()) {
+    if let Some(known) = remembered()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).copied())
+    {
         return Ok(known);
     }
     let bytes = state
@@ -76,9 +80,9 @@ fn names_encrypt(bytes: &[u8]) -> bool {
     const NAME: &[u8] = b"/Encrypt";
     bytes.windows(NAME.len()).enumerate().any(|(at, window)| {
         window == NAME
-            && bytes.get(at + NAME.len()).is_none_or(|next| {
-                next.is_ascii_whitespace() || b"/<>[]()%{}".contains(next)
-            })
+            && bytes
+                .get(at + NAME.len())
+                .is_none_or(|next| next.is_ascii_whitespace() || b"/<>[]()%{}".contains(next))
     })
 }
 

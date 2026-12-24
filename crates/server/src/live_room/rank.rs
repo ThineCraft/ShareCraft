@@ -9,7 +9,10 @@ use collab_core::ids::UserId;
 
 /// The lowest participant number `user` holds or held among `places` (number and person of
 /// every place in one session), or `None` when the person has no place in it.
-pub(crate) fn rank_of(places: impl IntoIterator<Item = (u32, UserId)>, user: UserId) -> Option<u32> {
+pub(crate) fn rank_of(
+    places: impl IntoIterator<Item = (u32, UserId)>,
+    user: UserId,
+) -> Option<u32> {
     places
         .into_iter()
         .filter(|(_, person)| *person == user)

@@ -1018,26 +1018,51 @@ mod tests {
     fn one_seat_return_remains_the_file_session_rule() {
         let all = Editor::ALL.to_vec();
         for editor in [Editor::WordCraft, Editor::SolidCraft] {
-            assert_eq!(room_kind(&all, editor, true, false), RoomKind::File, "{editor:?}");
+            assert_eq!(
+                room_kind(&all, editor, true, false),
+                RoomKind::File,
+                "{editor:?}"
+            );
         }
-        assert_eq!(room_kind(&all, Editor::GridCraft, true, false), RoomKind::Live);
-        assert_eq!(room_kind(&[], Editor::GridCraft, true, false), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::GridCraft, false, false), RoomKind::File);
+        assert_eq!(
+            room_kind(&all, Editor::GridCraft, true, false),
+            RoomKind::Live
+        );
+        assert_eq!(
+            room_kind(&[], Editor::GridCraft, true, false),
+            RoomKind::File
+        );
+        assert_eq!(
+            room_kind(&all, Editor::GridCraft, false, false),
+            RoomKind::File
+        );
         assert_eq!(room_kind(&all, Editor::Text, true, false), RoomKind::Text);
     }
 
     #[test]
     fn pdfcraft_is_live_when_listed() {
         let all = Editor::ALL.to_vec();
-        assert_eq!(room_kind(&all, Editor::PdfCraft, true, false), RoomKind::Live);
-        assert_eq!(room_kind(&[Editor::GridCraft], Editor::PdfCraft, true, false), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::PdfCraft, false, false), RoomKind::File);
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, true, false),
+            RoomKind::Live
+        );
+        assert_eq!(
+            room_kind(&[Editor::GridCraft], Editor::PdfCraft, true, false),
+            RoomKind::File
+        );
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, false, false),
+            RoomKind::File
+        );
     }
 
     #[test]
     fn protected_pdf_gets_file_session() {
         let all = Editor::ALL.to_vec();
-        assert_eq!(room_kind(&all, Editor::PdfCraft, true, true), RoomKind::File);
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, true, true),
+            RoomKind::File
+        );
     }
 
     #[test]

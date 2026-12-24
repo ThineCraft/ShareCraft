@@ -30,7 +30,11 @@ const LIVE_INFIX: &str = ":live-";
 
 /// A message from the page.
 pub enum LivePageMsg {
-    Start { document: String, format: String, can_edit: bool },
+    Start {
+        document: String,
+        format: String,
+        can_edit: bool,
+    },
     Open,
     Closed,
     Frame(String),
@@ -44,7 +48,11 @@ pub enum LivePageMsg {
 impl fmt::Debug for LivePageMsg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Start { document, format, can_edit } => f
+            Self::Start {
+                document,
+                format,
+                can_edit,
+            } => f
                 .debug_struct("Start")
                 .field("document_len", &document.len())
                 .field("format", format)
@@ -162,22 +170,36 @@ pub fn check_base_sizes(bytes: f64, session_data: Option<f64>) -> Result<(), Liv
 /// Reads one page message for the editor with `prefix`. `Ok(None)` for anything that is not a
 /// known live message of that editor, which is ignored; `Err` for a live message whose fields are
 /// missing, malformed or over a limit.
-pub fn parse_page_msg(prefix: &str, data: &Json, binaries: PageBinaries) -> Result<Option<LivePageMsg>, LiveMsgError> {
-    let Some(kind) = data.get("type").and_then(Json::as_str).and_then(|kind| live_kind(prefix, kind)) else {
+pub fn parse_page_msg(
+    prefix: &str,
+    data: &Json,
+    binaries: PageBinaries,
+) -> Result<Option<LivePageMsg>, LiveMsgError> {
+    let Some(kind) = data
+        .get("type")
+        .and_then(Json::as_str)
+        .and_then(|kind| live_kind(prefix, kind))
+    else {
         return Ok(None);
     };
     let message = match kind {
         "start" => LivePageMsg::Start {
             document: document_id(data)?,
             format: text(data, "format", MAX_FORMAT_CHARS)?,
-            can_edit: data.get("canEdit").and_then(Json::as_bool).ok_or(LiveMsgError::Invalid("canEdit"))?,
+            can_edit: data
+                .get("canEdit")
+                .and_then(Json::as_bool)
+                .ok_or(LiveMsgError::Invalid("canEdit"))?,
         },
         "open" => LivePageMsg::Open,
         "closed" => LivePageMsg::Closed,
         "tick" => LivePageMsg::Tick,
         "stop" => LivePageMsg::Stop,
         "frame" => {
-            let frame = data.get("frame").and_then(Json::as_str).ok_or(LiveMsgError::Invalid("frame"))?;
+            let frame = data
+                .get("frame")
+                .and_then(Json::as_str)
+                .ok_or(LiveMsgError::Invalid("frame"))?;
             if frame.len() > MAX_FRAME_BYTES {
                 return Err(LiveMsgError::TooLarge("frame"));
             }
@@ -191,7 +213,10 @@ pub fn parse_page_msg(prefix: &str, data: &Json, binaries: PageBinaries) -> Resu
 }
 
 fn text(data: &Json, field: &'static str, max_chars: usize) -> Result<String, LiveMsgError> {
-    let value = data.get(field).and_then(Json::as_str).ok_or(LiveMsgError::Invalid(field))?;
+    let value = data
+        .get(field)
+        .and_then(Json::as_str)
+        .ok_or(LiveMsgError::Invalid(field))?;
     if value.chars().count() > max_chars {
         return Err(LiveMsgError::TooLarge(field));
     }
@@ -201,7 +226,11 @@ fn text(data: &Json, field: &'static str, max_chars: usize) -> Result<String, Li
 /// A document id names a storage key: letters, digits, `-` and `_` only.
 fn document_id(data: &Json) -> Result<String, LiveMsgError> {
     let id = text(data, "document", MAX_DOCUMENT_ID_CHARS)?;
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return Err(LiveMsgError::Invalid("document"));
     }
     Ok(id)
@@ -212,13 +241,22 @@ fn base(data: &Json, binaries: PageBinaries) -> Result<PageBase, LiveMsgError> {
         None | Some(Json::Null) => None,
         Some(_) => Some(text(data, "revision", MAX_REVISION_CHARS)?),
     };
-    let at = data.get("at").and_then(Json::as_u64).ok_or(LiveMsgError::Invalid("at"))?;
+    let at = data
+        .get("at")
+        .and_then(Json::as_u64)
+        .ok_or(LiveMsgError::Invalid("at"))?;
     let bytes = binaries.bytes.ok_or(LiveMsgError::Invalid("bytes"))?;
-    check_base_sizes(bytes.len() as f64, binaries.session_data.as_ref().map(|data| data.len() as f64))?;
+    check_base_sizes(
+        bytes.len() as f64,
+        binaries.session_data.as_ref().map(|data| data.len() as f64),
+    )?;
     let stamp = match data.get("stamp") {
         None | Some(Json::Null) => None,
         Some(stamp) => {
-            let at_ms = stamp.get("atMs").and_then(Json::as_i64).ok_or(LiveMsgError::Invalid("stamp"))?;
+            let at_ms = stamp
+                .get("atMs")
+                .and_then(Json::as_i64)
+                .ok_or(LiveMsgError::Invalid("stamp"))?;
             let seed = stamp
                 .get("seed")
                 .and_then(Json::as_u64)
@@ -239,11 +277,20 @@ fn base(data: &Json, binaries: PageBinaries) -> Result<PageBase, LiveMsgError> {
         return Err(LiveMsgError::Invalid("stamp"));
     }
     let stamp = if session_data.is_some() { stamp } else { None };
-    Ok(PageBase { revision, at, bytes, session_data, stamp })
+    Ok(PageBase {
+        revision,
+        at,
+        bytes,
+        session_data,
+        stamp,
+    })
 }
 
 fn people(data: &Json) -> Result<Vec<PagePerson>, LiveMsgError> {
-    let list = data.get("people").and_then(Json::as_array).ok_or(LiveMsgError::Invalid("people"))?;
+    let list = data
+        .get("people")
+        .and_then(Json::as_array)
+        .ok_or(LiveMsgError::Invalid("people"))?;
     if list.len() > MAX_PEOPLE {
         return Err(LiveMsgError::TooLarge("people"));
     }
@@ -258,7 +305,10 @@ fn people(data: &Json) -> Result<Vec<PagePerson>, LiveMsgError> {
                 name: text(person, "name", MAX_NAME_CHARS)?,
                 initials: text(person, "initials", MAX_INITIALS_CHARS)?,
                 colour: text(person, "colour", MAX_COLOUR_CHARS)?,
-                connected: person.get("connected").and_then(Json::as_bool).ok_or(LiveMsgError::Invalid("connected"))?,
+                connected: person
+                    .get("connected")
+                    .and_then(Json::as_bool)
+                    .ok_or(LiveMsgError::Invalid("connected"))?,
             })
         })
         .collect()
@@ -268,13 +318,34 @@ fn people(data: &Json) -> Result<Vec<PagePerson>, LiveMsgError> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum LiveEditorMsg {
     Send(String),
-    Reset { kind: &'static str },
-    Load { revision: Option<String>, at: u64 },
-    Checkpoint { ticket: String, at: u64, base: Option<String>, bytes: Vec<u8>, session_data: Vec<u8>, sha256: String },
-    Hash { ticket: String, at: u64, sha256: String, session_sha256: String },
+    Reset {
+        kind: &'static str,
+    },
+    Load {
+        revision: Option<String>,
+        at: u64,
+    },
+    Checkpoint {
+        ticket: String,
+        at: u64,
+        base: Option<String>,
+        bytes: Vec<u8>,
+        session_data: Vec<u8>,
+        sha256: String,
+    },
+    Hash {
+        ticket: String,
+        at: u64,
+        sha256: String,
+        session_sha256: String,
+    },
     /// One notice to show, `{ kind, ... }`.
     Notice(Json),
-    State { phase: &'static str, waiting: usize, can_edit: bool },
+    State {
+        phase: &'static str,
+        waiting: usize,
+        can_edit: bool,
+    },
 }
 
 /// Debug names the message, positions and sizes; frames, notices and file content are left out.
@@ -284,15 +355,27 @@ impl fmt::Debug for LiveEditorMsg {
             Self::Send(frame) => f.debug_struct("Send").field("len", &frame.len()).finish(),
             Self::Reset { kind } => f.debug_struct("Reset").field("kind", kind).finish(),
             Self::Load { at, .. } => f.debug_struct("Load").field("at", at).finish(),
-            Self::Checkpoint { at, bytes, session_data, .. } => f
+            Self::Checkpoint {
+                at,
+                bytes,
+                session_data,
+                ..
+            } => f
                 .debug_struct("Checkpoint")
                 .field("at", at)
                 .field("bytes", &bytes.len())
                 .field("session_data", &session_data.len())
                 .finish(),
             Self::Hash { at, .. } => f.debug_struct("Hash").field("at", at).finish(),
-            Self::Notice(notice) => f.debug_struct("Notice").field("kind", &notice.get("kind").and_then(Json::as_str)).finish(),
-            Self::State { phase, waiting, can_edit } => f
+            Self::Notice(notice) => f
+                .debug_struct("Notice")
+                .field("kind", &notice.get("kind").and_then(Json::as_str))
+                .finish(),
+            Self::State {
+                phase,
+                waiting,
+                can_edit,
+            } => f
                 .debug_struct("State")
                 .field("phase", phase)
                 .field("waiting", waiting)
@@ -323,21 +406,43 @@ impl LiveEditorMsg {
             Self::Send(frame) => json!({ "frame": frame }),
             Self::Reset { kind } => json!({ "kind": kind }),
             Self::Load { revision, at } => json!({ "revision": revision, "at": at }),
-            Self::Checkpoint { ticket, at, base, sha256, .. } => {
+            Self::Checkpoint {
+                ticket,
+                at,
+                base,
+                sha256,
+                ..
+            } => {
                 json!({ "ticket": ticket, "at": at, "base": base, "sha256": sha256 })
             }
-            Self::Hash { ticket, at, sha256, session_sha256 } => {
+            Self::Hash {
+                ticket,
+                at,
+                sha256,
+                session_sha256,
+            } => {
                 json!({ "ticket": ticket, "at": at, "sha256": sha256, "sessionSha256": session_sha256 })
             }
             Self::Notice(notice) => json!({ "notice": notice }),
-            Self::State { phase, waiting, can_edit } => json!({ "phase": phase, "waiting": waiting, "canEdit": can_edit }),
+            Self::State {
+                phase,
+                waiting,
+                can_edit,
+            } => json!({ "phase": phase, "waiting": waiting, "canEdit": can_edit }),
         }
     }
 
     /// The binary fields, posted as `Uint8Array`s.
     pub fn binaries(&self) -> Vec<(&'static str, &[u8])> {
         match self {
-            Self::Checkpoint { bytes, session_data, .. } => vec![("bytes", bytes.as_slice()), ("sessionData", session_data.as_slice())],
+            Self::Checkpoint {
+                bytes,
+                session_data,
+                ..
+            } => vec![
+                ("bytes", bytes.as_slice()),
+                ("sessionData", session_data.as_slice()),
+            ],
             _ => Vec::new(),
         }
     }
