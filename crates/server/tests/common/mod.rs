@@ -638,6 +638,22 @@ pub fn enable_live_gridcraft(config: &mut Config) {
     std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
 }
 
+/// Switches live editing on for WordCraft as well, as [`enable_live_gridcraft`] does for
+/// GridCraft, with a stub build declaring `wordcraft/1`.
+#[allow(dead_code)]
+pub fn enable_live_wordcraft(config: &mut Config) {
+    config.live_editors.push(records::Editor::WordCraft);
+    let folder = install_stub_editor(config, "wordcraft");
+    let path = folder.join("editor.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["live"] = serde_json::json!({
+        "protocol": protocol::live::LIVE_PROTOCOL,
+        "format": "wordcraft/1",
+    });
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+}
+
 /// A grace period no test waits out: an empty room stays open for the whole test.
 pub const LONG_GRACE: Duration = Duration::from_secs(60);
 /// A grace period tests wait out (see [`wait_out_grace`]) when they need a room to end.
