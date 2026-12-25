@@ -109,7 +109,8 @@ mod tests {
     /// the stream data (review I6).
     #[test]
     fn pdf_probe_finds_encrypt_far_from_the_end() {
-        let mut file = XREF_STREAM[..XREF_STREAM.len() - 30].to_vec();
+        let keep = XREF_STREAM.len().saturating_sub(30);
+        let mut file: Vec<u8> = XREF_STREAM.iter().take(keep).copied().collect();
         file.extend(std::iter::repeat_n(b' ', TAIL_BYTES * 2));
         file.extend_from_slice(b"\nstartxref\n9\n%%EOF\n");
         file.splice(0..0, std::iter::repeat_n(b' ', HEAD_BYTES * 2));
