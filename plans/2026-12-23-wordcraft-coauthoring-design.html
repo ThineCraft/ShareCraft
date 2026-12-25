@@ -33,6 +33,25 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <p class="sub">Design, 23 December 2026. Step 7 of the owner&rsquo;s order (co-authoring in WordCraft, PdfCraft and SolidCraft), started while the Microsoft sign-in waits for a real-tenant test and before the installers. Builds on GridCraft&rsquo;s browser co-authoring (<code>co-authoring-approach.html</code>, <code>plans/2026-11-16</code> to <code>2026-11-19-gridcraft-coauthoring-g1</code>&ndash;<code>g5</code>) and desktop co-editing (<code>plans/2026-12-21-gridcraft-desktop-coediting-design.html</code>). Decisions D469 to D490. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
 
 <div class="note">
+<p><b>Status, 25 December 2026.</b> Plan 1 (browser) built and reviewed; tried on a local server (WordCraft 809cdf0, ShareCraft 42c8cb4) with three people in one built-in browser pane. The pane runs only the front tab, so a tab in the background stops sending until it is shown again; that affected the results marked below.</p>
+<div class="scroll"><table>
+<thead><tr><th>Check (section 8)</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Different paragraphs</td><td>Passed: words reach the others within about a second; checkpoints verified until the picture (see last row).</td></tr>
+<tr><td>Typing in a held paragraph</td><td>Passed: nothing changes; margin bar and &ldquo;Cara Tester is editing this paragraph&rdquo;.</td></tr>
+<tr><td>Race for one free paragraph</td><td>Happened by accident (Bob&rsquo;s tab in the background): Cara kept it, Bob&rsquo;s text was taken back with &ldquo;Cara Tester is editing that paragraph, so your change wasn&rsquo;t made.&rdquo; The <em>Copy my text</em> offer was not seen; it may have shown while the tab was hidden. Not checked within 100 ms.</td></tr>
+<tr><td>Enter mid-paragraph while another types next door</td><td>Passed: both edits intact and in order in every tab.</td></tr>
+<tr><td>Delete across three free paragraphs, then across a held one</td><td>Passed: the held case is refused whole with a notice; the free case works once the hold ends.</td></tr>
+<tr><td>Personal undo</td><td>Passed: only Ann&rsquo;s typing went; Bob&rsquo;s stayed.</td></tr>
+<tr><td>3 MB picture</td><td>Passed: the others see it; the stored checkpoint holds it as <code>word/media/sha256-&hellip;png</code>. Placeholder stage not seen.</td></tr>
+<tr><td>Table cells and adding a row</td><td>Not tried.</td></tr>
+<tr><td>Browser killed while holding</td><td>Passed as designed, with a gap: the hold went stale only after someone wrote an entry elsewhere, because log time moves only with entries. A lone remaining person who tries only that paragraph stays locked out.</td></tr>
+<tr><td>Disconnect for 20 s</td><td>Seen in passing: a tab that dropped out while hidden came back with &ldquo;Welcome back. The changes you made while away have been added.&rdquo; Not tried deliberately.</td></tr>
+<tr><td>Reload</td><td>Passed: the reloaded tab shows the same document.</td></tr>
+<tr><td>Encrypted .docx</td><td>Passed on the server side: a file with the compound-file signature gets a one-at-a-time seat and no live session.</td></tr>
+<tr><td>Performance (300 pages, under 5 ms)</td><td>Not measured: the browser build logs at Info, so the debug timing line is not shown, and command round trips in the hidden pane (200&ndash;400 ms even for a 6-line document) measure the pane, not WordCraft.</td></tr>
+<tr><td>Checkpoint verification</td><td>Finding: after the picture, no checkpoint was verified again. A verifier can answer only at the exact log position asked (<code>collab-live</code> <code>require_agreed</code>); Cara had moved one entry on (&ldquo;agreed state at Seq(26) is unavailable (agreed Seq(27))&rdquo;), and a verifier that misses or fails one ticket is never asked again until it rejoins (<code>live_room.rs</code> <code>lapsed</code>). Shared with GridCraft; background tabs make it worse here.</td></tr>
+</tbody></table></div>
 <p><b>In one paragraph.</b> Several people open the same Word document in ShareCraft and edit it at once. Each paragraph can be edited by one person at a time: the first to type in it holds it, others see a coloured bar with that person&rsquo;s initials beside it and their caret inside it, and see the words appear about twice a second. When the holder moves on, the paragraph is free again. Underneath, every block in the document gets a lasting identity; after each command WordCraft compares the blocks it touched with how they were, and sends the new content of those blocks (not the command) through the same live room GridCraft uses. Every editor applies the same entries in the same order and so holds the same document, which lets ShareCraft&rsquo;s existing checkpoints save it. This design covers the browser; desktop WordCraft joins the same room in a second plan, reusing GridCraft&rsquo;s desktop pieces.</p>
 </div>
 
