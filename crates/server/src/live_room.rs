@@ -2713,9 +2713,9 @@ impl<S: LiveStore> LiveRoom<S> {
         };
         let held = self.tickets.remove(index);
         let verifier = (held.participant, held.client, held.user);
-        if held.pairs.is_some() && self.dispute.is_some() {
-            // Asked with a writer; nothing is verified while a dispute is open (`open_dispute`
-            // drops these tickets, so this is only a guard).
+        if self.dispute.is_some() {
+            // Nothing is verified, and no second dispute opened, while a dispute is open
+            // (`open_dispute` drops every verify ticket, so this is only a guard).
             return Ok(LiveCheckpointReply::Accepted);
         }
         let Some(revision) = held.verifies else {
@@ -2867,9 +2867,10 @@ impl<S: LiveStore> LiveRoom<S> {
         restore: Option<String>,
     ) {
         self.cancel_tickets(|held| held.purpose == TicketPurpose::Write, false);
-        // A write already uploaded is no longer a ticket: its verifier's ticket and early answer
-        // go too, so nothing is verified, and no second dispute opened, while this one is open.
-        self.cancel_tickets(|held| held.pairs.is_some(), false);
+        // Every verify ticket goes too, paired or late, with any early answer, so nothing is
+        // verified, and no second dispute opened, while this one is open. Settlement asks for
+        // the disputed copy with a write ticket, issued after this.
+        self.cancel_tickets(|held| held.purpose == TicketPurpose::Verify, false);
         self.early_hashes.clear();
         self.early_misses.clear();
         self.dispute = Some(OpenDispute {
@@ -12538,5 +12539,156 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.verified_through, Seq(1));
+    }
+
+    /// A paired answer opens a dispute while a late verify ticket for the checkpoint before is
+    /// still out (re-review of 593a124): that ticket's answer neither verifies nor opens a
+    /// second dispute, the dispute settles as before, and in the next session checkpoints are
+    /// verified again.
+    async fn late_ticket_answered_during_a_paired_dispute(late_sha: u8) {
+        let doc = DocId(id(100));
+        let store = MemStore::new();
+        let (events, mut emitted) = EventSink::channel();
+        let mut room = LiveRoom::load(doc, store.clone(), events, timing())
+            .await
+            .unwrap();
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Browser).await;
+        let mut cat = join_capable(&mut room, 3, 3, "editor", LiveBuild::Browser).await;
+        let users = [UserId(id(11)), UserId(id(12)), UserId(id(13))];
+        entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        room.expire_due().await.unwrap();
+        let (write, _) = write_ticket(drain(&mut ann.rx)).unwrap();
+        let (paired, _, _) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        // Bob could not answer with Ann, so Cat is asked late about the first checkpoint.
+        room.handle(LiveCommand::CheckpointFailed {
+            conn: bob.conn,
+            client: bob.client,
+            ticket: paired,
+        })
+        .await
+        .unwrap();
+        let LiveCheckpointReply::Saved { revision: first } =
+            upload(&mut room, users[0], write, Seq(1), 9).await
+        else {
+            panic!("stored");
+        };
+        let (late, purpose, at) = checkpoint_ticket(drain(&mut cat.rx)).unwrap();
+        assert_eq!((purpose, at), (TicketPurpose::Verify, Seq(1)));
+
+        // The next write goes out with Bob paired; his early hash disagrees with the upload.
+        entry(&mut room, &ann, 2, 1, FORMAT, "two".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        release_verify_hold(&mut room).await;
+        let asked = tickets_to([drain(&mut ann.rx), drain(&mut bob.rx)]);
+        let (_, write, _, at, base) = asked
+            .iter()
+            .find(|ticket| (ticket.0, ticket.2) == (0, TicketPurpose::Write))
+            .cloned()
+            .expect("Ann writes the second checkpoint");
+        let (_, paired, _, _, _) = asked
+            .iter()
+            .find(|ticket| (ticket.0, ticket.2) == (1, TicketPurpose::Verify))
+            .cloned()
+            .expect("Bob is asked with Ann");
+        assert_eq!(at, Seq(2));
+        assert_eq!(
+            hash(&mut room, users[1], paired, Seq(2), 6).await,
+            LiveCheckpointReply::Accepted
+        );
+        let LiveCheckpointReply::Saved { revision: second } =
+            upload_on(&mut room, users[0], write, at, base.as_deref(), 7).await
+        else {
+            panic!("stored");
+        };
+        let open = |room: &LiveRoom<MemStore>| {
+            room.dispute
+                .as_ref()
+                .map(|dispute| (dispute.revision.clone(), dispute.at, dispute.verifier.0))
+        };
+        let disputed = Some((second.clone(), Seq(2), bob.participant));
+        assert_eq!(
+            open(&room),
+            disputed,
+            "Bob's paired answer opened the dispute"
+        );
+        let _ = emitted_kinds(&mut emitted, "");
+
+        // Cat's late answer about the first checkpoint arrives during the dispute.
+        let _ = hash(&mut room, users[2], late, Seq(1), late_sha).await;
+        assert_eq!(room.verified_through, Seq(0), "nothing is verified");
+        assert!(
+            room.unverified_checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.revision == first),
+            "the first checkpoint is neither verified nor disputed"
+        );
+        assert_eq!(open(&room), disputed, "no second dispute");
+        assert!(
+            !room
+                .tickets
+                .iter()
+                .any(|held| held.purpose == TicketPurpose::Verify),
+            "no verify ticket is out during a dispute"
+        );
+        let seen = emitted_kinds(&mut emitted, "live.checkpoint");
+        assert!(
+            seen.iter()
+                .all(|(kind, _)| *kind != "live.checkpoint_verified"
+                    && *kind != "live.checkpoint_mismatch"),
+            "{seen:?}"
+        );
+
+        // The dispute settles as before: Bob's copy is kept and the session stops once.
+        for _ in 0..3 {
+            if let Some((copy, _, copy_at, base, Some(MajorReason::DisputedCopy))) =
+                ticket_major(drain(&mut bob.rx))
+            {
+                let _ = upload_on(&mut room, users[1], copy, copy_at, base.as_deref(), 6).await;
+            }
+            room.finish_writes().await.unwrap();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            room.expire_due().await.unwrap();
+            room.settle().await.unwrap();
+        }
+        let stopped = emitted_kinds(&mut emitted, "live.checkpoint_dispute_stopped");
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!(stopped[0].1["revision"], json!(second));
+        assert!(!room.has_session());
+        drop(room);
+
+        // Ann and Bob join again: the checkpoint left unverified is asked about and verified.
+        let mut room = LiveRoom::load(doc, store.clone(), EventSink::discard(), timing())
+            .await
+            .unwrap();
+        let _ann = join_capable(&mut room, 11, 1, "editor", LiveBuild::Browser).await;
+        let _bob = join_capable(&mut room, 12, 2, "editor", LiveBuild::Browser).await;
+        let (verify, holder, at) = room
+            .tickets
+            .iter()
+            .find(|held| held.purpose == TicketPurpose::Verify)
+            .map(|held| (held.id, held.user, held.at))
+            .expect("the first checkpoint is asked about again in the new session");
+        assert_eq!(at, Seq(1));
+        assert_eq!(
+            hash(&mut room, holder, verify, at, 9).await,
+            LiveCheckpointReply::Accepted
+        );
+        assert_eq!(room.verified_through, Seq(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_matching_late_answer_during_a_paired_dispute_verifies_nothing() {
+        late_ticket_answered_during_a_paired_dispute(9).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disagreeing_late_answer_during_a_paired_dispute_opens_no_second() {
+        late_ticket_answered_during_a_paired_dispute(8).await;
     }
 }
