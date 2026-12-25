@@ -293,7 +293,9 @@ pub enum ConfigError {
     )]
     BadGithubApi,
     /// A live-editor setting names an editor that cannot co-author.
-    #[error("SHARECRAFT_LIVE_EDITORS names {0:?}; only gridcraft and pdfcraft can co-author")]
+    #[error(
+        "SHARECRAFT_LIVE_EDITORS names {0:?}; only gridcraft, wordcraft and pdfcraft can co-author"
+    )]
     BadLiveEditors(String),
     /// Live editing is asked for in production mode while work it needs there is still open.
     #[error(
@@ -376,20 +378,17 @@ fn live_editors_from(value: Option<&str>) -> Result<Vec<Editor>, ConfigError> {
         return Ok(editors);
     };
     for item in value.split(',') {
-        match item.trim() {
-            "" => {}
-            name => {
-                let editor = Editor::ALL
-                    .iter()
-                    .copied()
-                    .find(|editor| {
-                        editor.id() == name && crate::editors::live_format_of(*editor).is_some()
-                    })
-                    .ok_or_else(|| ConfigError::BadLiveEditors(name.to_owned()))?;
-                if !editors.contains(&editor) {
-                    editors.push(editor);
-                }
-            }
+        let name = item.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let editor = Editor::ALL
+            .iter()
+            .copied()
+            .find(|editor| editor.id() == name && crate::editors::live_format_of(*editor).is_some())
+            .ok_or_else(|| ConfigError::BadLiveEditors(name.to_owned()))?;
+        if !editors.contains(&editor) {
+            editors.push(editor);
         }
     }
     Ok(editors)
@@ -718,12 +717,12 @@ mod tests {
     }
 
     #[test]
-    fn live_editors_reads_gridcraft_and_refuses_unknown_editors() {
+    fn live_editors_reads_gridcraft_and_refuses_one_seat_editors() {
         assert_eq!(
             live_editors_from(Some(" gridcraft ")).unwrap(),
             vec![Editor::GridCraft]
         );
-        for value in ["wordcraft", "solidcraft", "unknown"] {
+        for value in ["solidcraft", "unknown"] {
             assert!(live_editors_from(Some(value)).is_err(), "{value}");
         }
     }
@@ -734,6 +733,22 @@ mod tests {
             live_editors_from(Some("gridcraft, pdfcraft,pdfcraft")).unwrap(),
             vec![Editor::GridCraft, Editor::PdfCraft]
         );
+    }
+
+    #[test]
+    fn live_editors_accept_wordcraft_and_both() {
+        assert_eq!(
+            live_editors_from(Some("wordcraft")).unwrap(),
+            vec![Editor::WordCraft]
+        );
+        assert_eq!(
+            live_editors_from(Some("gridcraft, wordcraft,gridcraft,wordcraft")).unwrap(),
+            vec![Editor::GridCraft, Editor::WordCraft]
+        );
+        assert!(matches!(
+            live_editors_from(Some("wordcraft,unknown")),
+            Err(ConfigError::BadLiveEditors(name)) if name == "unknown"
+        ));
     }
 
     #[test]

@@ -7,6 +7,9 @@
 //! headers; a thumbnail is a PNG the server makes from an image. A save goes to the document's file session and nowhere else; an
 //! upload creates a document and its first revision, which nobody can have open yet.
 //!
+//! A live room's pictures ([`put_live_media`], [`live_media`]) are apart from the files: kept
+//! in the database by their SHA-256 and served only as attachments.
+//!
 //! No file is ever held in memory: a save or an upload streams its body into the content store
 //! while hashing it, and hands on only a reference to the stored content; a download streams
 //! from the content store.
@@ -29,13 +32,15 @@ use axum::response::{IntoResponse, Response};
 use collab_core::ids::{DocId, NodeId, Seq};
 use futures_util::{Stream, StreamExt};
 use records::{
-    AccessError, Editor, NameConflict, Origin, QuotaError, Reservation, SourceKind, User,
+    AccessError, Editor, LiveMediaPut, NameConflict, Origin, QuotaError, Reservation, SourceKind,
+    User,
 };
 use revisions::{
     Author, BlobRef, Checkpoint, CheckpointError, Content, Outcome, RevisionId, Stored,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -58,6 +63,7 @@ use crate::s3_write::object_key;
 use crate::scan::require_available;
 use crate::source_write::{Place, Store, create_staged, staged_path, writable_place, write_limit};
 use crate::tree;
+use crate::ws::{RoomKind, room_kind_of};
 use crate::{AppState, auth::Signed};
 
 /// The request header carrying the seat token. It is never logged, stored or echoed.
@@ -70,6 +76,22 @@ const LIVE_BEHIND_HEADER: &str = "x-sharecraft-live-behind";
 /// time in Unix milliseconds and its seed.
 const LIVE_AT_MS_HEADER: &str = "x-sharecraft-live-at-ms";
 const LIVE_SEED_HEADER: &str = "x-sharecraft-live-seed";
+/// The most bytes of one live picture.
+const MAX_LIVE_PICTURE_BYTES: usize = 32 * 1024 * 1024;
+/// The types a live picture may have, each with the usual other spellings.
+const LIVE_PICTURE_TYPES: [&str; 11] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/bmp",
+    "image/tiff",
+    "image/webp",
+    "image/emf",
+    "image/x-emf",
+    "image/wmf",
+    "image/x-wmf",
+    "image/svg+xml",
+];
 /// How many times a kept-both upload picks its name again when it is taken meanwhile.
 const NAME_ATTEMPTS: usize = 5;
 /// How much of a file a download reads and sends at a time.
@@ -550,6 +572,123 @@ pub(crate) async fn live_base(
     }
 }
 
+/// `PUT /api/docs/{id}/live-media/{sha256}`: keeps a picture pasted while editing together, for
+/// the document's other editors to fetch. The caller must be able to edit the document, which
+/// must open in a live room: `409 source_read_only` in a connected library that takes no live
+/// checkpoint, `409 not_live` for any other document with no live room. The body is the picture, of a type in [`LIVE_PICTURE_TYPES`] (`400` otherwise), at most 32 MiB
+/// (`413`), and its SHA-256 must be the one in the path, 64 lowercase hexadecimal digits
+/// (`400`). `204` once it is kept, also when it was already; `507 quota_exceeded` when the
+/// document's pictures would pass [`records::MAX_LIVE_MEDIA_BYTES`]. No site quota is used.
+pub(crate) async fn put_live_media(
+    State(state): State<AppState>,
+    caller: RoomCaller,
+    Path((id, sha256)): Path<(String, String)>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<StatusCode, ApiError> {
+    let doc = DocId(parse_id(&id)?);
+    caller.admits(doc)?;
+    let access = state
+        .db()
+        .doc_access(caller.user.id, doc)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    if !access.can_edit() {
+        return Err(access.refusal().into());
+    }
+    super::nodes::require_live_allowed(state.db(), doc).await?;
+    let editor = state
+        .db()
+        .document(doc)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?
+        .editor;
+    let saves = crate::source_write::saves_to(&state, doc).await?;
+    if room_kind_of(&state, doc, editor, saves).await? != RoomKind::Live {
+        return Err(ApiError::NotLive);
+    }
+    let sha256 = parse_sha256(&sha256).ok_or(ApiError::BadRequest)?;
+    let mime = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| LIVE_PICTURE_TYPES.into_iter().find(|kind| *kind == value))
+        .ok_or(ApiError::BadRequest)?;
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    if declared.is_some_and(|length| length > MAX_LIVE_PICTURE_BYTES) {
+        return Err(ApiError::TooLarge);
+    }
+    let bytes = read_at_most(request.into_body(), MAX_LIVE_PICTURE_BYTES).await?;
+    if <[u8; 32]>::from(Sha256::digest(&bytes)) != sha256 {
+        return Err(ApiError::BadRequest);
+    }
+    match state
+        .db()
+        .put_live_media(doc, sha256, mime, &bytes)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+    {
+        LiveMediaPut::Kept => Ok(StatusCode::NO_CONTENT),
+        LiveMediaPut::Full => Err(ApiError::QuotaExceeded),
+    }
+}
+
+/// `GET /api/docs/{id}/live-media/{sha256}`: a picture [`put_live_media`] kept for this
+/// document, to anyone who may read it; `404` when there is none. It is handed out as an
+/// attachment that a browser neither sniffs nor runs (an SVG may carry script), and cached
+/// privately for a year, the address naming the bytes.
+pub(crate) async fn live_media(
+    State(state): State<AppState>,
+    caller: RoomCaller,
+    Path((id, sha256)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let doc = DocId(parse_id(&id)?);
+    caller.admits(doc)?;
+    let db = state.db();
+    db.doc_access(caller.user.id, doc)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let sha256 = parse_sha256(&sha256).ok_or(ApiError::NotFound)?;
+    let (mime, bytes) = db
+        .live_media(doc, sha256)
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?
+        .ok_or(ApiError::NotFound)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, header_value(&mime)?);
+    headers.insert(CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("sandbox; default-src 'none'"),
+    );
+    headers.insert(
+        CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=31536000, immutable"),
+    );
+    Ok((headers, bytes).into_response())
+}
+
+/// The whole of `body`, which may bring at most `limit` bytes: `413` past it, as soon as more
+/// arrives, and `400` when it cannot be read.
+async fn read_at_most(body: Body, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError::BadRequest)?;
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(ApiError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Which bytes of a file a download sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Span {
@@ -818,7 +957,7 @@ pub(crate) async fn preview_answer(
 }
 
 /// At most the first `limit` bytes of `stored`'s content.
-async fn read_start(
+pub(crate) async fn read_start(
     state: &AppState,
     revision: &RevisionId,
     content: &Content,

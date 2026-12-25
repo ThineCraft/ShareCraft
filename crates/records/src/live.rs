@@ -47,6 +47,10 @@ pub(crate) async fn delete_live_logs(
         .await?;
     sqlx::query("delete from live_logs where document_id = any($1)")
         .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("delete from live_media where document_id = any($1)")
+        .bind(&ids)
         .execute(conn)
         .await?;
     Ok(())
@@ -61,6 +65,19 @@ pub struct LiveSwept {
     pub entries: u64,
     pub sessions: u64,
     pub clients: u64,
+    pub media: u64,
+}
+
+/// The most bytes of live pictures one document keeps. They count against no site's quota.
+pub const MAX_LIVE_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What [`Db::put_live_media`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveMediaPut {
+    /// The picture is kept, now or from before.
+    Kept,
+    /// Keeping it would take the document past [`MAX_LIVE_MEDIA_BYTES`]; nothing was stored.
+    Full,
 }
 
 /// The most unverified checkpoints a document keeps: storing another removes the oldest, so
@@ -1759,6 +1776,74 @@ impl Db {
         Ok(())
     }
 
+    /// Keeps a live room's picture of `doc` under its SHA-256, which the caller has checked. A
+    /// picture already kept stays as it is (same hash, same bytes), its age starting over.
+    pub async fn put_live_media(
+        &self,
+        doc: DocId,
+        sha256: [u8; 32],
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<LiveMediaPut, DbError> {
+        let size = u64::try_from(bytes.len()).map_err(DbError::new)?;
+        let mut tx = self.pool().begin().await?;
+        // One upload of a document at a time, so two cannot pass the cap together.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('live-media:' || $1::text, 0))")
+            .bind(doc.0)
+            .execute(&mut *tx)
+            .await?;
+        let kept = sqlx::query(
+            "update live_media set created_at = now() where document_id = $1 and sha256 = $2",
+        )
+        .bind(doc.0)
+        .bind(sha256.as_slice())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if kept == 0 {
+            let total: i64 = sqlx::query_scalar(
+                "select coalesce(sum(octet_length(bytes)), 0)::bigint from live_media \
+                 where document_id = $1",
+            )
+            .bind(doc.0)
+            .fetch_one(&mut *tx)
+            .await?;
+            let total = u64::try_from(total).map_err(DbError::new)?;
+            if total.saturating_add(size) > MAX_LIVE_MEDIA_BYTES {
+                return Ok(LiveMediaPut::Full);
+            }
+            sqlx::query(
+                "insert into live_media (document_id, sha256, mime, bytes) \
+                 values ($1, $2, $3, $4)",
+            )
+            .bind(doc.0)
+            .bind(sha256.as_slice())
+            .bind(mime)
+            .bind(bytes)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(LiveMediaPut::Kept)
+    }
+
+    /// The type and bytes of `doc`'s live picture `sha256`, if it is kept.
+    pub async fn live_media(
+        &self,
+        doc: DocId,
+        sha256: [u8; 32],
+    ) -> Result<Option<(String, Vec<u8>)>, DbError> {
+        let row = sqlx::query(
+            "select mime, bytes from live_media where document_id = $1 and sha256 = $2",
+        )
+        .bind(doc.0)
+        .bind(sha256.as_slice())
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|row| Ok((row.try_get("mime")?, row.try_get("bytes")?)))
+            .transpose()
+    }
+
     /// Removes live-log detail past its retention period while keeping every document's log
     /// row and head position forever.
     pub async fn sweep_live(&self, now: OffsetDateTime) -> Result<LiveSwept, DbError> {
@@ -1821,11 +1906,24 @@ impl Db {
         )
         .execute(&mut *tx)
         .await?;
+        // A picture stays while an entry may still name it, however old.
+        let media = sqlx::query(
+            "delete from live_media m where m.created_at < $1 \
+               and not exists (select 1 from live_entries e \
+                               where e.document_id = m.document_id) \
+               and not exists (select 1 from live_sessions s \
+                               where s.document_id = m.document_id and s.ended_at is null)",
+        )
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         tx.commit().await?;
         Ok(LiveSwept {
             entries,
             sessions,
             clients,
+            media,
         })
     }
 

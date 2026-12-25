@@ -20,6 +20,9 @@ use crate::RemovedReason;
 /// 3: GridCraft 0.20.0. No message changed, but it computes some automatic row heights
 /// differently and saves the same content as different bytes, so a room must not mix it with an
 /// earlier build.
+///
+/// WordCraft's co-authoring (D487) leaves the number at 3: it versions its changes in its own
+/// format, `wordcraft/1`, so a later change to what they mean raises that name instead.
 pub const LIVE_PROTOCOL: u32 = 3;
 /// The most bytes a change's content may hold.
 pub const MAX_PAYLOAD_BYTES: usize = 262_144;

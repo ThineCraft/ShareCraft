@@ -493,6 +493,10 @@ pub(crate) fn router() -> Router<AppState> {
         .route("/uploads/{id}/finish", post(uploads::finish))
         .route("/docs/{id}", get(docs::open))
         .route("/docs/{id}/live-base", get(content::live_base))
+        .route(
+            "/docs/{id}/live-media/{sha256}",
+            get(content::live_media).put(content::put_live_media),
+        )
         .route("/docs/{id}/history", get(history::history))
         .route("/docs/{id}/history/restore", post(history::restore))
         .route(
@@ -635,8 +639,9 @@ fn is_sync_path(request: &Request) -> bool {
         .starts_with("/sync/")
 }
 
-/// Whether the request is a checkpoint upload or hash (`PUT /api/docs/{id}/live-checkpoint`,
-/// `POST /api/docs/{id}/live-checkpoint/hash`) naming a room pass.
+/// Whether the request is a checkpoint upload or hash, or a live picture's upload
+/// (`PUT /api/docs/{id}/live-checkpoint`, `POST /api/docs/{id}/live-checkpoint/hash`,
+/// `PUT /api/docs/{id}/live-media/{sha256}`), naming a room pass.
 ///
 /// Skipping the `Origin` rule for these is safe only because a bearer request never falls back
 /// to the cookie (`crate::auth::RoomCaller`): a junk bearer header gets `401`, whatever cookie
@@ -648,8 +653,13 @@ fn is_room_pass_write(request: &Request) -> bool {
         .strip_prefix("/docs/")
         .and_then(|rest| rest.split_once('/'))
         .map(|(_, route)| route);
-    matches!(route, Some("live-checkpoint" | "live-checkpoint/hash"))
-        && crate::sync::has_bearer(request.headers())
+    let room_write = route.is_some_and(|route| {
+        matches!(route, "live-checkpoint" | "live-checkpoint/hash")
+            || route
+                .strip_prefix("live-media/")
+                .is_some_and(|sha256| !sha256.contains('/'))
+    });
+    room_write && crate::sync::has_bearer(request.headers())
 }
 
 /// Whether the request is for an upload route (`/api/uploads`, `/api/uploads/{id}` or

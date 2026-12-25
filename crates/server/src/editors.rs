@@ -29,8 +29,9 @@ const MANIFEST: &str = "editor.json";
 /// The editors that can co-author, each with the one live format this server accepts from it.
 /// Adding an editor here admits it to live rooms (with `SHARECRAFT_LIVE_EDITORS` naming it and
 /// an installed build advertising the format).
-const LIVE_FORMATS: [(Editor, &str); 2] = [
+const LIVE_FORMATS: [(Editor, &str); 3] = [
     (Editor::GridCraft, "gridcraft/1"),
+    (Editor::WordCraft, "wordcraft/1"),
     (Editor::PdfCraft, "pdfcraft/1"),
 ];
 
@@ -80,19 +81,15 @@ pub struct LiveManifest {
 }
 
 impl Manifest {
-    /// Whether this installed build advertises the server's live protocol and format.
+    /// Whether this installed build advertises the server's live protocol and its own editor's
+    /// format.
     #[must_use]
     pub fn live_format(&self) -> Option<&str> {
+        let expected = expected_live_format(&self.id)?;
         self.live
             .as_ref()
             .filter(|live| live.protocol == protocol::live::LIVE_PROTOCOL)
-            .filter(|live| {
-                Editor::ALL
-                    .iter()
-                    .find(|editor| editor.id() == self.id)
-                    .and_then(|editor| live_format_of(*editor))
-                    == Some(live.format.as_str())
-            })
+            .filter(|live| live.format == expected)
             .map(|live| live.format.as_str())
     }
     /// The Content-Security-Policy of this editor's files: its own files, WebAssembly, and the
@@ -116,6 +113,15 @@ impl Manifest {
             quoted(&self.style_hashes),
         )
     }
+}
+
+/// The only change format this server takes from the editor `id`; `None` for an editor that
+/// cannot be edited together.
+fn expected_live_format(id: &str) -> Option<&'static str> {
+    LIVE_FORMATS
+        .iter()
+        .find(|(editor, _)| editor.id() == id)
+        .map(|(_, format)| *format)
 }
 
 /// The editors installed when the server started.
@@ -406,16 +412,31 @@ mod tests {
     }
 
     #[test]
-    fn live_format_accepts_pdfcraft_1() {
+    fn manifest_live_format_must_be_its_own_editors() {
         let mut manifest = serde_json::from_str::<Manifest>(include_str!(
             "../../../xtask/tests/fixtures/editor.json"
         ))
         .unwrap();
-        manifest.id = "pdfcraft".to_owned();
-        manifest.live.as_mut().unwrap().format = "pdfcraft/1".to_owned();
-        assert_eq!(manifest.live_format(), Some("pdfcraft/1"));
-        // Each editor advertises only its own format.
-        manifest.live.as_mut().unwrap().format = "gridcraft/1".to_owned();
-        assert_eq!(manifest.live_format(), None);
+        for (id, format, live) in [
+            ("gridcraft", "gridcraft/1", true),
+            ("wordcraft", "wordcraft/1", true),
+            ("pdfcraft", "pdfcraft/1", true),
+            ("wordcraft", "gridcraft/1", false),
+            ("gridcraft", "wordcraft/1", false),
+            ("pdfcraft", "gridcraft/1", false),
+            ("wordcraft", "wordcraft/2", false),
+            ("solidcraft", "solidcraft/1", false),
+        ] {
+            manifest.id = id.to_owned();
+            manifest.live = Some(LiveManifest {
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: format.to_owned(),
+            });
+            assert_eq!(
+                manifest.live_format(),
+                live.then_some(format),
+                "{id} saying {format}"
+            );
+        }
     }
 }

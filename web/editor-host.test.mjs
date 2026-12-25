@@ -94,6 +94,13 @@ test('editor_url_encodes_the_author', () => {
   assert.equal(BRIDGES.solidcraft.kind, 'solidcraft-request');
 });
 
+test('wordcraft bridge declares its live format', () => {
+  assert.equal(BRIDGES.wordcraft.live, 'wordcraft/1');
+  assert.equal(BRIDGES.gridcraft.live, 'gridcraft/1');
+  assert.equal(BRIDGES.pdfcraft.live, 'pdfcraft/1');
+  assert.equal(BRIDGES.solidcraft.live, undefined);
+});
+
 test('status_follows_events', () => {
   const start = nextStatus(undefined, { type: 'opening' });
   // [events from the start, expected words]
@@ -912,5 +919,5 @@ test('pdfcraft_bridge_is_live', () => {
   assert.equal(BRIDGES.pdfcraft.live, 'pdfcraft/1');
   assert.equal(BRIDGES.pdfcraft.prefix, 'pdfcraft');
   assert.equal(BRIDGES.gridcraft.live, 'gridcraft/1');
-  assert.equal(BRIDGES.wordcraft.live, undefined, 'WordCraft goes live in its own work');
+  assert.equal(BRIDGES.wordcraft.live, 'wordcraft/1');
 });

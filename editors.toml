@@ -16,9 +16,10 @@ upstream = "https://github.com/storytold/wordcraft"
 base     = "d7e82dd03fac450eab02ca8bd37d2ca13203079a"
 fork     = "https://github.com/ThineCraft/WordCraft"
 branch   = "sharecraft"
-commit   = "35c18be718eb12f472489e4fc7f5177f61b8a931"
+commit   = "eb00c9d44d0ea47751276b5c8e41e99ffb83707d"
 app      = "apps/wordcraft-web"
 checkout = "../WordCraft"
+live_format = "wordcraft/1"
 
 [pdfcraft]
 upstream = "https://github.com/storytold/pdfcraft"

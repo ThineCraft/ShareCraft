@@ -29,6 +29,7 @@ export const BRIDGES = Object.freeze({
     prefix: 'wordcraft',
     query: 'host=parent',
     author: true,
+    live: 'wordcraft/1',
   }),
   pdfcraft: Object.freeze({
     kind: 'craft-web-host',
