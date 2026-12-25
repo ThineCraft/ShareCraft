@@ -92,6 +92,11 @@ const LIVE_PICTURE_TYPES: [&str; 11] = [
     "image/x-wmf",
     "image/svg+xml",
 ];
+/// The type a PdfCraft document's live stream data (fonts, images, other streams) is kept as.
+const LIVE_PDF_DATA_TYPE: &str = "application/octet-stream";
+/// A PDF may keep this many times its current file's size in live media, when that is more
+/// than [`records::MAX_LIVE_MEDIA_BYTES`]: its streams are the file's bulk.
+const LIVE_PDF_MEDIA_PER_BYTE: u64 = 4;
 /// How many times a kept-both upload picks its name again when it is taken meanwhile.
 const NAME_ATTEMPTS: usize = 5;
 /// How much of a file a download reads and sends at a time.
@@ -575,10 +580,13 @@ pub(crate) async fn live_base(
 /// `PUT /api/docs/{id}/live-media/{sha256}`: keeps a picture pasted while editing together, for
 /// the document's other editors to fetch. The caller must be able to edit the document, which
 /// must open in a live room: `409 source_read_only` in a connected library that takes no live
-/// checkpoint, `409 not_live` for any other document with no live room. The body is the picture, of a type in [`LIVE_PICTURE_TYPES`] (`400` otherwise), at most 32 MiB
-/// (`413`), and its SHA-256 must be the one in the path, 64 lowercase hexadecimal digits
-/// (`400`). `204` once it is kept, also when it was already; `507 quota_exceeded` when the
-/// document's pictures would pass [`records::MAX_LIVE_MEDIA_BYTES`]. No site quota is used.
+/// checkpoint, `409 not_live` for any other document with no live room. The body is the
+/// picture, of a type in [`LIVE_PICTURE_TYPES`], or for a PdfCraft document also a stream's
+/// data as [`LIVE_PDF_DATA_TYPE`] (`400` otherwise), at most 32 MiB (`413`), and its SHA-256
+/// must be the one in the path, 64 lowercase hexadecimal digits (`400`). `204` once it is
+/// kept, also when it was already; `507 quota_exceeded` when the document's media would pass
+/// [`records::MAX_LIVE_MEDIA_BYTES`], or for a PDF [`LIVE_PDF_MEDIA_PER_BYTE`] times its
+/// current file's size when that is more. No site quota is used.
 pub(crate) async fn put_live_media(
     State(state): State<AppState>,
     caller: RoomCaller,
@@ -610,10 +618,16 @@ pub(crate) async fn put_live_media(
         return Err(ApiError::NotLive);
     }
     let sha256 = parse_sha256(&sha256).ok_or(ApiError::BadRequest)?;
+    let pdf = editor == Editor::PdfCraft;
     let mime = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| LIVE_PICTURE_TYPES.into_iter().find(|kind| *kind == value))
+        .and_then(|value| {
+            LIVE_PICTURE_TYPES
+                .into_iter()
+                .find(|kind| *kind == value)
+                .or_else(|| (pdf && value == LIVE_PDF_DATA_TYPE).then_some(LIVE_PDF_DATA_TYPE))
+        })
         .ok_or(ApiError::BadRequest)?;
     let declared = headers
         .get(CONTENT_LENGTH)
@@ -626,9 +640,21 @@ pub(crate) async fn put_live_media(
     if <[u8; 32]>::from(Sha256::digest(&bytes)) != sha256 {
         return Err(ApiError::BadRequest);
     }
+    let cap = if pdf {
+        let size = state
+            .db()
+            .current_sizes(&[doc])
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .first()
+            .map_or(0, |(_, size)| *size);
+        records::MAX_LIVE_MEDIA_BYTES.max(size.saturating_mul(LIVE_PDF_MEDIA_PER_BYTE))
+    } else {
+        records::MAX_LIVE_MEDIA_BYTES
+    };
     match state
         .db()
-        .put_live_media(doc, sha256, mime, &bytes)
+        .put_live_media(doc, sha256, mime, &bytes, cap)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
     {

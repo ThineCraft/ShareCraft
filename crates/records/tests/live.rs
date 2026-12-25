@@ -2811,7 +2811,13 @@ async fn live_media_round_trips_and_is_kept_once() {
     assert_eq!(db.live_media(s.doc, digest(1)).await.unwrap(), None);
     for _ in 0..2 {
         let put = db
-            .put_live_media(s.doc, digest(1), "image/png", b"picture")
+            .put_live_media(
+                s.doc,
+                digest(1),
+                "image/png",
+                b"picture",
+                MAX_LIVE_MEDIA_BYTES,
+            )
             .await
             .unwrap();
         assert_eq!(put, LiveMediaPut::Kept);
@@ -2843,8 +2849,9 @@ async fn live_media_is_capped_per_document() {
     .execute(db.test_pool())
     .await
     .unwrap();
-    let put =
-        |of: u8, bytes: &'static [u8]| db.put_live_media(s.doc, digest(of), "image/png", bytes);
+    let put = |of: u8, bytes: &'static [u8]| {
+        db.put_live_media(s.doc, digest(of), "image/png", bytes, MAX_LIVE_MEDIA_BYTES)
+    };
     assert_eq!(put(2, b"eleven byte").await.unwrap(), LiveMediaPut::Full);
     assert_eq!(db.live_media(s.doc, digest(2)).await.unwrap(), None);
     assert_eq!(put(3, b"ten bytes!").await.unwrap(), LiveMediaPut::Kept);
@@ -2857,7 +2864,15 @@ async fn live_media_is_capped_per_document() {
 async fn sweep_removes_old_media_of_closed_rooms_only() {
     let s = setup().await;
     let db = &s.test.db;
-    let put = || db.put_live_media(s.doc, digest(1), "image/png", b"picture");
+    let put = || {
+        db.put_live_media(
+            s.doc,
+            digest(1),
+            "image/png",
+            b"picture",
+            MAX_LIVE_MEDIA_BYTES,
+        )
+    };
     let sweep = || async {
         db.sweep_live(OffsetDateTime::now_utc())
             .await

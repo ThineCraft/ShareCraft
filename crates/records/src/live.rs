@@ -68,7 +68,8 @@ pub struct LiveSwept {
     pub media: u64,
 }
 
-/// The most bytes of live pictures one document keeps. They count against no site's quota.
+/// The fewest bytes of live media one document may keep; a caller may allow more (a PDF's
+/// stream data scales with the file). They count against no site's quota.
 pub const MAX_LIVE_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What [`Db::put_live_media`] did.
@@ -76,7 +77,7 @@ pub const MAX_LIVE_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 pub enum LiveMediaPut {
     /// The picture is kept, now or from before.
     Kept,
-    /// Keeping it would take the document past [`MAX_LIVE_MEDIA_BYTES`]; nothing was stored.
+    /// Keeping it would take the document past the cap it was given; nothing was stored.
     Full,
 }
 
@@ -1777,13 +1778,15 @@ impl Db {
     }
 
     /// Keeps a live room's picture of `doc` under its SHA-256, which the caller has checked. A
-    /// picture already kept stays as it is (same hash, same bytes), its age starting over.
+    /// picture already kept stays as it is (same hash, same bytes), its age starting over. A new
+    /// one is refused when the document's media would pass `cap` bytes.
     pub async fn put_live_media(
         &self,
         doc: DocId,
         sha256: [u8; 32],
         mime: &str,
         bytes: &[u8],
+        cap: u64,
     ) -> Result<LiveMediaPut, DbError> {
         let size = u64::try_from(bytes.len()).map_err(DbError::new)?;
         let mut tx = self.pool().begin().await?;
@@ -1809,7 +1812,7 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
             let total = u64::try_from(total).map_err(DbError::new)?;
-            if total.saturating_add(size) > MAX_LIVE_MEDIA_BYTES {
+            if total.saturating_add(size) > cap {
                 return Ok(LiveMediaPut::Full);
             }
             sqlx::query(
