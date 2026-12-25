@@ -29,6 +29,7 @@ export const BRIDGES = Object.freeze({
     prefix: 'wordcraft',
     query: 'host=parent',
     author: true,
+    live: 'wordcraft/1',
   }),
   pdfcraft: Object.freeze({ kind: 'craft-web-host', prefix: 'pdfcraft', query: 'host=parent&control', author: true }),
   // SolidCraft takes no author. Times in milliseconds: how often to look for its interface and

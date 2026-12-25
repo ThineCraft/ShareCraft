@@ -940,6 +940,158 @@ async fn report_caught_up(socket: &mut common::Socket) {
     send_live(socket, &LiveClientMsg::Heartbeat { seen: head }).await;
 }
 
+/// Lists WordCraft in `live_editors` and installs a stub build declaring `wordcraft/1`.
+fn live_wordcraft_config(config: &mut server::Config) {
+    live_config(config);
+    config.live_editors = vec![records::Editor::WordCraft];
+    config.live_checkpoint_quiet = Duration::from_millis(50);
+    let manifest_path = common::install_stub_editor(config, "wordcraft").join("editor.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["live"] = serde_json::json!({
+        "protocol": protocol::live::LIVE_PROTOCOL,
+        "format": "wordcraft/1",
+    });
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+/// A password-protected Word document is edited one person at a time (the owner's ruling): its
+/// stored file is a compound file, not a zip, and it opens in the file session, where Save works.
+#[tokio::test]
+async fn a_password_protected_word_document_opens_its_file_session() {
+    let server = spawn_server_config(live_wordcraft_config).await;
+    let ann = server.user("Ann").await;
+    let home = server.home_of(&ann).await;
+    let mut locked = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+    locked.resize(512, 0);
+    let mut session_of = Vec::new();
+    for (name, bytes) in [
+        ("locked.docx", locked),
+        ("open.docx", b"PK\x03\x04 a package".to_vec()),
+    ] {
+        let uploaded = server
+            .http(Some(&ann))
+            .post(server.url(&format!("/api/docs/upload?parent={}&name={name}", home.0)))
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(uploaded.status(), reqwest::StatusCode::CREATED, "{name}");
+        let id: serde_json::Value = uploaded.json().await.unwrap();
+        let answer: serde_json::Value = server
+            .http(Some(&ann))
+            .get(server.url(&format!("/api/docs/{}", id["id"].as_str().unwrap())))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(answer["editor"], "wordcraft", "{answer}");
+        session_of.push(answer["session"].clone());
+    }
+    assert_eq!(
+        session_of,
+        ["file", "live"],
+        "only the password-protected one keeps its seat"
+    );
+}
+
+#[tokio::test]
+async fn wordcraft_document_opens_a_live_room() {
+    const WORD: &str = "wordcraft/1";
+    let server = spawn_server_config(live_wordcraft_config).await;
+    let doc = new_doc();
+    let ann = server.user("Ann").await;
+    let bob = server.user("Bob").await;
+    server
+        .create_document(doc, "letter.docx", records::Editor::WordCraft, &ann)
+        .await;
+    share(&server, &ann, doc, &bob, "editor").await;
+    let answer: serde_json::Value = server
+        .http(Some(&ann))
+        .get(server.url(&format!("/api/docs/{}", doc.0)))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["session"], "live");
+
+    let mut sockets = Vec::new();
+    for user in [&ann, &bob] {
+        let mut socket = common::open_socket(server.addr, doc, user).await;
+        send_live(
+            &mut socket,
+            &LiveClientMsg::LiveJoin {
+                client: collab_core::ids::ClientId(uuid::Uuid::new_v4()),
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: WORD.to_owned(),
+                resume: None,
+                seen: None,
+                can_checkpoint: true,
+                build: protocol::live::LiveBuild::Browser,
+                returning_through: None,
+                engine: None,
+            },
+        )
+        .await;
+        next_live(&mut socket, |message| {
+            matches!(message, LiveServerMsg::LiveJoined { .. }).then_some(())
+        })
+        .await;
+        report_caught_up(&mut socket).await;
+        sockets.push(socket);
+    }
+    let mut bob_socket = sockets.pop().unwrap();
+    let mut ann_socket = sockets.pop().unwrap();
+
+    send_live(
+        &mut ann_socket,
+        &LiveClientMsg::Entry {
+            local: LocalNo(1),
+            seen: Seq(0),
+            format: WORD.to_owned(),
+            payload: "typed".to_owned(),
+        },
+    )
+    .await;
+    let relayed = next_live(&mut bob_socket, |message| match message {
+        LiveServerMsg::Entry { entry } => Some(entry),
+        _ => None,
+    })
+    .await;
+    assert_eq!(relayed.seq, Seq(1));
+    assert!(
+        matches!(&relayed.body, EntryBody::Change { payload, .. } if payload == "typed"),
+        "{relayed:?}"
+    );
+    send_live(&mut bob_socket, &LiveClientMsg::Heartbeat { seen: Seq(1) }).await;
+
+    let asked = ticket_to_either(
+        &mut ann_socket,
+        &mut bob_socket,
+        protocol::live::TicketPurpose::Write,
+    )
+    .await;
+    assert_eq!(asked.at, Seq(1));
+    let writer = if asked.first { &ann } else { &bob };
+    let session_data = b"wordcraft identities".to_vec();
+    let file = b"checkpoint document bytes".to_vec();
+    let revision =
+        saved_revision(upload_checkpoint(&server, writer, doc, &asked, &session_data, &file).await)
+            .await;
+    let loaded = server.db.db.load_live(doc).await.unwrap();
+    assert_eq!(loaded.unverified_checkpoints.len(), 1);
+    assert_eq!(loaded.unverified_checkpoints[0].revision, revision);
+    assert_eq!(loaded.unverified_checkpoints[0].session_data, session_data);
+}
+
 #[tokio::test]
 async fn second_participant_hash_verifies_the_checkpoint() {
     use sha2::Digest;
@@ -1196,6 +1348,50 @@ async fn ticket_to_either(
     }
 }
 
+/// The write ticket for `at` and the verify ticket sent with it, passing over tickets for
+/// other positions. The verifier is asked in the same moment as the writer, so both are at
+/// `at` however many changes follow before the upload.
+async fn write_and_verify_at(
+    first: &mut common::Socket,
+    second: &mut common::Socket,
+    at: Seq,
+) -> (Asked, Asked) {
+    let pick = |message: LiveServerMsg| match message {
+        LiveServerMsg::CheckpointTicket {
+            ticket,
+            purpose,
+            at,
+            base,
+            major,
+        } => Some((purpose, ticket, at, base, major)),
+        _ => None,
+    };
+    let (mut write, mut verify) = (None, None);
+    while write.is_none() || verify.is_none() {
+        let (on_first, (purpose, ticket, sent_at, base, major)) = tokio::select! {
+            found = next_live(first, pick) => (true, found),
+            found = next_live(second, pick) => (false, found),
+        };
+        if sent_at != at {
+            continue;
+        }
+        let asked = Some(Asked {
+            first: on_first,
+            ticket,
+            at: sent_at,
+            base,
+            major,
+        });
+        match purpose {
+            protocol::live::TicketPurpose::Write => write = asked,
+            protocol::live::TicketPurpose::Verify => verify = asked,
+        }
+    }
+    let (write, verify) = (write.unwrap(), verify.unwrap());
+    assert_ne!(write.first, verify.first, "the writer never verifies");
+    (write, verify)
+}
+
 /// Uploads `session_data` then `file` as the checkpoint `asked` names.
 async fn upload_checkpoint(
     site: &Site,
@@ -1347,18 +1543,12 @@ async fn stale_live_checkpoint_preserves_both_versions() {
 
     // A verified checkpoint at 1.
     send_change(&mut ann_socket, 1, 0, "one").await;
-    let write = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-    assert_eq!(write.at, Seq(1));
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(1)).await;
     let first_file = b"live workbook at one".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&server, holder(&write), doc, &write, b"ids-1", &first_file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
-    assert_ne!(
-        verify.first, write.first,
-        "the writer never verifies its own"
-    );
     verify_checkpoint(
         &server,
         holder(&verify),
@@ -1581,7 +1771,7 @@ fn plain_join() -> LiveClientMsg {
 /// it: no entry of the earlier session follows it.
 #[tokio::test]
 async fn a_base_ending_an_earlier_session_is_compacted() {
-    use protocol::live::{LiveBuild, TicketPurpose};
+    use protocol::live::LiveBuild;
     let server = spawn_server_config(|config| {
         live_config(config);
         config.live_checkpoint_quiet = Duration::from_millis(50);
@@ -1594,18 +1784,12 @@ async fn a_base_ending_an_earlier_session_is_compacted() {
     let holder = |asked: &Asked| if asked.first { &ann } else { &bob };
     send_change(&mut ann_socket, 1, 0, "one").await;
     send_change(&mut ann_socket, 2, 1, "two").await;
-    let write = loop {
-        let asked = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-        if asked.at == Seq(2) {
-            break asked;
-        }
-    };
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(2)).await;
     let file = b"live workbook at two".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&server, holder(&write), doc, &write, b"ids at two", &file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
     verify_checkpoint(&server, holder(&verify), doc, &verify, b"ids at two", &file).await;
 
     let catchup_of = |message: LiveServerMsg| match message {
@@ -1682,18 +1866,12 @@ async fn verified_checkpoint_survives_room_and_server_restart() {
     let holder = |asked: &Asked| if asked.first { &ann } else { &bob };
     send_change(&mut ann_socket, 1, 0, "one").await;
     send_change(&mut ann_socket, 2, 1, "two").await;
-    let write = loop {
-        let asked = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-        if asked.at == Seq(2) {
-            break asked;
-        }
-    };
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(2)).await;
     let file = b"live workbook at two".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&first, holder(&write), doc, &write, b"ids at two", &file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
     verify_checkpoint(&first, holder(&verify), doc, &verify, b"ids at two", &file).await;
     send_change(&mut ann_socket, 3, 2, "three").await;
     next_live(&mut ann_socket, |message| match message {
@@ -2123,19 +2301,25 @@ async fn saved_notice_follows_a_stored_checkpoint() {
         major: false,
         mismatch: false,
     };
-    for socket in [&mut ann_socket, &mut bob_socket] {
-        let saved = next_live(socket, |message| {
-            matches!(message, LiveServerMsg::Saved { .. }).then_some(message)
+    // Bob's verify ticket came with Ann's write ticket, before the notice.
+    let asked = std::cell::Cell::new(None);
+    for (is_bob, socket) in [(false, &mut ann_socket), (true, &mut bob_socket)] {
+        let saved = next_live(socket, |message| match message {
+            LiveServerMsg::Saved { .. } => Some(message),
+            LiveServerMsg::CheckpointTicket {
+                ticket,
+                purpose: protocol::live::TicketPurpose::Verify,
+                ..
+            } if is_bob => {
+                asked.set(Some(ticket));
+                None
+            }
+            _ => None,
         })
         .await;
         assert_eq!(saved, stored);
     }
-
-    let verify = next_live(&mut bob_socket, |message| match message {
-        LiveServerMsg::CheckpointTicket { ticket, .. } => Some(ticket),
-        _ => None,
-    })
-    .await;
+    let verify = asked.get().expect("Bob is asked to verify");
     let digest = sha2::Sha256::digest(&file)
         .iter()
         .map(|byte| format!("{byte:02x}"))

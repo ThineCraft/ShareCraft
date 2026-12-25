@@ -54,6 +54,11 @@ impl Env {
     /// A server with live GridCraft, the fake Graph with an empty library, and the library
     /// connected read and write. No background worker runs: the test syncs, holds and sends.
     async fn new() -> Env {
+        Env::with(|_| {}).await
+    }
+
+    /// As [`Env::new`], with `more` changing the server's settings too.
+    async fn with(more: fn(&mut server::Config)) -> Env {
         let fake = FakeGraph::start(Config::default()).unwrap();
         let bases = GraphBases::loopback(&fake.graph_base(), &fake.graph_base()).unwrap();
         let server = spawn_server_config_without_workers(|config| {
@@ -63,6 +68,7 @@ impl Env {
             config.live_heartbeat = Duration::from_secs(1);
             config.live_checkpoint_quiet = Duration::from_millis(50);
             config.room_grace = common::SHORT_GRACE;
+            more(config);
         })
         .await;
         let admin = server.admin("Ada Admin").await;
@@ -326,13 +332,18 @@ async fn send_live(socket: &mut common::Socket, message: &LiveClientMsg) {
 
 /// Joins `doc` as a capable browser editor; the catch-up's base revision.
 async fn join(env: &Env, doc: DocId) -> (common::Socket, Option<String>) {
+    join_as(env, doc, FORMAT).await
+}
+
+/// [`join`] with the editor's live `format`.
+async fn join_as(env: &Env, doc: DocId, format: &str) -> (common::Socket, Option<String>) {
     let mut socket = common::open_socket(env.server.addr, doc, &env.admin).await;
     send_live(
         &mut socket,
         &LiveClientMsg::LiveJoin {
             client: ClientId(Uuid::new_v4()),
             protocol: protocol::live::LIVE_PROTOCOL,
-            format: FORMAT.to_owned(),
+            format: format.to_owned(),
             resume: None,
             seen: None,
             can_checkpoint: true,
@@ -476,6 +487,85 @@ async fn other_files_keep_the_file_session() {
         .unwrap();
     assert_eq!(env.session_kind(book).await, "file");
     assert!(env.git(book).is_empty(), "nothing was stored in Git");
+}
+
+/// A password-protected Word document is edited one person at a time, judged by the bytes the
+/// library holds now, not its Git history: a save outside a room only queues its write, so a
+/// password taken off there must bring co-authoring back while Git still holds the protected
+/// version.
+#[tokio::test]
+async fn a_word_file_is_judged_by_its_held_bytes() {
+    const LOCKED: &[u8] = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1 a protected package";
+    let env = Env::with(common::enable_live_wordcraft).await;
+    let doc = env.held_file("letter.docx", b"PK\x03\x04 a package").await;
+    assert_eq!(env.session_kind(doc).await, "live");
+
+    // In the room someone saves it with a password: Git's current version is the protected one,
+    // and so is SharePoint's once the write is sent.
+    let (mut socket, _) = join_as(&env, doc, "wordcraft/1").await;
+    send_live(
+        &mut socket,
+        &LiveClientMsg::Entry {
+            local: LocalNo(1),
+            seen: Seq(0),
+            format: "wordcraft/1".to_owned(),
+            payload: "change 1".to_owned(),
+        },
+    )
+    .await;
+    let asked = write_ticket(&mut socket).await;
+    let (status, body) = upload(&env, doc, &asked, LOCKED).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    send_live(&mut socket, &LiveClientMsg::Leave).await;
+    drop(socket);
+    common::wait_out_grace().await;
+    assert_eq!(env.send_later().await, 1);
+    env.sync().await;
+    hold_due(&env.state).await;
+    assert_eq!(env.git_current(doc).await, BlobRef::of(LOCKED).sha256);
+    assert_eq!(env.session_kind(doc).await, "file", "one person at a time");
+
+    // The password comes off and the file is saved again in ShareCraft, outside a room: the
+    // write waits in the queue, and Git still holds the protected version.
+    const OPEN: &[u8] = b"PK\x03\x04 open again";
+    // The file session opens once the room has ended.
+    let mut tries = 0;
+    let mut seat = loop {
+        let mut seat = common::FileClient::open_as(&env.server, doc, &env.admin).await;
+        seat.pump_until(|c| c.joined || c.closed).await;
+        if seat.joined {
+            break seat;
+        }
+        tries += 1;
+        assert!(tries < 100, "the file session never opened");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let token = seat.token().expect("the file session's seat");
+    let (status, answer) = call(
+        &env.server,
+        &env.admin,
+        Method::GET,
+        &format!("/api/docs/{}", doc.0),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let base = answer["revision"].as_str().unwrap().to_owned();
+    let saved = env
+        .server
+        .http(Some(&env.admin))
+        .put(env.server.url(&format!("/api/docs/{}/content", doc.0)))
+        .query(&[("base", base.as_str())])
+        .header("x-sharecraft-seat", token)
+        .body(OPEN.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert!(saved.status().is_success(), "{}", saved.status());
+    seat.close().await;
+    assert_eq!(env.pending_blob(doc).await, Some(BlobRef::of(OPEN)));
+    assert_eq!(env.git_current(doc).await, BlobRef::of(LOCKED).sha256);
+    assert_eq!(env.session_kind(doc).await, "live", "edited together again");
 }
 
 #[tokio::test]

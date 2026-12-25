@@ -82,12 +82,17 @@ pub(crate) enum RoomKind {
     Live,
 }
 
-/// Which room opens a document of `editor`. Only a co-authoring editor (GridCraft) may use the
-/// live room; one-seat editors keep their file session and its whole-file return rule (C22)
-/// even when listed. `installed_live` says the installed build of the editor declares a live
-/// format; without it the document keeps its file session.
+/// Whether `editor` can be edited by several people at once.
+fn live_capable(editor: Editor) -> bool {
+    matches!(editor, Editor::GridCraft | Editor::WordCraft)
+}
+
+/// Which room opens a document of `editor`. Only a co-authoring editor ([`live_capable`]) may
+/// use the live room; one-seat editors keep their file session and its whole-file return rule
+/// (C22) even when listed. `installed_live` says the installed build of the editor declares a
+/// live format; without it the document keeps its file session.
 pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live: bool) -> RoomKind {
-    if editor == Editor::GridCraft && live_editors.contains(&editor) && installed_live {
+    if live_capable(editor) && live_editors.contains(&editor) && installed_live {
         RoomKind::Live
     } else if editor.is_file() {
         RoomKind::File
@@ -130,7 +135,8 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
 
 /// [`room_kind_for`] for the document `doc`: a GitHub file stored with Git LFS (D177) never
 /// opens in a live room, whose checkpoints could not be saved, but in the file session with a
-/// read-only seat (see [`crate::api::nodes::seat_may_edit`]).
+/// read-only seat (see [`crate::api::nodes::seat_may_edit`]). A WordCraft document whose stored
+/// file is a compound file, as a password-protected one is, opens in the file session too.
 ///
 /// # Errors
 /// `503 unavailable` when the records cannot say.
@@ -149,7 +155,93 @@ pub(crate) async fn room_kind_of(
     {
         return Ok(RoomKind::File);
     }
+    // A password-protected Word document is edited one person at a time (the owner's ruling):
+    // its file session keeps Save working, where a live room could not open it.
+    if kind == RoomKind::Live
+        && editor == Editor::WordCraft
+        && current_compound_file(state, doc, saves).await?
+    {
+        return Ok(RoomKind::File);
+    }
     Ok(kind)
+}
+
+/// The first bytes of an OLE compound file.
+const COMPOUND_FILE_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+
+/// Whether the current version of `doc` is a compound file rather than a zip package. A Word
+/// document saved with a password is one, and so is a Word 97-2003 file; WordCraft's live room
+/// opens neither. Only the first eight bytes are read.
+///
+/// A file of a connected library (SharePoint, file share, GitHub) is what the library holds now:
+/// its queued write, else the item. Its Git history is brought up to date only when a live room
+/// opens, so after the password is taken off in a file session Git still holds the protected
+/// version. When those bytes are not held, or cannot be read, Git's current version answers.
+async fn current_compound_file(
+    state: &AppState,
+    doc: DocId,
+    saves: SavesTo,
+) -> Result<bool, ApiError> {
+    if staged_kind(saves).is_some()
+        && let Some(start) = held_start(state, doc).await
+    {
+        return Ok(is_compound_file(&start));
+    }
+    stored_compound_file(state, doc).await
+}
+
+/// The first eight bytes a connected library's file holds now, when they are in the content
+/// store; `None` otherwise (a failure is logged).
+async fn held_start(state: &AppState, doc: DocId) -> Option<Vec<u8>> {
+    let blob = match crate::sharepoint_live::held_current_blob(state, NodeId(doc.0)).await {
+        Ok(blob) => blob?,
+        Err(error) => {
+            eprintln!(
+                "sharecraft-server: the held bytes of document {} could not be looked up: {error}",
+                doc.0
+            );
+            return None;
+        }
+    };
+    let blobs = std::sync::Arc::clone(state.blobs());
+    let read = tokio::task::spawn_blocking(move || {
+        let Some(file) = blobs
+            .store()
+            .open_blob(&blob.sha256)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let mut start = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 8), &mut start)
+            .map_err(|e| e.to_string())?;
+        Ok::<_, String>(Some(start))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|read| read);
+    read.unwrap_or_else(|error| {
+        eprintln!(
+            "sharecraft-server: the held bytes of document {} could not be read: {error}",
+            doc.0
+        );
+        None
+    })
+}
+
+/// Whether Git's current version of `doc` is a compound file.
+async fn stored_compound_file(state: &AppState, doc: DocId) -> Result<bool, ApiError> {
+    let Some(stored) = crate::api::content::blocking(state, move |store| store.load(doc)).await?
+    else {
+        return Ok(false);
+    };
+    let start =
+        crate::api::content::read_start(state, &stored.revision, &stored.content, 8).await?;
+    Ok(is_compound_file(&start))
+}
+
+fn is_compound_file(start: &[u8]) -> bool {
+    start.starts_with(&COMPOUND_FILE_MAGIC)
 }
 
 /// The queue kind of `saves` when a live room of it stages its checkpoints for the queue
@@ -1001,13 +1093,34 @@ mod tests {
     #[test]
     fn one_seat_return_remains_the_file_session_rule() {
         let all = Editor::ALL.to_vec();
-        for editor in [Editor::WordCraft, Editor::PdfCraft, Editor::SolidCraft] {
+        for editor in [Editor::PdfCraft, Editor::SolidCraft] {
             assert_eq!(room_kind(&all, editor, true), RoomKind::File, "{editor:?}");
         }
+        assert_eq!(room_kind(&all, Editor::WordCraft, true), RoomKind::Live);
+        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
+        assert_eq!(room_kind(&all, Editor::WordCraft, false), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::GridCraft, true), RoomKind::Live);
         assert_eq!(room_kind(&[], Editor::GridCraft, true), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::GridCraft, false), RoomKind::File);
         assert_eq!(room_kind(&all, Editor::Text, true), RoomKind::Text);
+    }
+
+    #[test]
+    fn wordcraft_opens_live_only_when_switched_on_and_its_build_is_live() {
+        let on = [Editor::WordCraft];
+        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::Live);
+        assert_eq!(room_kind(&on, Editor::WordCraft, false), RoomKind::File);
+        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
+    }
+
+    #[test]
+    fn gridcraft_switch_does_not_make_wordcraft_live() {
+        let on = [Editor::GridCraft];
+        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::File);
+        assert_eq!(
+            room_kind(&[Editor::WordCraft], Editor::GridCraft, true),
+            RoomKind::File
+        );
     }
 
     #[test]

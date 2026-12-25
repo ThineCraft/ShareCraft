@@ -130,6 +130,16 @@ async fn held_current(state: &AppState, node: NodeId) -> Result<Option<Held>, St
     }))
 }
 
+/// The content-store blob of the bytes a connected library's file holds now, as
+/// [`held_current`] finds them (its queued write, else the item), without asking the library.
+/// `None` when they are not held.
+pub(crate) async fn held_current_blob(
+    state: &AppState,
+    node: NodeId,
+) -> Result<Option<BlobRef>, String> {
+    Ok(held_current(state, node).await?.map(|held| held.blob))
+}
+
 /// Reads the file from SharePoint when nothing of it is held, before any lock is taken. A read
 /// that fails is answered to the caller who needs it; the others go on without.
 async fn fetch_unheld(

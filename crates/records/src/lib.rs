@@ -112,9 +112,10 @@ pub use list_tables::{
 pub use list_views::ViewWriteError;
 pub use live::{
     GoneReason, LIVE_CANCEL_BYTES, LIVE_KEEP_DAYS, LiveBehind, LiveCheckpointRow,
-    LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveParticipantRow,
-    LiveReturnTombstoneRow, LiveSessionDataRow, LiveSessionRow, LiveSwept,
-    MAX_UNVERIFIED_CHECKPOINTS, NewLiveCancel, NewLiveChange, NewLiveCheckpoint,
+    LiveCheckpointWriter, LiveDisputeMark, LiveEntryRow, LiveLoaded, LiveLocal, LiveMediaPut,
+    LiveParticipantRow, LiveReturnTombstoneRow, LiveSessionDataRow, LiveSessionRow, LiveSwept,
+    MAX_LIVE_MEDIA_BYTES, MAX_UNVERIFIED_CHECKPOINTS, NewLiveCancel, NewLiveChange,
+    NewLiveCheckpoint,
 };
 pub use microsoft::{
     AccountOutcome, EntraIdentity, MicrosoftLink, MicrosoftSignInError, MicrosoftSigninChange,

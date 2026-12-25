@@ -65,13 +65,15 @@ pub struct LiveManifest {
 }
 
 impl Manifest {
-    /// Whether this installed build advertises the server's live protocol and format.
+    /// Whether this installed build advertises the server's live protocol and its own editor's
+    /// format.
     #[must_use]
     pub fn live_format(&self) -> Option<&str> {
+        let expected = expected_live_format(&self.id)?;
         self.live
             .as_ref()
             .filter(|live| live.protocol == protocol::live::LIVE_PROTOCOL)
-            .filter(|live| live.format == "gridcraft/1")
+            .filter(|live| live.format == expected)
             .map(|live| live.format.as_str())
     }
     /// The Content-Security-Policy of this editor's files: its own files, WebAssembly, and the
@@ -94,6 +96,16 @@ impl Manifest {
             quoted(&self.script_hashes),
             quoted(&self.style_hashes),
         )
+    }
+}
+
+/// The only change format this server takes from the editor `id`; `None` for an editor that
+/// cannot be edited together.
+fn expected_live_format(id: &str) -> Option<&'static str> {
+    match id {
+        "gridcraft" => Some("gridcraft/1"),
+        "wordcraft" => Some("wordcraft/1"),
+        _ => None,
     }
 }
 
@@ -382,5 +394,32 @@ mod tests {
         manifest.live.as_mut().unwrap().protocol = protocol::live::LIVE_PROTOCOL;
         manifest.live.as_mut().unwrap().format = "gridcraft/2".to_owned();
         assert_eq!(manifest.live_format(), None);
+    }
+
+    #[test]
+    fn manifest_live_format_must_be_its_own_editors() {
+        let mut manifest = serde_json::from_str::<Manifest>(include_str!(
+            "../../../xtask/tests/fixtures/editor.json"
+        ))
+        .unwrap();
+        for (id, format, live) in [
+            ("gridcraft", "gridcraft/1", true),
+            ("wordcraft", "wordcraft/1", true),
+            ("wordcraft", "gridcraft/1", false),
+            ("gridcraft", "wordcraft/1", false),
+            ("wordcraft", "wordcraft/2", false),
+            ("pdfcraft", "pdfcraft/1", false),
+        ] {
+            manifest.id = id.to_owned();
+            manifest.live = Some(LiveManifest {
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: format.to_owned(),
+            });
+            assert_eq!(
+                manifest.live_format(),
+                live.then_some(format),
+                "{id} saying {format}"
+            );
+        }
     }
 }

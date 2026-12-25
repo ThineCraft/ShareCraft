@@ -383,6 +383,23 @@ test('an_engine_mismatch_stops_the_page_and_does_not_reconnect', () => {
   });
 });
 
+test('a_password_protected_document_stops_the_page_for_its_file_session', () => {
+  const notices = [];
+  const { page, socket, sockets, clock, seen } = live({ handlers: { notice: (notice) => notices.push(notice) } });
+  page.fromEditor({ type: 'gridcraft:live-notice', notice: { kind: 'encrypted' } });
+  assert.deepEqual(seen.stopped, ['encrypted'], 'the page leaves live mode for good');
+  assert.deepEqual(notices, [], 'not shown as a change that cannot be applied');
+  const sent = socket().sent.length;
+  page.fromEditor({ type: 'gridcraft:live-send', frame: '{"type":"heartbeat","seen":1}' });
+  assert.equal(socket().sent.length, sent, 'nothing more goes to the room');
+  clock.advance(600_000);
+  assert.equal(sockets.made.length, 1, 'no reconnect');
+  const stop = liveNotice('stop', 'encrypted', CTX);
+  assert.equal(stop.role, 'alert');
+  assert.match(stop.text, /one person at a time/);
+  assert.deepEqual(stop.actions, ['reload'], 'a reload opens it with its Save');
+});
+
 test('a_reset_closes_and_reconnects_after_back_off', () => {
   const { page, socket, sockets, clock, seen } = live();
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'desync' });
@@ -746,9 +763,9 @@ test('live_notice_wording_for_each_kind', () => {
     ['editor', { kind: 'cannot_open' }, "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
     ['editor', { kind: 'incompatible' }, 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['editor', { kind: 'build_refused' }, "Editing together isn't available in the desktop app yet.", 'alert'],
-    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
-    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
-    ['stop', 'engine_mismatch', 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
+    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
+    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
+    ['stop', 'engine_mismatch', 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
     // The server messages the page peeks at.
     ['server', { type: 'changes_paused', entries: 10, bytes: 99 }, 'Changes are paused until the latest version is saved. A lot of changes are waiting to go into the stored file.', 'status'],
     ['server', { type: 'returning', participant: 4 }, "Changes Ann Tester made while away are arriving. The version before them is kept.", 'status'],
@@ -771,6 +788,8 @@ test('live_notice_wording_for_each_kind', () => {
     ['stop', 'incompatible', 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['stop', 'build_refused', "Editing together isn't available in the desktop app yet.", 'alert'],
     ['stop', 'cannot_open', "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
+    ['stop', 'encrypted', 'Password-protected documents are edited one person at a time. Reload to edit this one.', 'alert'],
+    ['editor', { kind: 'encrypted' }, 'Password-protected documents are edited one person at a time. Reload to edit this one.', 'alert'],
     ['stop', 'not_answering', "The editor isn't answering.", 'alert'],
   ];
   for (const [source, value, text, role] of rows) {
@@ -986,4 +1005,66 @@ test('the_page_hears_resets_saves_and_its_own_changes', async () => {
   assert.deepEqual(saving, [true, false]);
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'unavailable' });
   assert.deepEqual(resets, ['unavailable']);
+});
+
+test('media put is uploaded and answered', async () => {
+  let answer = new Response(null, { status: 204 });
+  const { page, fetched } = live({
+    routes: { '/api/docs/doc-1/live-media/': () => answer },
+  });
+  const bytes = new Uint8Array([1, 2, 3]);
+  page.fromEditor({ type: 'gridcraft:live-media-put', sha256: SHA, mime: 'image/png', bytes });
+  await settle();
+  const call = fetched.calls.at(-1);
+  assert.equal(call.url, `/api/docs/doc-1/live-media/${SHA}`);
+  assert.equal(call.init.method, 'PUT');
+  assert.equal(call.init.credentials, 'same-origin');
+  assert.equal(call.init.headers['content-type'], 'image/png');
+  assert.deepEqual([...call.init.body], [1, 2, 3]);
+  assert.deepEqual(page.posted.at(-1), { type: 'gridcraft:live-media-stored', sha256: SHA, ok: true });
+
+  for (const refused of [new Response(null, { status: 507 }), null]) {
+    answer = refused;
+    page.posted.length = 0;
+    page.fromEditor({ type: 'gridcraft:live-media-put', sha256: SHA, mime: 'image/png', bytes });
+    await settle();
+    assert.deepEqual(page.posted, [{ type: 'gridcraft:live-media-stored', sha256: SHA, ok: false }]);
+  }
+
+  const before = fetched.calls.length;
+  for (const bad of [
+    { sha256: '../content', mime: 'image/png', bytes },
+    { sha256: SHA, mime: 7, bytes },
+    { sha256: SHA, mime: 'image/png', bytes: [1] },
+    { sha256: SHA, mime: 'image/png', bytes: new Uint8Array(32 * 1024 * 1024 + 1) },
+  ]) {
+    assert.equal(parseLiveEditorMessage('gridcraft', { type: 'gridcraft:live-media-put', ...bad }), null);
+    page.fromEditor({ type: 'gridcraft:live-media-put', ...bad });
+  }
+  assert.equal(parseLiveEditorMessage('gridcraft', { type: 'gridcraft:live-media-get', sha256: 'AB'.repeat(32) }), null);
+  await settle();
+  assert.equal(fetched.calls.length, before);
+});
+
+test('media get posts the bytes or failed', async () => {
+  let answer = new Response(new Uint8Array([4, 5]), { status: 200 });
+  const { page, fetched } = live({
+    routes: { '/api/docs/doc-1/live-media/': () => answer },
+  });
+  page.fromEditor({ type: 'gridcraft:live-media-get', sha256: SHA });
+  await settle();
+  assert.equal(fetched.calls.at(-1).url, `/api/docs/doc-1/live-media/${SHA}`);
+  const got = page.posted.at(-1);
+  assert.equal(got.type, 'gridcraft:live-media');
+  assert.equal(got.sha256, SHA);
+  assert.deepEqual([...got.bytes], [4, 5]);
+  assert.equal('failed' in got, false);
+
+  for (const refused of [new Response(null, { status: 404 }), null]) {
+    answer = refused;
+    page.posted.length = 0;
+    page.fromEditor({ type: 'gridcraft:live-media-get', sha256: SHA });
+    await settle();
+    assert.deepEqual(page.posted, [{ type: 'gridcraft:live-media', sha256: SHA, failed: true }]);
+  }
 });

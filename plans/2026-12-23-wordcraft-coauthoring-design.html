@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-authoring in WordCraft: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-authoring in WordCraft: design</h1>
+<p class="sub">Design, 23 December 2026. Step 7 of the owner&rsquo;s order (co-authoring in WordCraft, PdfCraft and SolidCraft), started while the Microsoft sign-in waits for a real-tenant test and before the installers. Builds on GridCraft&rsquo;s browser co-authoring (<code>co-authoring-approach.html</code>, <code>plans/2026-11-16</code> to <code>2026-11-19-gridcraft-coauthoring-g1</code>&ndash;<code>g5</code>) and desktop co-editing (<code>plans/2026-12-21-gridcraft-desktop-coediting-design.html</code>). Decisions D469 to D490. <em>Owner</em> marks a decision the owner made in conversation on the date given; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>Status, 25 December 2026.</b> Plan 1 (browser) built and reviewed; tried on a local server (WordCraft 809cdf0, ShareCraft 42c8cb4) with three people in one built-in browser pane. The pane runs only the front tab, so a tab in the background stops sending until it is shown again; that affected the results marked below.</p>
+<div class="scroll"><table>
+<thead><tr><th>Check (section 8)</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td>Different paragraphs</td><td>Passed: words reach the others within about a second; checkpoints verified until the picture (see last row).</td></tr>
+<tr><td>Typing in a held paragraph</td><td>Passed: nothing changes; margin bar and &ldquo;Cara Tester is editing this paragraph&rdquo;.</td></tr>
+<tr><td>Race for one free paragraph</td><td>Happened by accident (Bob&rsquo;s tab in the background): Cara kept it, Bob&rsquo;s text was taken back with &ldquo;Cara Tester is editing that paragraph, so your change wasn&rsquo;t made.&rdquo; The <em>Copy my text</em> offer was not seen; it may have shown while the tab was hidden. Not checked within 100 ms.</td></tr>
+<tr><td>Enter mid-paragraph while another types next door</td><td>Passed: both edits intact and in order in every tab.</td></tr>
+<tr><td>Delete across three free paragraphs, then across a held one</td><td>Passed: the held case is refused whole with a notice; the free case works once the hold ends.</td></tr>
+<tr><td>Personal undo</td><td>Passed: only Ann&rsquo;s typing went; Bob&rsquo;s stayed.</td></tr>
+<tr><td>3 MB picture</td><td>Passed: the others see it; the stored checkpoint holds it as <code>word/media/sha256-&hellip;png</code>. Placeholder stage not seen.</td></tr>
+<tr><td>Table cells and adding a row</td><td>Not tried.</td></tr>
+<tr><td>Browser killed while holding</td><td>Passed as designed, with a gap: the hold went stale only after someone wrote an entry elsewhere, because log time moves only with entries. A lone remaining person who tries only that paragraph stays locked out. <b>Fixed</b> (WordCraft eb00c9d, D475): rechecked with ShareCraft 0566f93; Bob&rsquo;s tab closed while holding, Ann was refused at once, the bar went by itself after about 30 s with nobody typing, and Ann then typed there.</td></tr>
+<tr><td>Disconnect for 20 s</td><td>Seen in passing: a tab that dropped out while hidden came back with &ldquo;Welcome back. The changes you made while away have been added.&rdquo; Not tried deliberately.</td></tr>
+<tr><td>Reload</td><td>Passed: the reloaded tab shows the same document.</td></tr>
+<tr><td>Encrypted .docx</td><td>Passed on the server side: a file with the compound-file signature gets a one-at-a-time seat and no live session.</td></tr>
+<tr><td>Performance (300 pages, under 5 ms)</td><td>Not measured: the browser build logs at Info, so the debug timing line is not shown, and command round trips in the hidden pane (200&ndash;400 ms even for a 6-line document) measure the pane, not WordCraft.</td></tr>
+<tr><td>Checkpoint verification</td><td>Finding: after the picture, no checkpoint was verified again. A verifier can answer only at the exact log position asked (<code>collab-live</code> <code>require_agreed</code>); Cara had moved one entry on (&ldquo;agreed state at Seq(26) is unavailable (agreed Seq(27))&rdquo;), and a verifier that misses or fails one ticket is never asked again until it rejoins (<code>live_room.rs</code> <code>lapsed</code>). Shared with GridCraft; background tabs make it worse here. <b>Fixed</b> (ShareCraft a3ca9b9, 593a124, 0566f93): the verifier is asked at the same moment as the writer, a failed answer shuts it out of that checkpoint only, and nothing is verified while a dispute is open. Rechecked while Ann typed every few seconds: checkpoints 51, 52, 55 and 57 were each verified in the second they were written. Checkpoints written after Bob left had no second editor and stay unverified until someone joins, as before. On the first open after the upgrade, checkpoint 51 written by the old build disagreed with the new build&rsquo;s bytes and was settled as a dispute with disputed copies: an editor upgrade during a live session with unverified checkpoints does that.</td></tr>
+</tbody></table></div>
+<p><b>In one paragraph.</b> Several people open the same Word document in ShareCraft and edit it at once. Each paragraph can be edited by one person at a time: the first to type in it holds it, others see a coloured bar with that person&rsquo;s initials beside it and their caret inside it, and see the words appear about twice a second. When the holder moves on, the paragraph is free again. Underneath, every block in the document gets a lasting identity; after each command WordCraft compares the blocks it touched with how they were, and sends the new content of those blocks (not the command) through the same live room GridCraft uses. Every editor applies the same entries in the same order and so holds the same document, which lets ShareCraft&rsquo;s existing checkpoints save it. This design covers the browser; desktop WordCraft joins the same room in a second plan, reusing GridCraft&rsquo;s desktop pieces.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> The owner is using ShareCraft for a customer and wants Office-style co-authoring across the Craft apps. GridCraft has it in the browser and on the desktop. WordCraft today gives a Word document one editing seat (<code>crates/server/src/ws.rs:89-97</code>; <code>SHARECRAFT_LIVE_EDITORS</code> accepts only <code>gridcraft</code>), so a second person can only read.</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>Two or more people edit one <code>.docx</code> in ShareCraft&rsquo;s browser editor at the same time.</li>
+<li>Typing shows for everyone else within about a second; everyone&rsquo;s caret and the paragraph they hold are visible.</li>
+<li>Splitting and joining paragraphs (Enter, Backspace at the start), deleting a range, pasting, formatting, styles, lists, tables, headers and footers, comments, tracked changes and pictures all work while others are in the document.</li>
+<li>Each person&rsquo;s Undo undoes their own edits, not other people&rsquo;s.</li>
+<li>The file in ShareCraft stays current through the room&rsquo;s checkpoints, as with GridCraft.</li>
+<li>The second plan lets desktop WordCraft, opened through DriveCraft, join the same room.</li>
+</ul>
+<h3>Not in this design</h3>
+<ul class="band">
+<li>Two people typing in the same paragraph at once (D469). The paragraph is the unit.</li>
+<li>Stage 3&rsquo;s metadata-and-history work (<code>sequencing.html:101-104</code>: A01, A02, A03, A19 and the rest of A13, A07 and A17).</li>
+<li>Co-authoring in PdfCraft and SolidCraft.</li>
+<li>A shared live-seat library for all editors (D488).</li>
+</ul>
+<h3>Must not happen</h3>
+<ul class="band">
+<li>Two people&rsquo;s edits to the same paragraph silently overwriting each other.</li>
+<li>Undo removing someone else&rsquo;s work.</li>
+<li>Editors drifting apart, so the checkpoint writer and verifier disagree and the session stops.</li>
+<li>Typing that feels slow for the person typing. Their own keystrokes always show at once.</li>
+<li>Work lost without a word: if an edit cannot be kept, the person is told and can copy their text.</li>
+</ul>
+
+<div class="note">
+<p><b>Departure from the earlier plan.</b> <code>co-authoring-approach.html:278-281</code> and <code>sequencing.html:103</code> planned WordCraft co-authoring with two people typing in the same paragraph, by shifting offsets with <code>collab-text</code>. The owner chose one person per paragraph on 23 December 2026 (D469). Same-paragraph typing can be added later on top of this design: identities, the room and the change format stay.</p>
+</div>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>Trade-off</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>1. Send changed blocks.</b> After each command, compare the touched blocks with their state before; send the new content by block identity.</td><td>Keeps all ~690 commands unchanged; anything they do inside held paragraphs is shared automatically. Costs: a diff after each command (cheap, since blocks are shared <code>Arc</code>s), and entries are bigger than a command.</td><td><b>Chosen</b> (D470, owner, 23 December 2026)</td></tr>
+<tr><td><b>2. Commands describe their change.</b> Teach each command to report what it did (as GridCraft&rsquo;s shared commands do).</td><td>Most precise, smallest entries; but each of ~690 commands needs work now and every later command too.</td><td>Not chosen</td></tr>
+<tr><td><b>3. Send the whole file every few seconds.</b></td><td>Close to today&rsquo;s file session; no live typing, and saves overwrite each other.</td><td>Ruled out: not co-authoring</td></tr>
+</tbody></table></div>
+<p><b>Order.</b> Browser first, then desktop (D471, owner, 23 December 2026).</p>
+
+<h2>3. How it works</h2>
+
+<h3>3.1 Identities</h3>
+<ul class="band">
+<li><b>D472 (Claude&rsquo;s call).</b> Every block (paragraph or table) in every story has a lasting identity. That includes blocks inside table cells, headers, footers, footnotes, endnotes, comment text and text boxes. Identities are <code>collab-live</code> <code>LiveId</code>s (participant, counter). Blocks in the base file get participant 0, numbered in document order when the base is loaded, so every editor gives the same block the same identity. New blocks use the creating participant&rsquo;s <code>IdMaker</code>.</li>
+<li>Identities live in the live adapter, beside the document, not in the <code>.docx</code>. They <b>do</b> survive checkpoints: the checkpoint&rsquo;s session data (the part of a checkpoint only editors read, up to 8 MiB) carries every container&rsquo;s identity list, each block&rsquo;s version (D489), current holds with their last-activity stamps (D475), and the revision identities (D490), as GridCraft&rsquo;s checkpoints carry its workbook identities (<code>WorkbookIds::from_session_data</code>). Entries written after a checkpoint therefore still find their blocks, and someone joining later sees who holds what. Only a file with no session data (the first live open of a file) is numbered in document order with participant 0.</li>
+<li>Each container (the body, each part, each table cell) keeps an ordered identity list (<code>collab-live</code> <code>OrderedIds</code> or equivalent).</li>
+<li>Table rows and cells get no identity of their own; a table changes as one block (D478).</li>
+</ul>
+
+<h3>3.2 Holding a paragraph</h3>
+<ul class="band">
+<li><b>D473 (Claude&rsquo;s call). Holds are log entries.</b> The live protocol has no lock (<code>protocol/src/live.rs</code>). A hold is an entry like any other, so every editor learns about holds in the same order and decides the same way. The first hold in log order wins.</li>
+<li><b>D474 (Claude&rsquo;s call). Taking a hold.</b> A hold is taken on the first edit to a paragraph, not by placing the caret there, so readers lock nothing. The first change entry for a paragraph carries its hold. A command that touches several paragraphs (deleting across them, Replace All, accepting all changes) takes holds on all of them in the same entry. It is refused if any of them is held by someone else.</li>
+<li><b>D475 (Claude&rsquo;s call). Letting go.</b> A hold ends in four ways. The holder&rsquo;s caret leaves the paragraph, or the holder makes no edit in it for 10 seconds; either sends a release entry. The holder leaves the room, which sends releases before <code>Leave</code>. Or a hold goes stale: another person may take it once 30 seconds of log time have passed since the holder&rsquo;s last <i>hold</i> or <i>keep</i> entry. While a person holds paragraphs and keeps editing, they send a small <code>keep</code> entry every 10 seconds. Changed after the try-out (25 Dec 2026): log time moves with every stamped entry, whether or not it has an effect, so every entry reads its server stamp and your own confirmed entry is re-run with it. When another person&rsquo;s hold is stale by an editor&rsquo;s own estimate of log time but not yet by the log, that editor sends one plain <code>keep</code> (at most every 10 seconds) to move the clock; it takes nothing, and the stale hold&rsquo;s bar goes. A content entry counts as a sign of life for its holder only where the apply rules say so. The saved modified date follows a separate stamp that only content entries move. That rule needs only the log, so every editor agrees, and it covers crashed or vanished holders even when nobody else writes.</li>
+<li><b>Losing a race.</b> Two people can start typing in the same free paragraph within the same moment. The person whose hold lands second sees their typing undone when the first person&rsquo;s entry arrives, because their entries apply with no effect. WordCraft tells them &ldquo;<i>Name</i> started editing this paragraph first&rdquo; and offers <b>Copy my text</b> (D476, Claude&rsquo;s call). This should be rare, because other people&rsquo;s holds show in the margin before anyone types.</li>
+<li><b>Typing in someone else&rsquo;s paragraph.</b> A command that would change a paragraph held by someone else is refused before it runs. A short notice says &ldquo;<i>Name</i> is editing this paragraph&rdquo;, and nothing changes.</li>
+<li><b>New paragraphs.</b> A paragraph made by Enter or paste is held by its maker at once.</li>
+</ul>
+
+<h3>3.3 The change entries</h3>
+<p>The live format is <code>wordcraft/1</code>. The payload is strict JSON with a version, as GridCraft&rsquo;s is: unknown fields are refused and duplicate keys are refused. Entry kinds:</p>
+<div class="scroll"><table>
+<thead><tr><th>Kind</th><th>Carries</th><th>Applies when</th></tr></thead>
+<tbody>
+<tr><td><code>hold</code> / <code>release</code></td><td>Block identities</td><td>Hold: each block is free, or stale (D475), or already the sender&rsquo;s. Release: the sender holds it.</td></tr>
+<tr><td><code>blocks</code></td><td>For each container it touches, a list of: replace <i>id</i> with content; insert content with new <i>ids</i> after <i>id</i> (or at the start); remove <i>ids</i>. Holds for the touched blocks, each block&rsquo;s base version (D489), and any new parts, comment fields, picture references and tracked-change records the command made (D490).</td><td>Every replaced or removed block is held by the sender, or becomes held by this entry. Every anchor block exists. Otherwise the whole entry has no effect.</td></tr>
+<tr><td><code>part</code></td><td>A whole document-level part: styles, numbering, settings, final section properties, the revisions list, or core properties. Also the creation or removal of a header, footer, note or comment part, with its blocks.</td><td>Always. The last entry wins (D479).</td></tr>
+<tr><td><code>comment</code></td><td>One comment&rsquo;s fields (author, date, parent, resolved) by its id.</td><td>Always. The last entry wins.</td></tr>
+<tr><td><code>media</code></td><td>A picture&rsquo;s content hash, its type and its size; no bytes (D481).</td><td>Always.</td></tr>
+</tbody></table></div>
+<ul class="band">
+<li><b>D489 (Claude&rsquo;s call). Every replace says what it replaced.</b> Each block has a version number. It starts at 0 and goes up by one each time an entry changes that block, in log order, so every editor counts the same. A replace or remove carries the version it was made from, and applies only if the block still has that version. This protects against a late entry. For example, A goes offline, B takes the stale paragraph and edits it, and then A&rsquo;s old entry arrives. It has no effect, and A is told and can copy their text. Undo (D484) uses the same check when it applies, not only on the author&rsquo;s copy.</li>
+<li><b>D490 (Claude&rsquo;s call). One command, one entry.</b> Everything a command changes travels in one entry. That covers blocks in several containers (body, cells, parts), new or removed parts (a footnote, a comment, a header), comment fields, picture references and tracked-change records. The entry applies whole or not at all, so a lost race leaves no orphan footnote or comment, and renumbering (D480) can reach every reference. Tracked-change records get identities like blocks. An entry adds or removes records by identity, and the runs that point at them are rewritten to the local index when it applies. The revisions list is never sent whole. A standalone <code>part</code> entry (a style edit, say) remains last-wins.</li>
+<li><b>Split and join.</b> Enter in the middle of a held paragraph becomes one <code>blocks</code> entry: replace the paragraph with its first half, and insert the second half as a new block. Backspace at the start of a paragraph joins it to the one before; that needs both held, so it is refused if the previous paragraph is someone else&rsquo;s.</li>
+<li><b>D477 (Claude&rsquo;s call). Typing pace and the draft layer.</b> While someone types, the replace for their paragraph is sent at most every 500 ms, and at once when the caret leaves the paragraph or another kind of command runs. Their own screen updates on every keystroke. Keystrokes not yet sent sit in a <b>draft layer</b>: new content for paragraphs the person holds, kept beside the live client. It is put back on top after every rewind, and after every remote entry is applied. That is safe because nobody else can change a paragraph you hold. When the draft is sent, it becomes an ordinary entry and the layer empties. If the hold is lost (D476), the layer is dropped and the text is offered for copying. At 2 entries a second per typist, five people typing for two minutes make about 1,200 entries. That is well under the log&rsquo;s 4,000-entry warning, and a checkpoint is due at least every 120 seconds (<code>live_room.rs:59-60</code>).</li>
+<li><b>D478 (Claude&rsquo;s call). Tables.</b> Paragraphs inside a table cell are held and replaced on their own, like any paragraph, so people can type in different cells of one table at once. Changing the table&rsquo;s structure or table properties (rows, columns, merges, widths, borders) holds the whole table: every paragraph in it must be free or the sender&rsquo;s. That sends the whole table as one block. A table whose content exceeds the 256 KiB entry limit (<code>MAX_PAYLOAD_BYTES</code>) can still be typed in cell by cell, but its structure cannot be changed while others are in the document. The notice says so.</li>
+<li><b>D479 (Claude&rsquo;s call). Document-level parts.</b> Styles, numbering definitions, settings and section properties are not held. The last change in log order wins, and it is sent as the whole part. Such changes are rare and quick, and the person who makes one sees the result. A section break is part of the paragraph that ends the section (<code>section.rs</code>), so it travels with that paragraph.</li>
+<li><b>D480 (Claude&rsquo;s call). Numbers chosen by two people.</b> Part ids, comment ids and numbering ids come from &ldquo;the next free number&rdquo; (<code>document.rs:442-457</code>, <code>edit.rs:1890-1895</code>), so two people can choose the same one. The entry carries the numbers its author chose. When it applies, a number that is already taken by something else is renumbered to the next free one, together with the references inside the same entry. The order is the same everywhere, so the result is too.</li>
+<li><b>D481 (Claude&rsquo;s call). Pictures.</b> A pasted screenshot is often larger than the 256 KiB entry limit. Pictures are named by their SHA-256, not <code>image{n}</code>. Before sending the entry that uses a picture, the editor uploads the bytes to a new ShareCraft endpoint for that document: <code>PUT /api/docs/{id}/live-media/{sha256}</code>, at most 32 MiB, for editors only. Applying an entry never waits: it records the hash. The other editors fetch the bytes from <code>GET</code> on the same address in the background, and draw a grey placeholder until they arrive. The fingerprint covers the hash only. Before an editor writes or verifies a checkpoint, it fetches any missing bytes. If that fails, it answers <code>CheckpointFailed</code> and the server offers the ticket again later. Checkpoints include the pictures as usual. Uploaded pictures that no checkpoint uses are swept with the log&rsquo;s retention.</li>
+</ul>
+
+<h3>3.4 Every editor holds the same document</h3>
+<ul class="band">
+<li><b>D482 (Claude&rsquo;s call). The entry is the truth, also for its author.</b> A local command runs on a working copy. The editor compares the result with the start, builds the entry, and then changes the shared document only by applying that entry, through <code>collab-live</code>&rsquo;s show-at-once path. So the author&rsquo;s document is built exactly as everyone else&rsquo;s is. This matters because blocks rebuilt from JSON lose WordCraft&rsquo;s <code>kept</code> round-trip markup, which is never serialised. The author drops it too, so all editors hold the same thing.</li>
+<li><b>Finding what changed.</b> Compare each container&rsquo;s block list before and after: a block that is the same <code>Arc</code> did not change; others are compared by value. Parts are compared the same way. An unchanged block costs a pointer check, so one keystroke in a 300-page document costs about one comparison per block. Builders check that no command rebuilds untouched blocks (see 8).</li>
+<li><b>Commands that change no content</b> (moving the caret, zoom, view options, find) send nothing.</li>
+<li><b>Commands refused while others are present:</b> any command that would replace the whole document (open, insert file, compare-and-merge into this file). Each gets a short notice.</li>
+<li><b>Agreement checks.</b> As with GridCraft, editors exchange a fingerprint of the document every 64 entries (<code>AGREEMENT_EVERY</code>). The fingerprint is a hash of the serialised body, parts, styles, numbering and media hashes. If it disagrees, the room resyncs from the last checkpoint.</li>
+<li><b>D483 (Claude&rsquo;s call). Byte-identical checkpoints.</b> One editor writes the checkpoint and a second checks it byte for byte. So the <code>.docx</code> writer must give the same bytes from the same document on every editor and build. Saving in a live room sets the modified time from the checkpoint&rsquo;s log stamp, the last-modified-by name from the last content entry (each entry that changes content carries its author&rsquo;s display name, because <code>apply</code> sees only a participant number and a verifier may never have seen that person in the people list), and the revision number from the log position. Zip entry times are fixed. AutoCorrect and other preference-driven behaviour happen only on the author&rsquo;s side, before the entry is built, so they never run when entries are applied.</li>
+</ul>
+
+<h3>3.5 Undo</h3>
+<ul class="band">
+<li><b>D484 (Claude&rsquo;s call). Each person undoes their own edits.</b> WordCraft&rsquo;s undo today swaps in a whole earlier document (<code>history.rs:233-256</code>), which would take back everyone&rsquo;s work. In a live room, each person has a history of their own actions, up to 100. Each action records the blocks and parts it changed, before and after. Undo sends a new entry that puts back the &ldquo;before&rdquo; content, but only for blocks that still hold this person&rsquo;s &ldquo;after&rdquo; and that are free or theirs. Blocks someone has changed since are left alone, and the notice says how many. Redo works the same way in reverse. Typing in one paragraph is one action, as it is today.</li>
+<li>A history is cleared when a resync or reload replaces the document, as GridCraft&rsquo;s is.</li>
+<li>Alone in a file, undo works the same way. This keeps one code path.</li>
+</ul>
+
+<h3>3.6 What people see</h3>
+<pre>  | Quarterly report                        |
+AL| Sales rose in all three regions, led by |   &larr; Ana holds this paragraph:
+AL| the north, where the new store opened|  |     coloured bar, initials, her caret
+  |                                         |
+  | Costs stayed flat. We expect them to    |   &larr; free paragraph
+  | rise next quarter.                      |
+SK| Staffing will grow by two in Q3.|       |   &larr; Sam&rsquo;s paragraph
+</pre>
+<ul class="band">
+<li>A coloured bar in the left margin, in the person&rsquo;s room colour, with their initials, beside every paragraph they hold. Their caret and selection show in their colour. Hovering the bar shows their name.</li>
+<li>Clicking into someone else&rsquo;s paragraph is allowed (to read, select and copy). Typing there shows &ldquo;<i>Name</i> is editing this paragraph&rdquo; next to the caret for a few seconds.</li>
+<li>The people list in ShareCraft&rsquo;s toolbar is the one GridCraft uses.</li>
+<li><b>D485 (Claude&rsquo;s call). Carets.</b> Presence notes carry the block identity and byte offset of the caret and of the selection&rsquo;s other end, sent at most every 100 ms. They stay under the 1,024-byte limit. Others place the caret by identity, so remote edits elsewhere do not move it.</li>
+<li><b>Your own caret.</b> When others insert or remove blocks, your caret stays in the same block by identity. Only a paragraph you hold changes under your caret, and only you change it.</li>
+</ul>
+
+<h2>4. The browser bridge</h2>
+<ul class="band">
+<li>WordCraft&rsquo;s web host (<code>apps/wordcraft-web/src/host.rs</code>) learns the same <code>&lt;prefix&gt;:live-*</code> messages as GridCraft&rsquo;s: start, open, frame, closed, tick, base, people and stop from the page; send, reset, load, checkpoint, hash, notice and state from the editor. ShareCraft&rsquo;s <code>web/live-host.js</code> is already editor-agnostic, so the page owns the socket, back-off and HTTP as it does for GridCraft.</li>
+<li><code>web/editor-host.js</code>: the <code>wordcraft</code> bridge gains <code>live: 'wordcraft/1'</code>.</li>
+<li><b>D486 (Claude&rsquo;s call). A WordCraft live seat.</b> The editor-side pieces are the live client, the page-message queue, notices and crash notes. They are written as <code>crates/live-seat</code> in WordCraft, adapted from GridCraft&rsquo;s <code>crates/live-seat</code>, which holds the GridCraft adapter directly and cannot be reused as it is. The desktop plan uses the same crate.</li>
+<li>WordCraft depends on <code>collab-live</code> and <code>protocol</code> from ShareCraft&rsquo;s git at a pinned revision, as GridCraft does (<code>Cargo.toml:34-35</code>). The pin must speak the server&rsquo;s live protocol 3.</li>
+</ul>
+
+<h2>5. ShareCraft server</h2>
+<div class="scroll"><table>
+<thead><tr><th>Where</th><th>Change</th></tr></thead>
+<tbody>
+<tr><td><code>config.rs:373-389</code></td><td><code>SHARECRAFT_LIVE_EDITORS</code> accepts <code>wordcraft</code>. Each editor is switched on separately, as GridCraft was.</td></tr>
+<tr><td><code>ws.rs:89-97</code> <code>room_kind</code></td><td>Live for WordCraft when it is switched on and its installed build declares a live format. The existing rules for which libraries can host live rooms (<code>room_kind_for</code>) apply unchanged.</td></tr>
+<tr><td><code>editors.rs:69-76</code></td><td>Accept each editor&rsquo;s own format: <code>gridcraft/1</code> for GridCraft and <code>wordcraft/1</code> for WordCraft, not one literal.</td></tr>
+<tr><td><code>editors.toml</code></td><td><code>[wordcraft]</code> gains <code>live_format = "wordcraft/1"</code> and pins the new WordCraft build.</td></tr>
+<tr><td><code>live_room/notices.rs:19</code></td><td>The rule that desktop builds must name their engine applies to <code>wordcraft/</code> rooms too.</td></tr>
+<tr><td>New: <code>live-media</code></td><td>PUT and GET <code>/api/docs/{id}/live-media/{sha256}</code> (D481). The server checks the hash, the 32 MiB limit, and that the caller can edit (for PUT) or read (for GET) the document. Pictures are stored per document in a new table and swept with the live log.</td></tr>
+<tr><td><code>protocol/src/live.rs</code></td><td><b>D487 (Claude&rsquo;s call).</b> <code>LIVE_PROTOCOL</code> stays 3, since no message changes. WordCraft behaviour versions go in its format (<code>wordcraft/2</code> and so on) and its engine identifier, not in the shared protocol number. The history comment will say so.</td></tr>
+</tbody></table></div>
+
+<h2>6. Desktop WordCraft (second plan)</h2>
+<ul class="band">
+<li>The same as GridCraft&rsquo;s desktop co-editing. DriveCraft asks for a room pass and hands it over its pipe. It holds the file&rsquo;s upload while the file is live. And it passes <code>--sharecraft</code> to WordCraft too (<code>opener.rs:116-120</code> today passes it only to GridCraft).</li>
+<li>Desktop WordCraft (egui) uses the same live-seat crate with native socket and pipe modules, adapted from GridCraft&rsquo;s <code>apps/gridcraft/src/live/</code>.</li>
+<li>Desktop and browser builds must produce the same checkpoint bytes (D483). The second plan proves this before switching on.</li>
+<li><b>D488 (Claude&rsquo;s call).</b> Moving the live-seat and native pieces into one library that GridCraft, WordCraft and later PdfCraft share waits until the third editor. Two copies are cheaper to change today than one shared library tied to three apps.</li>
+</ul>
+
+<h2>7. How it will be built</h2>
+<ol class="band">
+<li><b>Identities and diff (WordCraft).</b> Identity lists for every container, numbered on load. A change finder that compares before and after a command. Tests with a corpus of real documents.</li>
+<li><b>Entries and apply (WordCraft).</b> The <code>wordcraft/1</code> format, holds, apply rules, renumbering (D480), and the <code>LiveEditor</code> implementation with snapshot and restore. Tests run two and three editors in one process in all log orders, including races.</li>
+<li><b>Same bytes (WordCraft).</b> Fixed save stamps in live rooms (D483), and the fingerprint.</li>
+<li><b>Personal undo (WordCraft)</b> (D484).</li>
+<li><b>Live seat and web bridge (WordCraft).</b> The live-seat crate and the host messages.</li>
+<li><b>What people see (WordCraft).</b> Margin bars, carets, notices, and the &ldquo;Copy my text&rdquo; offer.</li>
+<li><b>Server (ShareCraft).</b> Config, room kind, formats, the live-media endpoint, the bridge entry, and an <code>editors.toml</code> pin to the new WordCraft build.</li>
+<li><b>Try it.</b> Three browsers on a local server, then the owner on melli with <code>SHARECRAFT_LIVE_EDITORS=gridcraft,wordcraft</code>.</li>
+</ol>
+<p>WordCraft work goes on a branch of the WordCraft fork from <code>sharecraft</code>, and ShareCraft work on <code>wordcraft-coauthoring</code>.</p>
+
+<h2>8. How we will know it works</h2>
+<div class="scroll"><table>
+<thead><tr><th>Check</th><th>Expected</th></tr></thead>
+<tbody>
+<tr><td>Two browsers type in different paragraphs</td><td>Each sees the other&rsquo;s words within about a second; checkpoints verify.</td></tr>
+<tr><td>B clicks into A&rsquo;s paragraph and types</td><td>Nothing changes; &ldquo;A is editing this paragraph&rdquo;.</td></tr>
+<tr><td>A and B start typing in one free paragraph within 100 ms</td><td>One keeps it; the other sees the notice and can copy their text. Fingerprints agree.</td></tr>
+<tr><td>A presses Enter mid-paragraph, while B types in the next paragraph</td><td>Both new paragraphs and B&rsquo;s text are intact, in order.</td></tr>
+<tr><td>A deletes a range across three free paragraphs; then tries across one of B&rsquo;s</td><td>The first works; the second is refused whole, with a notice.</td></tr>
+<tr><td>A types, B types elsewhere, A undoes</td><td>Only A&rsquo;s typing goes; B&rsquo;s stays.</td></tr>
+<tr><td>A pastes a 3 MB screenshot</td><td>B sees a placeholder, then the picture; the checkpoint contains it.</td></tr>
+<tr><td>Two people type in different cells of one table; one adds a row</td><td>Typing works; adding the row is refused while the other holds a cell, and works after.</td></tr>
+<tr><td>A&rsquo;s browser is killed while holding a paragraph</td><td>After 30 s of log time, B can take it.</td></tr>
+<tr><td>A disconnects for 20 s while typing</td><td>On reconnect, A&rsquo;s unsent typing goes through, or A is told that it couldn&rsquo;t be kept.</td></tr>
+<tr><td>Change-finder audit</td><td>Running every command in the test corpus, no unchanged block is reported as changed, and every changed block is found. Compare against a full value comparison.</td></tr>
+<tr><td>Checkpoint bytes</td><td>The same document saved by two editors, and by the wasm and native builds, gives identical bytes.</td></tr>
+<tr><td>Performance</td><td>A keystroke in a 300-page document: diff plus apply under 5 ms in the browser build.</td></tr>
+</tbody></table></div>
+
+<h2>9. Risks</h2>
+<div class="scroll"><table>
+<thead><tr><th>Risk</th><th>What we do</th></tr></thead>
+<tbody>
+<tr><td>Some commands rebuild untouched blocks or change the document outside <code>run()</code> (drag-and-drop, input methods, direct UI edits).</td><td>The audit in 8 finds them. Paths outside <code>run()</code> are routed through it, or the live room compares the whole document after them.</td></tr>
+<tr><td>Losing round-trip markup (<code>kept</code>) on blocks that change in a live room.</td><td>Accepted. The same happens in any edited paragraph that is rebuilt today. Tests check that Word opens checkpoints cleanly.</td></tr>
+<tr><td>Layout-dependent commands (page breaks, fields such as page numbers).</td><td>Field results are computed when the document is shown and saved, not stored by entries. The checkpoint save computes them the same way on every editor, or leaves them to Word to update.</td></tr>
+<tr><td>Lots of typists fill the log.</td><td>Typing pace (D477) and checkpoints at least every 120 s. The log&rsquo;s pause at 5,000 entries is shown as a notice.</td></tr>
+</tbody></table></div>
+
+<h2>10. Left to the builder</h2>
+<ul class="band">
+<li>Whether identities sit in a side table beside the document or in a field skipped by serialisation (D472 asks only that they not reach the <code>.docx</code>).</li>
+<li>The exact JSON shape of each entry kind, within 3.3.</li>
+<li>How margin bars and remote carets are drawn in WordCraft&rsquo;s renderer.</li>
+<li>The table and retention for live media, within D481.</li>
+<li>Exact notice wording, in WordCraft&rsquo;s existing voice.</li>
+</ul>
+
+<h2>11. Decisions</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Decision</th><th>By</th></tr></thead>
+<tbody>
+<tr><td>D469</td><td>One person per paragraph; no same-paragraph typing.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D470</td><td>Send changed blocks (approach 1).</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D471</td><td>Browser first, then desktop.</td><td>Owner, 23 Dec 2026</td></tr>
+<tr><td>D472</td><td>Lasting block identities in the live adapter, carried with versions and holds in checkpoint session data.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D473</td><td>Holds are log entries; first in log order wins.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D474</td><td>A hold is taken on first edit; multi-paragraph commands hold all or nothing.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D475</td><td>Release on leaving the paragraph, 10 s idle or leaving the room; stale after 30 s of log time.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D476</td><td>A lost race says who was first and offers Copy my text.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D477</td><td>Typing is sent at most every 500 ms.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D478</td><td>Cell paragraphs are held on their own; structure changes hold the whole table.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D479</td><td>Document-level parts are not held; the last change wins.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D480</td><td>Clashing part, comment and numbering ids are renumbered when applied.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D481</td><td>Pictures by SHA-256, through a new live-media endpoint, up to 32 MiB.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D482</td><td>The author applies their own entry, like everyone else.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D483</td><td>Checkpoint saves are byte-identical: stamps come from the log.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D484</td><td>Personal undo with guarded restore, also when alone.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D485</td><td>Carets placed by block identity and offset.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D486</td><td>A WordCraft live-seat crate adapted from GridCraft&rsquo;s.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D487</td><td>Live protocol stays 3; WordCraft versions in its format.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D488</td><td>A shared live library waits for the third editor.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D489</td><td>Each replace carries the block version it was made from; stale ones have no effect.</td><td>Claude&rsquo;s call</td></tr>
+<tr><td>D490</td><td>One command is one all-or-nothing entry; tracked-change records travel by identity.</td><td>Claude&rsquo;s call</td></tr>
+</tbody></table></div>
+</main>
+</body>
+</html>
