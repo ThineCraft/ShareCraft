@@ -1451,8 +1451,15 @@ impl<S: LiveStore> LiveRoom<S> {
                 let unneeded = held.verifies.is_none()
                     && held.pairs.is_some_and(|write| writes.contains(&write));
                 if missed != Missed::No && !unneeded {
-                    let misses = self.ticket_misses.entry(held.participant).or_insert(0);
-                    *misses = misses.saturating_add(1);
+                    // A verify ticket for a position a newer stored checkpoint has passed may
+                    // have been out of reach: failing it says nothing about the holder.
+                    let passed = missed == Missed::Failed
+                        && held.purpose == TicketPurpose::Verify
+                        && held.at < self.saved_through;
+                    if !passed {
+                        let misses = self.ticket_misses.entry(held.participant).or_insert(0);
+                        *misses = misses.saturating_add(1);
+                    }
                     if held.purpose == TicketPurpose::Verify && missed == Missed::Lapsed {
                         self.lapsed.insert(held.participant);
                     }
@@ -1675,12 +1682,14 @@ impl<S: LiveStore> LiveRoom<S> {
     /// not at all (`None`): its verifier's early answer is used. A hash already received is
     /// compared now, a ticket not yet answered now names the revision (and is answered as any
     /// verify ticket), and a verifier that could not answer is not asked about it again.
+    /// While a dispute is open nothing is verified, so the early answer is dropped instead and
+    /// the checkpoint stays unverified.
     async fn settle_early_verify(
         &mut self,
         write: Uuid,
         stored: Option<(String, Seq)>,
     ) -> Result<(), RoomFailed> {
-        let Some((revision, at)) = stored else {
+        let Some((revision, at)) = stored.filter(|_| self.dispute.is_none()) else {
             self.drop_early_verify(write);
             return Ok(());
         };
@@ -1700,16 +1709,16 @@ impl<S: LiveStore> LiveRoom<S> {
             .partition::<Vec<_>, _>(|early| early.write == write);
         self.early_hashes = kept;
         for early in early {
-            if early.at == at {
-                self.compare_hash(
-                    revision.clone(),
-                    at,
-                    early.verifier,
-                    early.sha256,
-                    early.session_sha256,
-                )
-                .await?;
-            }
+            // Both the hash and the upload were checked against the write ticket's position.
+            debug_assert_eq!(early.at, at);
+            self.compare_hash(
+                revision.clone(),
+                at,
+                early.verifier,
+                early.sha256,
+                early.session_sha256,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -2704,6 +2713,11 @@ impl<S: LiveStore> LiveRoom<S> {
         };
         let held = self.tickets.remove(index);
         let verifier = (held.participant, held.client, held.user);
+        if held.pairs.is_some() && self.dispute.is_some() {
+            // Asked with a writer; nothing is verified while a dispute is open (`open_dispute`
+            // drops these tickets, so this is only a guard).
+            return Ok(LiveCheckpointReply::Accepted);
+        }
         let Some(revision) = held.verifies else {
             // Asked with a write ticket whose checkpoint is not stored yet: the hash waits for
             // it (see `settle_early_verify`).
@@ -2853,6 +2867,11 @@ impl<S: LiveStore> LiveRoom<S> {
         restore: Option<String>,
     ) {
         self.cancel_tickets(|held| held.purpose == TicketPurpose::Write, false);
+        // A write already uploaded is no longer a ticket: its verifier's ticket and early answer
+        // go too, so nothing is verified, and no second dispute opened, while this one is open.
+        self.cancel_tickets(|held| held.pairs.is_some(), false);
+        self.early_hashes.clear();
+        self.early_misses.clear();
         self.dispute = Some(OpenDispute {
             revision,
             at,
@@ -6829,7 +6848,14 @@ mod tests {
         tokio::time::advance(Duration::from_secs(15)).await;
         room.expire_due().await.unwrap();
         let first = checkpoint_ticket(drain(&mut ann.rx)).unwrap().0;
-        assert!(write_ticket(drain(&mut bob.rx)).is_none());
+        // Bob is only asked to verify, with Ann.
+        let to_bob = drain(&mut bob.rx)
+            .into_iter()
+            .filter_map(|message| ticket_full(vec![message]))
+            .collect::<Vec<_>>();
+        assert_eq!(to_bob.len(), 1, "{to_bob:?}");
+        assert_eq!((to_bob[0].1, to_bob[0].2), (TicketPurpose::Verify, Seq(1)));
+        assert!(ticket_holder_is(&room, to_bob[0].0, bob.participant.0));
 
         tokio::time::advance(Duration::from_secs(120)).await;
         room.expire_due().await.unwrap();
@@ -12273,5 +12299,244 @@ mod tests {
             emitted_kinds(&mut emitted, "live.checkpoint_verified").is_empty(),
             "no verification is recorded"
         );
+    }
+
+    /// Lets a due write ticket out although a verify ticket is still outstanding, as it is
+    /// once [`super::VERIFY_HOLD_MAX`] has passed.
+    async fn release_verify_hold(room: &mut LiveRoom<MemStore>) {
+        room.expire_due().await.unwrap();
+        room.verify_hold = room
+            .verify_hold
+            .map(|since| since - super::VERIFY_HOLD_MAX - Duration::from_secs(1));
+        room.expire_due().await.unwrap();
+    }
+
+    /// A write with an early hash is running when a dispute about the checkpoint before it
+    /// opens (review of a3ca9b9, Important 1): its checkpoint is stored but neither verified
+    /// nor disputed, the open dispute is left as it was, and it settles as before.
+    async fn dispute_opens_while_a_paired_write_runs(early_sha: u8) {
+        let (events, mut emitted) = EventSink::channel();
+        let mut room = LiveRoom::load(DocId(id(100)), MemStore::new(), events, timing())
+            .await
+            .unwrap();
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Browser).await;
+        let mut cat = join_capable(&mut room, 3, 3, "editor", LiveBuild::Browser).await;
+        let users = [UserId(id(11)), UserId(id(12)), UserId(id(13))];
+        entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        room.expire_due().await.unwrap();
+        let (write, _) = write_ticket(drain(&mut ann.rx)).unwrap();
+        let (bob_verify, _, _) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        let LiveCheckpointReply::Saved { revision: first } =
+            upload(&mut room, users[0], write, Seq(1), 9).await
+        else {
+            panic!("stored");
+        };
+
+        // Bob holds the verify ticket for the first checkpoint; the next write goes out anyway.
+        entry(&mut room, &ann, 2, 1, FORMAT, "two".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        release_verify_hold(&mut room).await;
+        let asked = tickets_to([drain(&mut ann.rx), drain(&mut cat.rx)]);
+        let (_, second_write, _, at, base) = asked
+            .iter()
+            .find(|ticket| (ticket.0, ticket.2) == (1, TicketPurpose::Write))
+            .cloned()
+            .expect("Cat writes the second checkpoint");
+        let (_, ann_verify, _, _, _) = asked
+            .iter()
+            .find(|ticket| (ticket.0, ticket.2) == (0, TicketPurpose::Verify))
+            .cloned()
+            .expect("Ann is asked with Cat");
+        assert_eq!(at, Seq(2));
+        assert_eq!(
+            hash(&mut room, users[0], ann_verify, Seq(2), early_sha).await,
+            LiveCheckpointReply::Accepted
+        );
+
+        // Cat's upload starts its write; meanwhile Bob disputes the first checkpoint.
+        let (reply, answer) = oneshot::channel();
+        room.handle(LiveCommand::CheckpointUpload {
+            user: users[2],
+            ticket: second_write,
+            at,
+            base: base.as_deref().map(|base| base.parse().unwrap()),
+            blob: BlobRef {
+                sha256: [7; 32],
+                size: 3,
+            },
+            session_data: b"identities".to_vec(),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert!(room.writing);
+        assert_eq!(
+            hash(&mut room, users[1], bob_verify, Seq(1), 8).await,
+            LiveCheckpointReply::Accepted
+        );
+        let open = |room: &LiveRoom<MemStore>| {
+            room.dispute
+                .as_ref()
+                .map(|dispute| (dispute.revision.clone(), dispute.at, dispute.verifier.0))
+        };
+        let disputed = Some((first.clone(), Seq(1), bob.participant));
+        assert_eq!(open(&room), disputed);
+        let _ = emitted_kinds(&mut emitted, "");
+
+        // The write finishes during the dispute (only that write: settling starts right after).
+        let written = room.written_rx.recv().await.unwrap();
+        room.handle(written).await.unwrap();
+        let LiveCheckpointReply::Saved { revision: second } = answer.await.unwrap() else {
+            panic!("stored");
+        };
+        assert_eq!(room.verified_through, Seq(0), "nothing is verified");
+        assert!(
+            room.unverified_checkpoints
+                .iter()
+                .any(|checkpoint| checkpoint.revision == second),
+            "the second checkpoint stays unverified"
+        );
+        assert_eq!(open(&room), disputed, "the open dispute is unchanged");
+        assert!(room.early_hashes.is_empty() && room.early_misses.is_empty());
+        assert!(!room.tickets.iter().any(|held| held.pairs.is_some()));
+        let seen = emitted_kinds(&mut emitted, "live.checkpoint");
+        assert!(
+            seen.iter()
+                .all(|(kind, _)| *kind != "live.checkpoint_verified"
+                    && *kind != "live.checkpoint_mismatch"),
+            "{seen:?}"
+        );
+
+        // The dispute settles as before: the session stops once.
+        for _ in 0..3 {
+            room.finish_writes().await.unwrap();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            room.expire_due().await.unwrap();
+            room.settle().await.unwrap();
+        }
+        let stopped = emitted_kinds(&mut emitted, "live.checkpoint_dispute_stopped");
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!(stopped[0].1["revision"], json!(first));
+        assert!(!room.has_session());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_matching_early_hash_is_not_compared_during_a_dispute() {
+        dispute_opens_while_a_paired_write_runs(7).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_disagreeing_early_hash_opens_no_second_dispute() {
+        dispute_opens_while_a_paired_write_runs(6).await;
+    }
+
+    /// A verifier asked about a checkpoint that a newer stored one has passed could not reach
+    /// it: answering so is not held against it as a missed ticket (review Minor 1).
+    #[tokio::test(start_paused = true)]
+    async fn failing_a_passed_checkpoint_is_not_a_missed_ticket() {
+        let (mut room, _store) = room().await;
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Browser).await;
+        entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        room.expire_due().await.unwrap();
+        let (write, _) = write_ticket(drain(&mut ann.rx)).unwrap();
+        let (verify, _, _) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        let LiveCheckpointReply::Saved { revision: first } =
+            upload(&mut room, UserId(id(11)), write, Seq(1), 9).await
+        else {
+            panic!("stored");
+        };
+        entry(&mut room, &ann, 2, 1, FORMAT, "two".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        release_verify_hold(&mut room).await;
+        let (write, at) = write_ticket(drain(&mut ann.rx)).unwrap();
+        assert_eq!(at, Seq(2));
+        let LiveCheckpointReply::Saved { .. } =
+            upload_on(&mut room, UserId(id(11)), write, at, Some(&first), 9).await
+        else {
+            panic!("stored");
+        };
+        assert_eq!(room.saved_through, Seq(2));
+
+        room.handle(LiveCommand::CheckpointFailed {
+            conn: bob.conn,
+            client: bob.client,
+            ticket: verify,
+        })
+        .await
+        .unwrap();
+        assert_eq!(room.ticket_misses.get(&bob.participant), None);
+        assert!(
+            room.not_asked
+                .get(&first)
+                .is_some_and(|set| set.contains(&bob.participant)),
+            "it is still not asked about that checkpoint again"
+        );
+        // It is asked about the newest one instead.
+        let (_, purpose, at) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        assert_eq!((purpose, at), (TicketPurpose::Verify, Seq(2)));
+    }
+
+    /// A verifier asked with the writer that could not answer before the upload is not asked
+    /// about that checkpoint again: the late path asks a third editor (review Minor 2).
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_paired_verifier_is_skipped_for_a_third_editor() {
+        let (mut room, store) = room().await;
+        let mut ann = join_capable(&mut room, 1, 1, "editor", LiveBuild::Browser).await;
+        let mut bob = join_capable(&mut room, 2, 2, "editor", LiveBuild::Browser).await;
+        let mut cat = join_capable(&mut room, 3, 3, "editor", LiveBuild::Browser).await;
+        entry(&mut room, &ann, 1, 0, FORMAT, "one".into())
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        room.expire_due().await.unwrap();
+        let (write, _) = write_ticket(drain(&mut ann.rx)).unwrap();
+        let (paired, purpose, at) = checkpoint_ticket(drain(&mut bob.rx)).unwrap();
+        assert_eq!((purpose, at), (TicketPurpose::Verify, Seq(1)));
+        assert!(checkpoint_ticket(drain(&mut cat.rx)).is_none());
+        room.handle(LiveCommand::CheckpointFailed {
+            conn: bob.conn,
+            client: bob.client,
+            ticket: paired,
+        })
+        .await
+        .unwrap();
+        assert!(!room.lapsed.contains(&bob.participant));
+
+        let LiveCheckpointReply::Saved { revision } =
+            upload(&mut room, UserId(id(11)), write, Seq(1), 9).await
+        else {
+            panic!("stored");
+        };
+        assert!(
+            room.not_asked
+                .get(&revision)
+                .is_some_and(|set| set.contains(&bob.participant))
+        );
+        assert!(checkpoint_ticket(drain(&mut bob.rx)).is_none());
+        let (verify, purpose, at, base) = ticket_full(drain(&mut cat.rx)).unwrap();
+        assert_eq!(
+            (purpose, at, base),
+            (TicketPurpose::Verify, Seq(1), Some(revision))
+        );
+        assert_eq!(
+            hash(&mut room, UserId(id(13)), verify, Seq(1), 9).await,
+            LiveCheckpointReply::Accepted
+        );
+        let loaded = crate::live_store::LiveStore::load_live(&store, DocId(id(100)))
+            .await
+            .unwrap();
+        assert_eq!(loaded.verified_through, Seq(1));
     }
 }

@@ -2303,10 +2303,14 @@ async fn saved_notice_follows_a_stored_checkpoint() {
     };
     // Bob's verify ticket came with Ann's write ticket, before the notice.
     let asked = std::cell::Cell::new(None);
-    for socket in [&mut ann_socket, &mut bob_socket] {
+    for (is_bob, socket) in [(false, &mut ann_socket), (true, &mut bob_socket)] {
         let saved = next_live(socket, |message| match message {
             LiveServerMsg::Saved { .. } => Some(message),
-            LiveServerMsg::CheckpointTicket { ticket, .. } => {
+            LiveServerMsg::CheckpointTicket {
+                ticket,
+                purpose: protocol::live::TicketPurpose::Verify,
+                ..
+            } if is_bob => {
                 asked.set(Some(ticket));
                 None
             }
