@@ -1348,6 +1348,50 @@ async fn ticket_to_either(
     }
 }
 
+/// The write ticket for `at` and the verify ticket sent with it, passing over tickets for
+/// other positions. The verifier is asked in the same moment as the writer, so both are at
+/// `at` however many changes follow before the upload.
+async fn write_and_verify_at(
+    first: &mut common::Socket,
+    second: &mut common::Socket,
+    at: Seq,
+) -> (Asked, Asked) {
+    let pick = |message: LiveServerMsg| match message {
+        LiveServerMsg::CheckpointTicket {
+            ticket,
+            purpose,
+            at,
+            base,
+            major,
+        } => Some((purpose, ticket, at, base, major)),
+        _ => None,
+    };
+    let (mut write, mut verify) = (None, None);
+    while write.is_none() || verify.is_none() {
+        let (on_first, (purpose, ticket, sent_at, base, major)) = tokio::select! {
+            found = next_live(first, pick) => (true, found),
+            found = next_live(second, pick) => (false, found),
+        };
+        if sent_at != at {
+            continue;
+        }
+        let asked = Some(Asked {
+            first: on_first,
+            ticket,
+            at: sent_at,
+            base,
+            major,
+        });
+        match purpose {
+            protocol::live::TicketPurpose::Write => write = asked,
+            protocol::live::TicketPurpose::Verify => verify = asked,
+        }
+    }
+    let (write, verify) = (write.unwrap(), verify.unwrap());
+    assert_ne!(write.first, verify.first, "the writer never verifies");
+    (write, verify)
+}
+
 /// Uploads `session_data` then `file` as the checkpoint `asked` names.
 async fn upload_checkpoint(
     site: &Site,
@@ -1499,18 +1543,12 @@ async fn stale_live_checkpoint_preserves_both_versions() {
 
     // A verified checkpoint at 1.
     send_change(&mut ann_socket, 1, 0, "one").await;
-    let write = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-    assert_eq!(write.at, Seq(1));
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(1)).await;
     let first_file = b"live workbook at one".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&server, holder(&write), doc, &write, b"ids-1", &first_file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
-    assert_ne!(
-        verify.first, write.first,
-        "the writer never verifies its own"
-    );
     verify_checkpoint(
         &server,
         holder(&verify),
@@ -1733,7 +1771,7 @@ fn plain_join() -> LiveClientMsg {
 /// it: no entry of the earlier session follows it.
 #[tokio::test]
 async fn a_base_ending_an_earlier_session_is_compacted() {
-    use protocol::live::{LiveBuild, TicketPurpose};
+    use protocol::live::LiveBuild;
     let server = spawn_server_config(|config| {
         live_config(config);
         config.live_checkpoint_quiet = Duration::from_millis(50);
@@ -1746,18 +1784,12 @@ async fn a_base_ending_an_earlier_session_is_compacted() {
     let holder = |asked: &Asked| if asked.first { &ann } else { &bob };
     send_change(&mut ann_socket, 1, 0, "one").await;
     send_change(&mut ann_socket, 2, 1, "two").await;
-    let write = loop {
-        let asked = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-        if asked.at == Seq(2) {
-            break asked;
-        }
-    };
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(2)).await;
     let file = b"live workbook at two".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&server, holder(&write), doc, &write, b"ids at two", &file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
     verify_checkpoint(&server, holder(&verify), doc, &verify, b"ids at two", &file).await;
 
     let catchup_of = |message: LiveServerMsg| match message {
@@ -1834,18 +1866,12 @@ async fn verified_checkpoint_survives_room_and_server_restart() {
     let holder = |asked: &Asked| if asked.first { &ann } else { &bob };
     send_change(&mut ann_socket, 1, 0, "one").await;
     send_change(&mut ann_socket, 2, 1, "two").await;
-    let write = loop {
-        let asked = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Write).await;
-        if asked.at == Seq(2) {
-            break asked;
-        }
-    };
+    let (write, verify) = write_and_verify_at(&mut ann_socket, &mut bob_socket, Seq(2)).await;
     let file = b"live workbook at two".to_vec();
     let checkpoint = saved_revision(
         upload_checkpoint(&first, holder(&write), doc, &write, b"ids at two", &file).await,
     )
     .await;
-    let verify = ticket_to_either(&mut ann_socket, &mut bob_socket, TicketPurpose::Verify).await;
     verify_checkpoint(&first, holder(&verify), doc, &verify, b"ids at two", &file).await;
     send_change(&mut ann_socket, 3, 2, "three").await;
     next_live(&mut ann_socket, |message| match message {
@@ -2275,19 +2301,21 @@ async fn saved_notice_follows_a_stored_checkpoint() {
         major: false,
         mismatch: false,
     };
+    // Bob's verify ticket came with Ann's write ticket, before the notice.
+    let asked = std::cell::Cell::new(None);
     for socket in [&mut ann_socket, &mut bob_socket] {
-        let saved = next_live(socket, |message| {
-            matches!(message, LiveServerMsg::Saved { .. }).then_some(message)
+        let saved = next_live(socket, |message| match message {
+            LiveServerMsg::Saved { .. } => Some(message),
+            LiveServerMsg::CheckpointTicket { ticket, .. } => {
+                asked.set(Some(ticket));
+                None
+            }
+            _ => None,
         })
         .await;
         assert_eq!(saved, stored);
     }
-
-    let verify = next_live(&mut bob_socket, |message| match message {
-        LiveServerMsg::CheckpointTicket { ticket, .. } => Some(ticket),
-        _ => None,
-    })
-    .await;
+    let verify = asked.get().expect("Bob is asked to verify");
     let digest = sha2::Sha256::digest(&file)
         .iter()
         .map(|byte| format!("{byte:02x}"))
