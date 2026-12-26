@@ -336,6 +336,55 @@ async fn upload_then_download_round_trips() {
     assert_eq!(created[0].actor, Some(ann.id));
 }
 
+/// The editor's own read (`for=editor`) is the same bytes without `Content-Disposition`, so a
+/// download manager watching the browser does not take it over; every other safety header stays,
+/// and the plain download keeps its attachment.
+#[tokio::test]
+async fn editor_read_is_not_an_attachment() {
+    let server = spawn_server().await;
+    let ann = server.user("Ann").await;
+    let bytes = every_byte();
+    let doc = uploaded(&server, &ann, "Paper.pdf", bytes.clone()).await;
+
+    let response = download(&server, Some(&ann), doc, None).await;
+    assert_safe_headers(&response);
+    let revision = revision_of(&response);
+
+    for revision in [None, Some(revision.as_str())] {
+        let mut request = server
+            .http(Some(&ann))
+            .get(server.url(&format!("/api/docs/{}/content", doc.0)))
+            .query(&[("for", "editor")]);
+        if let Some(revision) = revision {
+            request = request.query(&[("revision", revision)]);
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert!(headers.get(CONTENT_DISPOSITION).is_none(), "{headers:?}");
+        for (name, value) in [
+            (CONTENT_TYPE, "application/octet-stream"),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (CONTENT_SECURITY_POLICY, "sandbox"),
+            (CACHE_CONTROL, "no-store"),
+        ] {
+            let all: Vec<_> = headers.get_all(&name).iter().collect();
+            assert_eq!(all, vec![value], "{name}");
+        }
+        assert_eq!(response.bytes().await.unwrap().to_vec(), bytes);
+    }
+
+    // Any other reader named there is refused, not served as something else.
+    let response = server
+        .http(Some(&ann))
+        .get(server.url(&format!("/api/docs/{}/content", doc.0)))
+        .query(&[("for", "viewer")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
 #[tokio::test]
 async fn content_is_never_rendered() {
     let server = spawn_server().await;

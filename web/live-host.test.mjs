@@ -429,7 +429,7 @@ test('base_load_fetches_revision_and_session_data', async () => {
   });
   const { page, fetched } = live({
     routes: {
-      '/api/docs/doc-1/content?revision=r1': file,
+      '/api/docs/doc-1/content?revision=r1&for=editor': file,
       '/api/docs/doc-1/live-base?at=5': sessionData,
       '/api/docs/doc-1/live-base?at=6': new Response(null, { status: 204 }),
     },
@@ -466,7 +466,7 @@ test('base_load_fetches_revision_and_session_data', async () => {
 
 test('a_base_that_cannot_be_fetched_resets_the_connection', async () => {
   const { page, socket, sockets, clock } = live({
-    routes: { '/api/docs/doc-1/content?revision=r1': new Response(null, { status: 503 }) },
+    routes: { '/api/docs/doc-1/content?revision=r1&for=editor': new Response(null, { status: 503 }) },
   });
   page.fromEditor({ type: 'gridcraft:live-load', revision: 'r1', at: 5 });
   await settle();
@@ -706,7 +706,7 @@ test('a_late_base_fetch_does_not_reset_a_newer_connection', async () => {
   let fail;
   const pending = new Promise((resolve) => (fail = resolve));
   const { page, socket, sockets, clock } = live({
-    routes: { '/api/docs/doc-1/content?revision=r1': () => pending },
+    routes: { '/api/docs/doc-1/content?revision=r1&for=editor': () => pending },
   });
   page.fromEditor({ type: 'gridcraft:live-load', revision: 'r1', at: 5 });
   await settle();

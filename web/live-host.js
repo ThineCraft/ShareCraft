@@ -708,7 +708,8 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
       live('base', { revision: null, at, bytes: new Uint8Array(0) });
       return;
     }
-    const file = await fetchFrom(`/content?revision=${encodeURIComponent(revision)}`);
+    // `for=editor`: answered without the attachment header a download manager takes over.
+    const file = await fetchFrom(`/content?revision=${encodeURIComponent(revision)}&for=editor`);
     const bytes = file?.status === 200 ? await bytesOf(file, MAX_BASE_BYTES) : null;
     const extra = await fetchFrom(`/live-base?at=${at}`);
     if (finished) return;

@@ -2,9 +2,11 @@
 //!
 //! ShareCraft never interprets these bytes. A download is always an attachment of type
 //! `application/octet-stream`, behind headers that keep a browser from rendering it, and may
-//! ask for one byte range. A preview is the same bytes shown in the page, only for the safe
-//! types of [`crate::previews`] and as the type their extension fixes, behind the same
-//! headers; a thumbnail is a PNG the server makes from an image. A save goes to the document's file session and nowhere else; an
+//! ask for one byte range. The page's editor reads the same bytes behind the same headers but
+//! without `Content-Disposition`, so that a download manager does not take its read over. A
+//! preview is the same bytes shown in the page, only for the safe types of
+//! [`crate::previews`] and as the type their extension fixes, behind the same headers; a
+//! thumbnail is a PNG the server makes from an image. A save goes to the document's file session and nowhere else; an
 //! upload creates a document and its first revision, which nobody can have open yet.
 //!
 //! A live room's pictures ([`put_live_media`], [`live_media`]) are apart from the files: kept
@@ -106,6 +108,18 @@ const DOWNLOAD_CHUNK: usize = 64 * 1024;
 #[derive(Deserialize)]
 pub(crate) struct DownloadQuery {
     revision: Option<String>,
+    /// `editor` when the page's editor reads the bytes (see [`EDITOR_READ`]); any other value
+    /// is refused.
+    #[serde(rename = "for")]
+    reader: Option<Reader>,
+}
+
+/// Who reads a file's bytes, when not a person downloading them.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reader {
+    /// The editor in the document's page.
+    Editor,
 }
 
 /// Query of `GET /api/docs/{id}/live-base`.
@@ -391,8 +405,9 @@ async fn site_of(state: &AppState, node: NodeId) -> Result<NodeId, ApiError> {
         .site)
 }
 
-/// `GET /api/docs/{id}/content[?revision=<id>]`: the document's bytes, as its current revision
-/// or the given one, or the one byte range asked for (see [`file_answer`]). `204` if the
+/// `GET /api/docs/{id}/content[?revision=<id>][&for=editor]`: the document's bytes, as its
+/// current revision or the given one, or the one byte range asked for (see [`file_answer`];
+/// with `for=editor`, as [`EDITOR_READ`] hands them out). `204` if the
 /// document has no revision yet; `404` if the caller has no role on it or the revision is not
 /// one of its own; `423 held {scan}` while the malware scanner holds that version's content.
 /// Desktop GridCraft reads it with its room pass, good for this document only (see
@@ -446,7 +461,18 @@ pub(crate) async fn download(
         None => current_content(&state, doc).await?,
     };
 
-    let mut answer = file_answer(&state, &document.name, current, headers.get(RANGE)).await?;
+    let delivery = match query.reader {
+        Some(Reader::Editor) => EDITOR_READ,
+        None => DOWNLOAD,
+    };
+    let mut answer = current_answer(
+        &state,
+        &document.name,
+        current,
+        headers.get(RANGE),
+        delivery,
+    )
+    .await?;
     // Best effort: a failure here leaves the header out rather than failing the download.
     if crate::api::docs::live_behind_mark(db, doc)
         .await
@@ -783,13 +809,14 @@ fn span_of(range: Option<&HeaderValue>, size: u64) -> Span {
     }
 }
 
-/// How a file's bytes are handed out: as a download, or as a preview a browser shows.
+/// How a file's bytes are handed out: as a download, as a preview a browser shows, or to the
+/// page's editor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Delivery {
     /// The `Content-Type`, fixed by the server, never read from the bytes.
     content_type: &'static str,
-    /// `inline` (a preview) or `attachment` (a download).
-    disposition: &'static str,
+    /// `inline` (a preview) or `attachment` (a download); none for the editor's read.
+    disposition: Option<&'static str>,
     /// Whether one byte range is served when asked for.
     ranges: bool,
 }
@@ -797,8 +824,17 @@ pub(crate) struct Delivery {
 /// Every download: an attachment of no particular type, in ranges when asked.
 const DOWNLOAD: Delivery = Delivery {
     content_type: "application/octet-stream",
-    disposition: "attachment",
+    disposition: Some("attachment"),
     ranges: true,
+};
+
+/// The editor's read: a download's answer without `Content-Disposition`. A download manager
+/// watching the browser takes over answers that call themselves attachments, which leaves the
+/// editor without the file; this one names no file, and a browser that opens its address still
+/// neither sniffs nor renders it (`nosniff`, the sandbox policy, a type of no particular kind).
+const EDITOR_READ: Delivery = Delivery {
+    disposition: None,
+    ..DOWNLOAD
 };
 
 impl Delivery {
@@ -806,7 +842,7 @@ impl Delivery {
     fn preview(preview: PreviewType) -> Self {
         Self {
             content_type: preview.content_type,
-            disposition: "inline",
+            disposition: Some("inline"),
             ranges: preview.ranges(),
         }
     }
@@ -841,10 +877,9 @@ fn byte_headers(
         CONTENT_TYPE,
         HeaderValue::from_static(delivery.content_type),
     );
-    headers.insert(
-        CONTENT_DISPOSITION,
-        header_value(&disposition(delivery.disposition, name))?,
-    );
+    if let Some(kind) = delivery.disposition {
+        headers.insert(CONTENT_DISPOSITION, header_value(&disposition(kind, name))?);
+    }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

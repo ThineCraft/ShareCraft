@@ -851,6 +851,12 @@ function contentUrl(revision) {
   return `/api/docs/${seg(docId)}/content?revision=${encodeURIComponent(revision)}`;
 }
 
+// The editor's own read of a revision: the same bytes, answered without the attachment header a
+// download manager would take over.
+function editorContentUrl(revision) {
+  return `${contentUrl(revision)}&for=editor`;
+}
+
 /** A SharePoint file says who has it checked out and, to the library's owners, links to its page there. */
 function showSharePointNote() {
   const box = $('sharepoint-note');
@@ -1205,7 +1211,7 @@ async function loadEditor() {
 async function fetchContent(revision) {
   let response;
   try {
-    response = await fetch(contentUrl(revision), { credentials: 'same-origin' });
+    response = await fetch(editorContentUrl(revision), { credentials: 'same-origin' });
   } catch {
     return { ok: false, status: 0, error: 'network' };
   }
