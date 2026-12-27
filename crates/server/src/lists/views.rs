@@ -600,15 +600,12 @@ pub async fn run_query(
         }
         None => None,
     };
-    let (fitted, dropped) = saved.as_ref().map_or_else(
-        || (None, 0),
-        |view| {
-            // The view may still name columns that replaced others: follow them first.
-            let (view, lost) = upgrade_view(view, &resolved);
-            let (view, dropped) = fit_view(&view, &resolved);
-            (Some(view), dropped + lost.len())
-        },
-    );
+    let (fitted, dropped) = saved.as_ref().map_or((None, 0), |view| {
+        // The view may still name columns that replaced others: follow them first.
+        let (view, lost) = upgrade_view(view, &resolved);
+        let (view, dropped) = fit_view(&view, &resolved);
+        (Some(view), dropped + lost.len())
+    });
     let filters = q
         .filters
         .as_deref()

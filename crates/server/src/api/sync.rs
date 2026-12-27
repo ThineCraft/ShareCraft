@@ -188,33 +188,6 @@ async fn room_pass(
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn room_urls_are_wss_for_https() {
-        let doc = DocId(Uuid::nil());
-        let urls = room_urls("https://share.example.com:8443", doc);
-        assert_eq!(
-            urls.room_url,
-            format!("wss://share.example.com:8443/ws/docs/{}", doc.0)
-        );
-        assert_eq!(
-            urls.base_url,
-            format!(
-                "https://share.example.com:8443/api/docs/{}/live-base",
-                doc.0
-            )
-        );
-        assert!(
-            room_urls("http://127.0.0.1:3000", doc)
-                .room_url
-                .starts_with("ws://127.0.0.1:3000/")
-        );
-    }
-}
-
 /// The body of `POST /libraries/{library}/items/{id}/folders`.
 #[derive(Deserialize)]
 struct NewFolder {
@@ -765,4 +738,31 @@ async fn libraries(
         })
         .collect();
     Ok(Json(json!({ "libraries": libraries, "next": next })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_urls_are_wss_for_https() {
+        let doc = DocId(Uuid::nil());
+        let urls = room_urls("https://share.example.com:8443", doc);
+        assert_eq!(
+            urls.room_url,
+            format!("wss://share.example.com:8443/ws/docs/{}", doc.0)
+        );
+        assert_eq!(
+            urls.base_url,
+            format!(
+                "https://share.example.com:8443/api/docs/{}/live-base",
+                doc.0
+            )
+        );
+        assert!(
+            room_urls("http://127.0.0.1:3000", doc)
+                .room_url
+                .starts_with("ws://127.0.0.1:3000/")
+        );
+    }
 }
