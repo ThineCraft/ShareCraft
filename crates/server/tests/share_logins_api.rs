@@ -14,6 +14,9 @@
 
 mod common;
 
+use std::sync::Arc;
+
+use common::fake_share::FakeShare;
 use common::{TestServer, TestUser, spawn_server};
 use records::{SHARE_ROOTS, SecretId};
 use reqwest::{Method, StatusCode};
@@ -33,6 +36,12 @@ impl Env {
         let admin = server.admin("Share admin").await;
         // Signing in is faked: no test reaches a real file server.
         common::fake_connector::FakeConnector::new().install(&server.app_state().await);
+        // Nor does a root's lookup: on Windows a UNC root would ask the network for its server.
+        server
+            .app_state()
+            .await
+            .shares()
+            .set_fs(Arc::new(FakeShare::new(NAS_ROOT)));
         server
             .records_db()
             .set_setting(admin.id, SHARE_ROOTS, json!([NAS_ROOT]))

@@ -265,6 +265,22 @@ fn infected(label: &str) -> Vec<u8> {
     bytes
 }
 
+/// Waits until `revision` of `doc` is recorded in the database, which follows the save's answer.
+async fn wait_revision_row(site: &Site, doc: DocId, revision: &str) {
+    for _ in 0..500 {
+        if site
+            .records_revisions(doc)
+            .await
+            .iter()
+            .any(|r| r == revision)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("revision {revision} was never recorded");
+}
+
 /// Waits until the content `bytes` reaches a scan state `done` accepts.
 async fn wait_scan(site: &Site, bytes: &[u8], done: impl Fn(ScanState) -> bool) {
     let sha = sha(bytes);
@@ -414,6 +430,8 @@ async fn new_from_template_copies_latest_version_only() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The revision is recorded after the save answers.
+    wait_revision_row(&server, doc_id(&budget), body["revision"].as_str().unwrap()).await;
     assert_eq!(server.records_revisions(doc_id(&budget)).await.len(), 2);
 
     let (status, body) =
