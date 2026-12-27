@@ -1,6 +1,7 @@
 // The frame page's side of a live session (G5): the page holds the one WebSocket and relays
 // frames between it and the editor in the frame, which runs the live client. The page never
-// reads a change or a presence note; it peeks only at the few server messages it acts on
+// reads a change or a presence note (of an entry, only its position at the frame's start, to
+// tell when its own changes are stored); it peeks only at the few server messages it acts on
 // itself, waits longer after each failure, fetches the base the editor asks for, and uploads
 // the editor's checkpoints and verifying hashes.
 //
@@ -393,18 +394,50 @@ export function shownBanner(pageNotice, live, waiting) {
 
 /**
  * Whether this tab has changes the stored file may not hold, from what the page can see without
- * reading an entry: `{type: 'sent'}` (this tab sent a change) and `{type: 'saved', through}` (a
- * version was stored up to `through`). The page never learns the position of its own changes,
- * so it counts conservatively: a change is covered by the first stored version whose position
- * is beyond that of the one stored after the change was sent. A change sent before a version
- * arrived may lie beyond it, so it waits for the next one; a repeat for a position already seen
- * (a verification) moves nothing on. Answers `{ unsaved, sentSince, through }`.
+ * reading an entry's content: `{type: 'sent'}` (this tab sent a change), `{type: 'head', seq}`
+ * (an entry at `seq` arrived), `{type: 'state', waiting}` (the editor's count of its changes the
+ * room has not taken yet) and `{type: 'saved', through}` (a version was stored up to `through`).
+ *
+ * The page never learns which entries are its own. Once the editor, having had changes waiting
+ * since the last send, has none, every one of them is at or before the head seen so far: the
+ * first version stored through that head covers them. Without that (no entry seen yet), it counts
+ * cautiously: a change is covered by the first stored version beyond the one stored after it was
+ * sent. A repeat for a position already seen (a verification) moves nothing on.
+ * Answers `{ unsaved, sentSince, through, head, waited, cover }`.
  */
 export function trackUnsaved(track, event) {
-  const now = track ?? { unsaved: false, sentSince: false, through: -1 };
-  if (event?.type === 'sent') return { ...now, unsaved: true, sentSince: true };
-  if (event?.type !== 'saved' || !position(event.through) || event.through <= now.through) return now;
-  return { unsaved: now.sentSince, sentSince: false, through: event.through };
+  const now = track ?? { unsaved: false, sentSince: false, through: -1, head: -1, waited: false, cover: null };
+  switch (event?.type) {
+    case 'sent':
+      return { ...now, unsaved: true, sentSince: true, waited: false, cover: null };
+    case 'head':
+      return position(event.seq) && event.seq > now.head ? { ...now, head: event.seq } : now;
+    case 'state':
+      if (!position(event.waiting) || !now.unsaved) return now;
+      if (event.waiting > 0) return now.waited && now.cover === null ? now : { ...now, waited: true, cover: null };
+      return now.waited && now.head >= 0 ? { ...now, waited: false, cover: now.head } : now;
+    case 'saved': {
+      if (!position(event.through) || event.through <= now.through) return now;
+      if (now.cover !== null && event.through >= now.cover) {
+        return { ...now, unsaved: false, sentSince: false, through: event.through, cover: null };
+      }
+      return { ...now, unsaved: now.sentSince, sentSince: false, through: event.through };
+    }
+    default:
+      return now;
+  }
+}
+
+/**
+ * The position of the server entry in `text`, read from the frame's start where the server writes
+ * it (`{"type":"entry","entry":{"seq":N,`); the rest of the entry is never read. Else null.
+ */
+export function entrySeq(text) {
+  if (typeof text !== 'string') return null;
+  const head = /^\{"type":"entry","entry":\{"seq":(\d{1,16}),/.exec(text);
+  if (!head) return null;
+  const seq = Number(head[1]);
+  return Number.isSafeInteger(seq) ? seq : null;
 }
 
 /**
@@ -517,8 +550,8 @@ const integerHeader = (response, name, max) => {
  * - `peek(message)`, `access(canEdit)`, `notice(notice)`, `state(state)`: for the bar;
  * - `reset(kind)`: the editor could not follow and joins again after a wait;
  * - `opened()`: a new socket is open (the room repeats any pause to a joiner);
- * - `changed()`: this tab sent one of its changes; `saving(on)`: a checkpoint upload started or
- *   the last one ended;
+ * - `changed()`: this tab sent one of its changes; `entry(seq)`: an entry at `seq` arrived (only
+ *   its position is read); `saving(on)`: a checkpoint upload started or the last one ended;
  * - `reloadEditor()`, `offerReload()`: the editor did not answer a tick in time;
  * - `memory`: an object the page keeps across editor reloads, which holds the back-off state
  *   and the count of automatic reloads, so neither starts again with a new editor; both reset
@@ -584,6 +617,10 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
     };
     ws.onmessage = (event) => {
       if (ws !== socket || finished || typeof event.data !== 'string') return;
+      // The head is noted before the editor sees the entry, so the editor's later count of
+      // changes still waiting is always about this head or an earlier one (trackUnsaved).
+      const seq = entrySeq(event.data);
+      if (seq !== null) handlers.entry?.(seq);
       live('frame', { frame: event.data });
       const message = peekServerFrame(event.data);
       if (message) peeked(message);

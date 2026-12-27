@@ -1281,6 +1281,7 @@ function startLive() {
     memory: liveMemory,
     state: (state) => {
       liveState = state;
+      liveTrack = trackUnsaved(liveTrack, { type: 'state', waiting: state.waiting });
       // The editor answered: an offer to reload it is over.
       liveBanner = pickBanner(liveBanner, { topic: 'not_answering', clear: true });
       // Joined again: what was said about reconnecting is over.
@@ -1306,6 +1307,9 @@ function startLive() {
     access: (yes) => {
       liveCanEdit = yes;
       render();
+    },
+    entry: (seq) => {
+      liveTrack = trackUnsaved(liveTrack, { type: 'head', seq });
     },
     changed: () => {
       liveTrack = trackUnsaved(liveTrack, { type: 'sent' });

@@ -1339,6 +1339,17 @@ mod tests {
         );
         assert_eq!(serde_json::from_str::<LiveServerMsg>(&json).unwrap(), saved);
 
+        // The browser page reads an entry's position from the frame's start and nothing more
+        // (web/live-host.js entrySeq), so the type and then the position come first.
+        let entry = LiveServerMsg::Entry {
+            entry: change("{\"seq\":99}"),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(
+            json.starts_with("{\"type\":\"entry\",\"entry\":{\"seq\":5,"),
+            "{json}"
+        );
+
         let refused = LiveServerMsg::BuildRefused {
             build: LiveBuild::Desktop,
         };

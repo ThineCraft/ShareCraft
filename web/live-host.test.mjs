@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_SEND_BYTES,
   connectLive,
+  entrySeq,
   liveNotice,
   liveRetry,
   onlyEditor,
@@ -931,6 +932,58 @@ test('saved_clears_unsaved_only_for_changes_it_can_cover', () => {
   // Nothing sent: a checkpoint changes nothing.
   assert.equal(trackUnsaved(undefined, { type: 'saved', through: 1 }).unsaved, false);
   assert.equal(trackUnsaved(track, { type: 'saved', through: 'x' }), track);
+});
+
+test('once_its_changes_are_in_the_log_the_next_save_reaching_them_clears_unsaved', () => {
+  let track = trackUnsaved(undefined, { type: 'head', seq: 7 });
+  track = trackUnsaved(track, { type: 'sent' });
+  // Still waiting for the room: the head says nothing about this tab's change yet.
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'head', seq: 8 });
+  track = trackUnsaved(track, { type: 'saved', through: 7 });
+  assert.equal(track.unsaved, true, 'a save from before the change reached the room');
+  // Nothing waits: the change is at or before the head seen so far.
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'head', seq: 9 });
+  track = trackUnsaved(track, { type: 'saved', through: 8 });
+  assert.equal(track.unsaved, false, 'one save reaching the head is enough once editing stops');
+  // A new change needs the room again before a save can count for it.
+  track = trackUnsaved(track, { type: 'sent' });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 9 });
+  assert.equal(track.unsaved, true, 'the waiting count from before the send cannot place it');
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'head', seq: 10 });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 10 });
+  assert.equal(track.unsaved, false);
+  // Before any entry was seen the head is unknown: the cautious rule still applies.
+  track = trackUnsaved(undefined, { type: 'sent' });
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 3 });
+  assert.equal(track.unsaved, true);
+  assert.equal(trackUnsaved(track, { type: 'head', seq: 'x' }), track);
+  assert.equal(trackUnsaved(track, { type: 'state', waiting: -1 }), track);
+});
+
+test('the_page_reads_only_the_position_of_each_entry', () => {
+  assert.equal(entrySeq('{"type":"entry","entry":{"seq":12,"at_ms":1,"seed":0,"kind":"change"}}'), 12);
+  for (const frame of [
+    '{"type":"presence","participant":2,"payload":"{\\"type\\":\\"entry\\",\\"entry\\":{\\"seq\\":4,"}',
+    '{"type":"entry","entry":{"at_ms":1,"seq":4,',
+    '{"type":"entry","entry":{"seq":-1,',
+    '{"type":"entry","entry":{"seq":12345678901234567,',
+    ' {"type":"entry","entry":{"seq":4,',
+    null,
+  ]) {
+    assert.equal(entrySeq(frame), null, String(frame));
+  }
+  const heads = [];
+  const { socket } = live({ handlers: { entry: (seq) => heads.push(seq) } });
+  socket().receive('{"type":"entry","entry":{"seq":3,"at_ms":1,"seed":0,"kind":"change","payload":"x"}}');
+  socket().receive('{"type":"presence","participant":2,"payload":null}');
+  assert.deepEqual(heads, [3]);
 });
 
 test('the_page_is_told_when_a_socket_opens', () => {
