@@ -45,6 +45,7 @@ mod looks;
 mod members;
 pub mod move_fence;
 mod pace;
+mod pdf_probe;
 pub mod photos;
 pub mod previews;
 mod projection;

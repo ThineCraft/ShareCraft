@@ -1,6 +1,7 @@
 // The frame page's side of a live session (G5): the page holds the one WebSocket and relays
 // frames between it and the editor in the frame, which runs the live client. The page never
-// reads a change or a presence note; it peeks only at the few server messages it acts on
+// reads a change or a presence note (of an entry, only its position at the frame's start, to
+// tell when its own changes are stored); it peeks only at the few server messages it acts on
 // itself, waits longer after each failure, fetches the base the editor asks for, and uploads
 // the editor's checkpoints and verifying hashes.
 //
@@ -123,6 +124,10 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 const MAX_KEPT_TEXT_CHARS = 32_767;
 const MAX_NOTICE_TEXT_CHARS = 200;
 const reasonText = (value) => (typeof value === 'string' && /^[a-z_]{1,64}$/.test(value) ? value : null);
+/** Typed text a notice keeps for the person, or null; over the limit it is left out, not cut. */
+const keptText = (text) => (typeof text === 'string' && text.length <= MAX_KEPT_TEXT_CHARS ? text : null);
+/** The longest person's name a notice may carry (the editor's bound). */
+const MAX_NOTICE_NAME_CHARS = 200;
 
 /**
  * The editor's notice (GridCraft's LiveNotice) with only the fields of its kind, each checked
@@ -135,16 +140,31 @@ function cleanNotice(notice) {
     case 'not_applied': {
       const reason = reasonText(notice.reason);
       if (!position(notice.seq) || !reason) return null;
-      const text = notice.kept_text;
-      const kept = typeof text === 'string' && text.length <= MAX_KEPT_TEXT_CHARS ? text : null;
-      return { kind, seq: notice.seq, kept_text: kept, reason };
+      return { kind, seq: notice.seq, kept_text: keptText(notice.kept_text), reason };
     }
     case 'change_refused': {
       const reason = reasonText(notice.reason);
       return reason ? { kind, reason } : null;
     }
     case 'undo_left':
-      return position(notice.cells) ? { kind, cells: notice.cells } : null;
+      // GridCraft counts cells; PdfCraft counts the changes it left.
+      if (position(notice.cells)) return { kind, cells: notice.cells };
+      return position(notice.count) ? { kind, count: notice.count } : null;
+    case 'page_deleted':
+      return { kind, kept_text: keptText(notice.kept_text) };
+    case 'held':
+      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) ? { kind, name: notice.name, kept_text: keptText(notice.kept_text) } : null;
+    case 'race_lost':
+      return shortText(notice.name, MAX_NOTICE_NAME_CHARS) && position(notice.rank)
+        ? { kind, name: notice.name, rank: notice.rank, kept_text: keptText(notice.kept_text) }
+        : null;
+    case 'waiting': {
+      const names = notice.names;
+      if (!Array.isArray(names) || names.length === 0 || names.length > MAX_PEOPLE) return null;
+      return names.every((name) => shortText(name, MAX_NOTICE_NAME_CHARS)) ? { kind, names: [...names] } : null;
+    }
+    case 'media_too_large':
+    case 'not_available':
     case 'undo_refused':
       return { kind, reason: shortText(notice.reason, MAX_NOTICE_TEXT_CHARS) ? notice.reason : '' };
     case 'unshared':
@@ -178,6 +198,9 @@ const NOT_APPLIED = Object.freeze({
   target_unavailable: "Your change wasn't applied because the cells it was for can't be changed now.",
   changed_since_undo: "Undo wasn't applied because someone changed those cells since.",
   invalid: "Your change wasn't applied because it isn't valid here.",
+  // PdfCraft: someone changed or deleted the comment, field or page first.
+  changed_first: "Your change wasn't applied because someone changed that first.",
+  deleted_first: "Your change wasn't applied because someone deleted what it was for.",
   failed: "Your change couldn't be applied.",
 });
 const REFUSED = Object.freeze({
@@ -192,7 +215,7 @@ const STOPS = Object.freeze({
   incompatible: { text: 'This editor is out of date. Reload to keep working together.', actions: ['reload'] },
   // This server no longer refuses desktop builds; kept for older servers that still send it.
   build_refused: { text: "Editing together isn't available in the desktop app yet.", actions: [] },
-  engine_mismatch: { text: 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', actions: ['reload'] },
+  engine_mismatch: { text: (editor) => `This file is open in a different version of ${editor}. Try again when the others have reloaded or closed it.`, actions: ['reload'] },
   cannot_open: {
     text: "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.",
     actions: ['download'],
@@ -217,13 +240,23 @@ const RECONNECTING = 'Reconnecting; your changes are kept.';
 const MISMATCH = 'Two editors saved different files for the same changes. Both are in the history.';
 
 const info = (topic, text, actions = []) => ({ topic, text, role: 'status', actions });
-const stopNotice = (why) => {
+const stopNotice = (why, context = {}) => {
   const known = Object.hasOwn(STOPS, why) ? why : 'repeated';
   const { text, actions } = STOPS[known];
+  const editor = typeof context.editorName === 'string' && context.editorName !== '' ? context.editorName : 'this editor';
   // The not-answering offer has its own topic: it goes when the editor answers again. Every
   // other stop is final.
-  return { topic: known === 'not_answering' ? 'not_answering' : 'stop', text, role: 'alert', actions: [...actions] };
+  return {
+    topic: known === 'not_answering' ? 'not_answering' : 'stop',
+    text: typeof text === 'function' ? text(editor) : text,
+    role: 'alert',
+    actions: [...actions],
+  };
 };
+/** `Ana`, `Ana and Ben`, `Ana, Ben and Cy`. */
+const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
+/** A notice whose typed text the person may copy (never part of the text). */
+const keeping = (topic, text, kept) => (kept ? { ...info(topic, text, ['copy']), copy: kept } : info(topic, text));
 const returningNotice = (participant, context) => {
   const name = (position(participant) && context.nameOf?.(participant)) || 'someone';
   return info('return', `Changes ${name} made while away are arriving. The version before them is kept.`);
@@ -244,7 +277,7 @@ const plural = (n, one, many) => (n === 1 ? one : many);
  * only one that could save) and `canManage` (this person manages the document).
  */
 export function liveNotice(source, value, context = {}) {
-  if (source === 'stop') return stopNotice(String(value));
+  if (source === 'stop') return stopNotice(String(value), context);
   if (source === 'reset') {
     const kind = String(value);
     return info('connection', Object.hasOwn(RESETS, kind) ? RESETS[kind] : RECONNECTING);
@@ -262,7 +295,7 @@ export function liveNotice(source, value, context = {}) {
       case 'incompatible':
       case 'build_refused':
       case 'engine_mismatch':
-        return stopNotice(value.type);
+        return stopNotice(value.type, context);
       case 'saved':
         // Owners only: two editors wrote different files for one position (C6).
         return value.mismatch === true && context.canManage === true ? info('mismatch', MISMATCH, ['activity']) : null;
@@ -281,9 +314,23 @@ export function liveNotice(source, value, context = {}) {
     case 'change_refused':
       return info('change', Object.hasOwn(REFUSED, value.reason) ? REFUSED[value.reason] : "Your change couldn't be shared, so it wasn't kept.");
     case 'undo_left': {
-      const n = value.cells;
-      return info('change', `Undo left ${n} ${plural(n, 'cell as it was', 'cells as they were')}, because someone changed ${plural(n, 'it', 'them')} since.`);
+      const cells = position(value.cells);
+      const n = cells ? value.cells : value.count;
+      const what = cells ? plural(n, 'cell as it was', 'cells as they were') : plural(n, 'change as it was', 'changes as they were');
+      return info('change', `Undo left ${n} ${what}, because someone changed ${plural(n, 'it', 'them')} since.`);
     }
+    case 'page_deleted':
+      return keeping('change', "Your change wasn't applied because someone deleted that page.", value.kept_text);
+    case 'held':
+      return keeping('change', `${value.name} is editing this`, value.kept_text);
+    case 'race_lost':
+      return keeping('change', `${value.name} (${value.rank}) was editing this at the same moment`, value.kept_text);
+    case 'waiting':
+      return info('change', `Waiting for ${listNames(value.names)} to finish`);
+    case 'media_too_large':
+      return info('change', 'Attach files under 32 MB while others are editing');
+    case 'not_available':
+      return info('change', 'Not available while editing together');
     case 'undo_refused':
       return info('change', "Undo isn't possible here, because someone else's changes depend on it.");
     case 'unshared':
@@ -310,7 +357,7 @@ export function liveNotice(source, value, context = {}) {
     case 'incompatible':
     case 'build_refused':
     case 'engine_mismatch':
-      return stopNotice(value.kind);
+      return stopNotice(value.kind, context);
     default:
       // `removed` is shown by the page's own removal; anything else says nothing.
       return null;
@@ -347,18 +394,50 @@ export function shownBanner(pageNotice, live, waiting) {
 
 /**
  * Whether this tab has changes the stored file may not hold, from what the page can see without
- * reading an entry: `{type: 'sent'}` (this tab sent a change) and `{type: 'saved', through}` (a
- * version was stored up to `through`). The page never learns the position of its own changes,
- * so it counts conservatively: a change is covered by the first stored version whose position
- * is beyond that of the one stored after the change was sent. A change sent before a version
- * arrived may lie beyond it, so it waits for the next one; a repeat for a position already seen
- * (a verification) moves nothing on. Answers `{ unsaved, sentSince, through }`.
+ * reading an entry's content: `{type: 'sent'}` (this tab sent a change), `{type: 'head', seq}`
+ * (an entry at `seq` arrived), `{type: 'state', waiting}` (the editor's count of its changes the
+ * room has not taken yet) and `{type: 'saved', through}` (a version was stored up to `through`).
+ *
+ * The page never learns which entries are its own. Once the editor, having had changes waiting
+ * since the last send, has none, every one of them is at or before the head seen so far: the
+ * first version stored through that head covers them. Without that (no entry seen yet), it counts
+ * cautiously: a change is covered by the first stored version beyond the one stored after it was
+ * sent. A repeat for a position already seen (a verification) moves nothing on.
+ * Answers `{ unsaved, sentSince, through, head, waited, cover }`.
  */
 export function trackUnsaved(track, event) {
-  const now = track ?? { unsaved: false, sentSince: false, through: -1 };
-  if (event?.type === 'sent') return { ...now, unsaved: true, sentSince: true };
-  if (event?.type !== 'saved' || !position(event.through) || event.through <= now.through) return now;
-  return { unsaved: now.sentSince, sentSince: false, through: event.through };
+  const now = track ?? { unsaved: false, sentSince: false, through: -1, head: -1, waited: false, cover: null };
+  switch (event?.type) {
+    case 'sent':
+      return { ...now, unsaved: true, sentSince: true, waited: false, cover: null };
+    case 'head':
+      return position(event.seq) && event.seq > now.head ? { ...now, head: event.seq } : now;
+    case 'state':
+      if (!position(event.waiting) || !now.unsaved) return now;
+      if (event.waiting > 0) return now.waited && now.cover === null ? now : { ...now, waited: true, cover: null };
+      return now.waited && now.head >= 0 ? { ...now, waited: false, cover: now.head } : now;
+    case 'saved': {
+      if (!position(event.through) || event.through <= now.through) return now;
+      if (now.cover !== null && event.through >= now.cover) {
+        return { ...now, unsaved: false, sentSince: false, through: event.through, cover: null };
+      }
+      return { ...now, unsaved: now.sentSince, sentSince: false, through: event.through };
+    }
+    default:
+      return now;
+  }
+}
+
+/**
+ * The position of the server entry in `text`, read from the frame's start where the server writes
+ * it (`{"type":"entry","entry":{"seq":N,`); the rest of the entry is never read. Else null.
+ */
+export function entrySeq(text) {
+  if (typeof text !== 'string') return null;
+  const head = /^\{"type":"entry","entry":\{"seq":(\d{1,16}),/.exec(text);
+  if (!head) return null;
+  const seq = Number(head[1]);
+  return Number.isSafeInteger(seq) ? seq : null;
 }
 
 /**
@@ -471,8 +550,8 @@ const integerHeader = (response, name, max) => {
  * - `peek(message)`, `access(canEdit)`, `notice(notice)`, `state(state)`: for the bar;
  * - `reset(kind)`: the editor could not follow and joins again after a wait;
  * - `opened()`: a new socket is open (the room repeats any pause to a joiner);
- * - `changed()`: this tab sent one of its changes; `saving(on)`: a checkpoint upload started or
- *   the last one ended;
+ * - `changed()`: this tab sent one of its changes; `entry(seq)`: an entry at `seq` arrived (only
+ *   its position is read); `saving(on)`: a checkpoint upload started or the last one ended;
  * - `reloadEditor()`, `offerReload()`: the editor did not answer a tick in time;
  * - `memory`: an object the page keeps across editor reloads, which holds the back-off state
  *   and the count of automatic reloads, so neither starts again with a new editor; both reset
@@ -538,6 +617,10 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
     };
     ws.onmessage = (event) => {
       if (ws !== socket || finished || typeof event.data !== 'string') return;
+      // The head is noted before the editor sees the entry, so the editor's later count of
+      // changes still waiting is always about this head or an earlier one (trackUnsaved).
+      const seq = entrySeq(event.data);
+      if (seq !== null) handlers.entry?.(seq);
       live('frame', { frame: event.data });
       const message = peekServerFrame(event.data);
       if (message) peeked(message);
@@ -662,7 +745,8 @@ export function connectLive(frame, bridge, docId, handlers = {}) {
       live('base', { revision: null, at, bytes: new Uint8Array(0) });
       return;
     }
-    const file = await fetchFrom(`/content?revision=${encodeURIComponent(revision)}`);
+    // `for=editor`: answered without the attachment header a download manager takes over.
+    const file = await fetchFrom(`/content?revision=${encodeURIComponent(revision)}&for=editor`);
     const bytes = file?.status === 200 ? await bytesOf(file, MAX_BASE_BYTES) : null;
     const extra = await fetchFrom(`/live-base?at=${at}`);
     if (finished) return;

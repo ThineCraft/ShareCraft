@@ -2,8 +2,9 @@
 //!
 //! The library never looks inside a change: it hands each one to the editor as an
 //! [`EntryView`] and the editor says what happened. Applying an entry may read only the entry,
-//! its server stamp and its sender's participant number, never anything that belongs to one
-//! person, so every device that applies the same entries in the same order ends the same.
+//! its server stamp, its sender's participant number and rank, and the position the sender had
+//! seen, never anything that belongs to one person, so every device that applies the same
+//! entries in the same order ends the same.
 //!
 //! [`LiveClient`] keeps two states: the agreed state, which is the log up to
 //! [`LiveClient::agreed_seq`], and the shown state, which is the agreed state with the
@@ -68,6 +69,12 @@ pub struct EntryView<'a> {
     pub stamp: Option<Stamp>,
     /// The change's content, exactly as sent.
     pub payload: &'a str,
+    /// The sender's rank: the participant number the same person first had in the session,
+    /// or the sender's participant number when the server sent none. `None` while it is still
+    /// waiting for the server; a result that depends on it must say `read_stamp`.
+    pub rank: Option<u32>,
+    /// The last log position the sender had applied when it made the change.
+    pub seen: Seq,
 }
 
 impl std::fmt::Debug for EntryView<'_> {
@@ -78,6 +85,8 @@ impl std::fmt::Debug for EntryView<'_> {
             .field("own", &self.own)
             .field("stamp", &self.stamp)
             .field("payload", &Length(self.payload.len()))
+            .field("rank", &self.rank)
+            .field("seen", &self.seen)
             .finish()
     }
 }
@@ -528,6 +537,8 @@ struct Ordered {
     own: bool,
     stamp: Stamp,
     payload: String,
+    rank: u32,
+    seen: Seq,
 }
 
 impl Ordered {
@@ -538,6 +549,8 @@ impl Ordered {
             own: self.own,
             stamp: Some(self.stamp),
             payload: &self.payload,
+            rank: Some(self.rank),
+            seen: self.seen,
         }
     }
 }
@@ -1106,6 +1119,8 @@ impl<E: LiveEditor> LiveClient<E> {
                     own: true,
                     stamp: None,
                     payload: &payload,
+                    rank: None,
+                    seen: self.agreed_seq,
                 };
                 match editor.apply(&view) {
                     Ok(outcome) => (true, outcome.read_stamp, Some(outcome.effect)),
@@ -1483,7 +1498,7 @@ impl<E: LiveEditor> LiveClient<E> {
             at_ms: entry.at_ms,
             seed: entry.seed,
         };
-        let (participant, client, local, payload, cancelled) = match entry.body {
+        let (participant, client, local, seen, payload, cancelled, rank) = match entry.body {
             EntryBody::Cancel { cancels, .. } => {
                 // The editor applied the change now cancelled: it goes back to the base and
                 // replays the log without it.
@@ -1505,10 +1520,19 @@ impl<E: LiveEditor> LiveClient<E> {
                 participant,
                 client,
                 local,
+                seen,
                 payload,
                 cancelled,
-                ..
-            } => (participant, client, local, payload, cancelled),
+                rank,
+            } => (
+                participant,
+                client,
+                local,
+                seen,
+                payload,
+                cancelled,
+                rank.unwrap_or(participant.0),
+            ),
         };
         if self.stalled_at == Some(seq) {
             if cancelled {
@@ -1566,6 +1590,8 @@ impl<E: LiveEditor> LiveClient<E> {
             own,
             stamp,
             payload,
+            rank,
+            seen,
         };
         if confirms && let Some(confirmed) = self.pending.pop_front() {
             if confirmed.shown && !confirmed.read_stamp && confirmed.shown_as == participant {
@@ -1801,6 +1827,8 @@ impl<E: LiveEditor> LiveClient<E> {
                 own: true,
                 stamp: None,
                 payload: &pending.payload,
+                rank: None,
+                seen: pending.seen,
             };
             let result = editor.apply(&view);
             if result.is_err() {
@@ -1817,6 +1845,8 @@ impl<E: LiveEditor> LiveClient<E> {
                         own: true,
                         stamp: None,
                         payload: &earlier.payload,
+                        rank: None,
+                        seen: earlier.seen,
                     });
                 }
             }

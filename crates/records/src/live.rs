@@ -68,7 +68,8 @@ pub struct LiveSwept {
     pub media: u64,
 }
 
-/// The most bytes of live pictures one document keeps. They count against no site's quota.
+/// The fewest bytes of live media one document may keep; a caller may allow more (a PDF's
+/// stream data scales with the file). They count against no site's quota.
 pub const MAX_LIVE_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 
 /// What [`Db::put_live_media`] did.
@@ -76,7 +77,7 @@ pub const MAX_LIVE_MEDIA_BYTES: u64 = 256 * 1024 * 1024;
 pub enum LiveMediaPut {
     /// The picture is kept, now or from before.
     Kept,
-    /// Keeping it would take the document past [`MAX_LIVE_MEDIA_BYTES`]; nothing was stored.
+    /// Keeping it would take the document past the cap it was given; nothing was stored.
     Full,
 }
 
@@ -276,6 +277,9 @@ pub enum LiveEntryRow {
         payload: Vec<u8>,
         witnesses: Vec<u32>,
         cancelled_by: Option<Seq>,
+        /// The sender's rank: the lowest participant number the same person holds or held in
+        /// the change's session (its own number when the session has no place for it).
+        rank: u32,
     },
     /// A cancel record for the change at `cancels`.
     Cancel {
@@ -487,6 +491,7 @@ fn entry_of(row: &PgRow) -> Result<LiveEntryRow, DbError> {
             let user: Option<Uuid> = row.try_get("user_id")?;
             let witnesses: Vec<i32> = row.try_get("witnesses")?;
             let cancelled_by: Option<i64> = row.try_get("cancelled_by")?;
+            let rank: Option<i32> = row.try_get("rank")?;
             Ok(LiveEntryRow::Change {
                 seq,
                 session,
@@ -504,6 +509,7 @@ fn entry_of(row: &PgRow) -> Result<LiveEntryRow, DbError> {
                     .map(unnumber)
                     .collect::<Result<_, _>>()?,
                 cancelled_by: cancelled_by.map(unsigned).transpose()?.map(Seq),
+                rank: unnumber(rank.ok_or_else(|| missing("rank"))?)?,
             })
         }
         "cancel" => {
@@ -850,8 +856,11 @@ impl Db {
         .collect::<Result<Vec<_>, _>>()?;
         let entries = sqlx::query(
             "select seq, session_id, kind, client_id, local, participant, user_id, seen, at, \
-                    seed, format, payload, witnesses, cancels, reports, cancelled_by \
-             from live_entries where document_id = $1 and seq > $2 order by seq",
+                    seed, format, payload, witnesses, cancels, reports, cancelled_by, \
+                    coalesce((select min(p.number) from live_participants p \
+                              where p.session_id = e.session_id and p.user_id = e.user_id), \
+                             e.participant) as rank \
+             from live_entries e where document_id = $1 and seq > $2 order by seq",
         )
         .bind(doc.0)
         .bind(verified_through)
@@ -1769,13 +1778,15 @@ impl Db {
     }
 
     /// Keeps a live room's picture of `doc` under its SHA-256, which the caller has checked. A
-    /// picture already kept stays as it is (same hash, same bytes), its age starting over.
+    /// picture already kept stays as it is (same hash, same bytes), its age starting over. A new
+    /// one is refused when the document's media would pass `cap` bytes.
     pub async fn put_live_media(
         &self,
         doc: DocId,
         sha256: [u8; 32],
         mime: &str,
         bytes: &[u8],
+        cap: u64,
     ) -> Result<LiveMediaPut, DbError> {
         let size = u64::try_from(bytes.len()).map_err(DbError::new)?;
         let mut tx = self.pool().begin().await?;
@@ -1801,7 +1812,7 @@ impl Db {
             .fetch_one(&mut *tx)
             .await?;
             let total = u64::try_from(total).map_err(DbError::new)?;
-            if total.saturating_add(size) > MAX_LIVE_MEDIA_BYTES {
+            if total.saturating_add(size) > cap {
                 return Ok(LiveMediaPut::Full);
             }
             sqlx::query(

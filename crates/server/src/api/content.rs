@@ -2,9 +2,11 @@
 //!
 //! ShareCraft never interprets these bytes. A download is always an attachment of type
 //! `application/octet-stream`, behind headers that keep a browser from rendering it, and may
-//! ask for one byte range. A preview is the same bytes shown in the page, only for the safe
-//! types of [`crate::previews`] and as the type their extension fixes, behind the same
-//! headers; a thumbnail is a PNG the server makes from an image. A save goes to the document's file session and nowhere else; an
+//! ask for one byte range. The page's editor reads the same bytes behind the same headers but
+//! without `Content-Disposition`, so that a download manager does not take its read over. A
+//! preview is the same bytes shown in the page, only for the safe types of
+//! [`crate::previews`] and as the type their extension fixes, behind the same headers; a
+//! thumbnail is a PNG the server makes from an image. A save goes to the document's file session and nowhere else; an
 //! upload creates a document and its first revision, which nobody can have open yet.
 //!
 //! A live room's pictures ([`put_live_media`], [`live_media`]) are apart from the files: kept
@@ -92,6 +94,11 @@ const LIVE_PICTURE_TYPES: [&str; 11] = [
     "image/x-wmf",
     "image/svg+xml",
 ];
+/// The type a PdfCraft document's live stream data (fonts, images, other streams) is kept as.
+const LIVE_PDF_DATA_TYPE: &str = "application/octet-stream";
+/// A PDF may keep this many times its current file's size in live media, when that is more
+/// than [`records::MAX_LIVE_MEDIA_BYTES`]: its streams are the file's bulk.
+const LIVE_PDF_MEDIA_PER_BYTE: u64 = 4;
 /// How many times a kept-both upload picks its name again when it is taken meanwhile.
 const NAME_ATTEMPTS: usize = 5;
 /// How much of a file a download reads and sends at a time.
@@ -101,6 +108,18 @@ const DOWNLOAD_CHUNK: usize = 64 * 1024;
 #[derive(Deserialize)]
 pub(crate) struct DownloadQuery {
     revision: Option<String>,
+    /// `editor` when the page's editor reads the bytes (see [`EDITOR_READ`]); any other value
+    /// is refused.
+    #[serde(rename = "for")]
+    reader: Option<Reader>,
+}
+
+/// Who reads a file's bytes, when not a person downloading them.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reader {
+    /// The editor in the document's page.
+    Editor,
 }
 
 /// Query of `GET /api/docs/{id}/live-base`.
@@ -386,8 +405,9 @@ async fn site_of(state: &AppState, node: NodeId) -> Result<NodeId, ApiError> {
         .site)
 }
 
-/// `GET /api/docs/{id}/content[?revision=<id>]`: the document's bytes, as its current revision
-/// or the given one, or the one byte range asked for (see [`file_answer`]). `204` if the
+/// `GET /api/docs/{id}/content[?revision=<id>][&for=editor]`: the document's bytes, as its
+/// current revision or the given one, or the one byte range asked for (see [`file_answer`];
+/// with `for=editor`, as [`EDITOR_READ`] hands them out). `204` if the
 /// document has no revision yet; `404` if the caller has no role on it or the revision is not
 /// one of its own; `423 held {scan}` while the malware scanner holds that version's content.
 /// Desktop GridCraft reads it with its room pass, good for this document only (see
@@ -441,7 +461,18 @@ pub(crate) async fn download(
         None => current_content(&state, doc).await?,
     };
 
-    let mut answer = file_answer(&state, &document.name, current, headers.get(RANGE)).await?;
+    let delivery = match query.reader {
+        Some(Reader::Editor) => EDITOR_READ,
+        None => DOWNLOAD,
+    };
+    let mut answer = current_answer(
+        &state,
+        &document.name,
+        current,
+        headers.get(RANGE),
+        delivery,
+    )
+    .await?;
     // Best effort: a failure here leaves the header out rather than failing the download.
     if crate::api::docs::live_behind_mark(db, doc)
         .await
@@ -575,10 +606,13 @@ pub(crate) async fn live_base(
 /// `PUT /api/docs/{id}/live-media/{sha256}`: keeps a picture pasted while editing together, for
 /// the document's other editors to fetch. The caller must be able to edit the document, which
 /// must open in a live room: `409 source_read_only` in a connected library that takes no live
-/// checkpoint, `409 not_live` for any other document with no live room. The body is the picture, of a type in [`LIVE_PICTURE_TYPES`] (`400` otherwise), at most 32 MiB
-/// (`413`), and its SHA-256 must be the one in the path, 64 lowercase hexadecimal digits
-/// (`400`). `204` once it is kept, also when it was already; `507 quota_exceeded` when the
-/// document's pictures would pass [`records::MAX_LIVE_MEDIA_BYTES`]. No site quota is used.
+/// checkpoint, `409 not_live` for any other document with no live room. The body is the
+/// picture, of a type in [`LIVE_PICTURE_TYPES`], or for a PdfCraft document also a stream's
+/// data as [`LIVE_PDF_DATA_TYPE`] (`400` otherwise), at most 32 MiB (`413`), and its SHA-256
+/// must be the one in the path, 64 lowercase hexadecimal digits (`400`). `204` once it is
+/// kept, also when it was already; `507 quota_exceeded` when the document's media would pass
+/// [`records::MAX_LIVE_MEDIA_BYTES`], or for a PDF [`LIVE_PDF_MEDIA_PER_BYTE`] times its
+/// current file's size when that is more. No site quota is used.
 pub(crate) async fn put_live_media(
     State(state): State<AppState>,
     caller: RoomCaller,
@@ -610,10 +644,16 @@ pub(crate) async fn put_live_media(
         return Err(ApiError::NotLive);
     }
     let sha256 = parse_sha256(&sha256).ok_or(ApiError::BadRequest)?;
+    let pdf = editor == Editor::PdfCraft;
     let mime = headers
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| LIVE_PICTURE_TYPES.into_iter().find(|kind| *kind == value))
+        .and_then(|value| {
+            LIVE_PICTURE_TYPES
+                .into_iter()
+                .find(|kind| *kind == value)
+                .or_else(|| (pdf && value == LIVE_PDF_DATA_TYPE).then_some(LIVE_PDF_DATA_TYPE))
+        })
         .ok_or(ApiError::BadRequest)?;
     let declared = headers
         .get(CONTENT_LENGTH)
@@ -626,9 +666,21 @@ pub(crate) async fn put_live_media(
     if <[u8; 32]>::from(Sha256::digest(&bytes)) != sha256 {
         return Err(ApiError::BadRequest);
     }
+    let cap = if pdf {
+        let size = state
+            .db()
+            .current_sizes(&[doc])
+            .await
+            .map_err(|e| ApiError::unavailable(&e))?
+            .first()
+            .map_or(0, |(_, size)| *size);
+        records::MAX_LIVE_MEDIA_BYTES.max(size.saturating_mul(LIVE_PDF_MEDIA_PER_BYTE))
+    } else {
+        records::MAX_LIVE_MEDIA_BYTES
+    };
     match state
         .db()
-        .put_live_media(doc, sha256, mime, &bytes)
+        .put_live_media(doc, sha256, mime, &bytes, cap)
         .await
         .map_err(|e| ApiError::unavailable(&e))?
     {
@@ -757,13 +809,14 @@ fn span_of(range: Option<&HeaderValue>, size: u64) -> Span {
     }
 }
 
-/// How a file's bytes are handed out: as a download, or as a preview a browser shows.
+/// How a file's bytes are handed out: as a download, as a preview a browser shows, or to the
+/// page's editor.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Delivery {
     /// The `Content-Type`, fixed by the server, never read from the bytes.
     content_type: &'static str,
-    /// `inline` (a preview) or `attachment` (a download).
-    disposition: &'static str,
+    /// `inline` (a preview) or `attachment` (a download); none for the editor's read.
+    disposition: Option<&'static str>,
     /// Whether one byte range is served when asked for.
     ranges: bool,
 }
@@ -771,8 +824,17 @@ pub(crate) struct Delivery {
 /// Every download: an attachment of no particular type, in ranges when asked.
 const DOWNLOAD: Delivery = Delivery {
     content_type: "application/octet-stream",
-    disposition: "attachment",
+    disposition: Some("attachment"),
     ranges: true,
+};
+
+/// The editor's read: a download's answer without `Content-Disposition`. A download manager
+/// watching the browser takes over answers that call themselves attachments, which leaves the
+/// editor without the file; this one names no file, and a browser that opens its address still
+/// neither sniffs nor renders it (`nosniff`, the sandbox policy, a type of no particular kind).
+const EDITOR_READ: Delivery = Delivery {
+    disposition: None,
+    ..DOWNLOAD
 };
 
 impl Delivery {
@@ -780,7 +842,7 @@ impl Delivery {
     fn preview(preview: PreviewType) -> Self {
         Self {
             content_type: preview.content_type,
-            disposition: "inline",
+            disposition: Some("inline"),
             ranges: preview.ranges(),
         }
     }
@@ -815,10 +877,9 @@ fn byte_headers(
         CONTENT_TYPE,
         HeaderValue::from_static(delivery.content_type),
     );
-    headers.insert(
-        CONTENT_DISPOSITION,
-        header_value(&disposition(delivery.disposition, name))?,
-    );
+    if let Some(kind) = delivery.disposition {
+        headers.insert(CONTENT_DISPOSITION, header_value(&disposition(kind, name))?);
+    }
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

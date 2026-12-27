@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PdfCraft co-authoring: browser checks</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 72rem; margin: 2rem auto; padding: 0 1rem; color: #1d232a; }
+  h1 { font-size: 1.6rem; } h2 { font-size: 1.2rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+  th, td { text-align: left; vertical-align: top; padding: .5rem .6rem; border-bottom: 1px solid #d5dbe1; }
+  thead th { background: #27313b; color: #fff; }
+  tbody tr:nth-child(even) { background: #f1f4f7; }
+  .pass { color: #13652f; font-weight: 600; } .fail { color: #a3141c; font-weight: 600; } .not { color: #6a7480; font-weight: 600; }
+  code { font-size: .9em; }
+</style>
+</head>
+<body>
+<h1>PdfCraft co-authoring: browser checks</h1>
+<p>These checks follow the design's section 10. They ran twice on 24 December 2026.</p>
+<ul>
+<li><strong>First run</strong> (ShareCraft 4fee0cc, PdfCraft 970dbe4b): stopped at check 4. A reloaded browser opened an empty document, and the room then stored a blank file.</li>
+<li><strong>Second run</strong>, after the fixes in the second table:
+<ul>
+<li>ShareCraft <code>pdfcraft-coauthoring</code> at d57cde3, with this page, <code>editors.toml</code> and <code>BUILDING.html</code> uncommitted.</li>
+<li>PdfCraft <code>live-coauthoring</code> at d026ca040 for checks 1–4 and 12, at 51e923a61 for checks 8 and 11, and at 31a7d1ad6 for the redraw recheck and checks 5 and 10.</li>
+</ul></li>
+</ul>
+<p>The browser build is installed by <code>cargo xtask editors build pdfcraft</code> (manifest <code>"live": {"format": "pdfcraft/1", "protocol": 3}</code>). The server ran in development mode with <code>SHARECRAFT_LIVE_EDITORS=pdfcraft</code> in its environment.</p>
+<p>Two test accounts were used, both in the built-in browser, which keeps separate cookies per address: Ann at <code>http://localhost:8787</code> and Ben at <code>http://127.0.0.1:8787</code>. Fresh test files came from a PyMuPDF script: six pages of text (<code>pages-run2.pdf</code>), a form with a total, an owner-password file and a 300-page 52 MB file.</p>
+
+<table>
+<thead><tr><th>#</th><th>Check</th><th>Expected</th><th>Result</th><th>What happened</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Two browsers add comments to the same page at the same time.</td><td>Both appear for both within about a second; none lost; names differ.</td><td class="pass">Passed</td><td>Both runs. Each person's note showed on the other screen within 2 seconds, under Ann Test and Ben Test.</td></tr>
+<tr><td>2</td><td>Person 2 and person 1 edit the same comment within the same second.</td><td>Person 1's text wins on both screens; person 2 sees the notice and can copy their text.</td><td class="pass">Passed</td><td>Ben saved first and Ann straight after. Both screens show Ann's text. Ben saw "Ann Test (1) was editing this at the same moment" with Copy text.</td></tr>
+<tr><td>3</td><td>Person 1 edits a comment person 2 holds.</td><td>Refused for person 1 with "Ben is editing this"; person 2's work stands.</td><td class="pass">Passed, with a 10-second hold</td><td>Ann's save within 10 seconds of Ben's was refused with "Ben Test is editing this" and Copy text, and Ben's text stood. A hold starts with the first change sent and lapses after 10 quiet seconds.</td></tr>
+<tr><td>4</td><td>Person 1 closes and reopens the PDF, then races person 2.</td><td>Person 1 still ranks 1 and wins.</td><td class="pass">Passed (second run)</td><td>After the reload, Ann saw all six pages and both comments. She then edited a comment just after Ben saved his edit. Both screens show "Ann edit after reload". Ben saw "Ann Test (1) was editing this at the same moment", so her rank was kept.</td></tr>
+<tr><td>5</td><td>Two people fill different fields; a total depends on both.</td><td>Both values stand; the total is right on both screens.</td><td class="pass">Passed</td><td>Ann typed 3 in Apples and Ben typed 4 in Pears. Both screens show 3, 4 and a total of 7, each with a marker on the field the other person was typing in.</td></tr>
+<tr><td>6</td><td>One edits page 3's text while another comments on page 3; a third tries page 3's text.</td><td>Both succeed; the third is refused.</td><td class="not">Not run</td><td>Needs a third person and text editing in the browser; the per-page hold is covered by the live crate's tests (<code>every_shared_command_stays_in_its_target</code>, the hold tests in <code>seat.rs</code>).</td></tr>
+<tr><td>7</td><td>One deletes page 4 while another holds a comment on page 2.</td><td>The deletion waits with "Waiting for …", then applies.</td><td class="not">Not run</td><td>Covered only by the live crate's step-blocking tests.</td></tr>
+<tr><td>8</td><td>Undo after someone else changed the same comment.</td><td>The comment is left; the notice says so.</td><td class="pass">Passed (on 51e923a61)</td><td>Ben edited his comment; 12 seconds later Ann changed it; Ben chose Undo. The comment kept Ann's text and Ben saw "Someone else has changed this since, so it can't be undone." Ann's own Undo then went through and reached Ben's screen. On d026ca040 Undo was greyed out while live and said "Nothing to undo" (fixed, below).</td></tr>
+<tr><td>9</td><td>Checkpoint by one editor, verified by another, after 200 mixed changes including a picture.</td><td>Same SHA-256; ShareCraft saves; reopening shows every change.</td><td class="pass">Passed in part</td><td>Not run at 200 changes. In the second run every checkpoint was verified by the other editor: through positions 1, 2, 10, 11, 13 and 17 the events show <code>live.checkpoint_unverified</code> then <code>live.checkpoint_verified</code> within 20 ms. A reload (check 4) showed every change. Pictures need live media, which this branch does not have (Task 4).</td></tr>
+<tr><td>10</td><td>Two people open a password-protected PDF.</td><td>The first edits in the one-editor session; the second can read; no live room.</td><td class="pass">Passed</td><td>Ann, first in, got the ordinary editor with Save and the "This document is secured" notice. Ben got "Ann Test is editing this file. You can read it; changes you make here are not saved." and Read only.</td></tr>
+<tr><td>11</td><td>Redaction in a live room, then checkpoint.</td><td>The saved file no longer contains the redacted text.</td><td class="pass">Passed</td><td>Ben found and redacted <code>REDACTME-4471</code> on page 2. The checkpoint after it was a full rewrite (one cross-reference section). None of its decompressed streams contains the text; page 2 now draws "Account number" and "appears here." with a gap between. On 51e923a61 Ann's screen kept showing the text until she zoomed (fixed, below; rechecked with a rotation on 31a7d1ad6).</td></tr>
+<tr><td>12</td><td>A browser reloads mid-edit.</td><td>It rejoins with the same rank, catches up, and resends or reports its unsent change.</td><td class="pass">Passed (second run)</td><td>Ann reloaded mid-session. The frame fetched the stored revision and <code>/live-base?at=1</code> (200), then saw six pages and both comments. Her rank was kept (check 4). She gets a new participant number (see "Left as they are").</td></tr>
+<tr><td>13</td><td>A 300-page, 50 MB PDF with three people.</td><td>Changes within about a second; opening no slower than a file session plus catch-up.</td><td class="not">Not run</td><td>The file was made, but the browser upload tool takes at most 10 MB, so it was not uploaded.</td></tr>
+<tr><td>14</td><td>An older GridCraft build in a GridCraft room on the updated server.</td><td>Unaffected by the new <code>rank</code> field.</td><td class="not">Not run</td><td>No older GridCraft build was set up. The <code>rank</code> field is optional on the wire and covered by the protocol tests.</td></tr>
+</tbody>
+</table>
+
+<h2>Defects found and fixed</h2>
+<table>
+<thead><tr><th>Defect</th><th>Effect</th><th>Fix</th></tr></thead>
+<tbody>
+<tr><td>A reloaded editor loaded the empty document instead of the PDF.</td><td>The person saw one blank page with the comments on it, and a checkpoint from that copy stored a blank file.</td><td>ShareCraft 6bdac76: the room records its starting base at the first entry and keeps it through a reload, so <code>/live-base</code> names the stored file. Test <code>changes_on_the_stored_file_keep_it_as_their_base_when_the_room_loads_again</code>.</td></tr>
+<tr><td>The dispute kept the blank copy as the current file.</td><td>The stored PDF lost its pages until someone restored a version.</td><td>ShareCraft 6bdac76: with no verified base, a dispute goes back to the file the room loaded. Test <code>a_dispute_with_no_verified_base_goes_back_to_the_file_the_room_loaded</code>.</td></tr>
+<tr><td>Checkpoints were never verified by a second editor.</td><td>A reloaded editor numbered new objects and dated the file differently, so its checkpoint never matched.</td><td>PdfCraft d026ca040: room objects are numbered past saved index streams, and incremental checkpoints date only an existing Info. Tests <code>the_next_checkpoint_is_alike_from_a_reload_and_from_a_running_editor</code>, <code>a_newcomer_from_another_makers_file_sees_every_page</code>.</td></tr>
+<tr><td>Undo and Redo were greyed out while live.</td><td>Undo said "Nothing to undo" instead of asking the room.</td><td>PdfCraft 51e923a61: while live, Undo and Redo are enabled whenever a document is shown, and the room answers. Test <code>undo_and_redo_go_to_the_room_while_live</code>.</td></tr>
+<tr><td>Other people's page changes were not drawn.</td><td>A redaction stayed visible on the other screens until a zoom or scroll.</td><td>PdfCraft 31a7d1ad6: the live editor counts every change to the copy it shows, and the screen redraws its pages when the count moves. Tests <code>the_change_count_moves_with_every_change_to_the_shown_copy</code>, <code>a_change_someone_else_made_draws_the_pages_again</code>.</td></tr>
+<tr><td>A room that stopped left no reason in the log.</td><td>Diagnosing the first run's dispute took the events table.</td><td>ShareCraft d57cde3: the room logs why it stopped (kinds and positions only).</td></tr>
+</tbody>
+</table>
+
+<h2>Left as they are</h2>
+<table>
+<thead><tr><th>What</th><th>Effect</th></tr></thead>
+<tbody>
+<tr><td>A reload gets a new participant number.</td><td>The rank, which decides who wins a race, is kept; only the number changes (a ruling in the plan's ledger).</td></tr>
+<tr><td>The presence label collapses to one letter per line when a banner shifts the layout.</td><td>Readable normally ("Ann Test is editing a comment on page 1"); narrow when the "stored file" banner or a notice moves it.</td></tr>
+<tr><td>A departed holder is named "Person 1".</td><td>After a reload, the person's own earlier hold is labelled "Person 1 is editing…" until it lapses.</td></tr>
+<tr><td>A presence label can stay after the person saved.</td><td>"Ann Test is editing a comment on page 1" stayed on Ben's screen after Ann saved, until she moved on.</td></tr>
+<tr><td>The "stored file doesn't include the latest changes" banner can lag.</td><td>One screen still showed it after the other screen's checkpoint was saved and verified.</td></tr>
+</tbody>
+</table>
+
+<h2>Automated suites</h2>
+<p id="suites">Run after the last fix, on ShareCraft d57cde3 (and 27f3fd6 for clippy) and PdfCraft 31a7d1ad6.</p>
+<table>
+<tr><th>Suite</th><th>Result</th><th>Notes</th></tr>
+<tr><td>PdfCraft live crate</td><td>63 / 63</td><td></td></tr>
+<tr><td>PdfCraft engine</td><td>1030 / 1030</td><td></td></tr>
+<tr><td>PdfCraft ui-egui</td><td>2215 passed, 2 failed</td><td>The push-button test passes alone (it fails only under load). The Romanian stamp test needs translation catalogs, which a build without <code>CRAFT_I18N_DIR</code> leaves out. The branch changed neither.</td></tr>
+<tr><td>PdfCraft web</td><td>5 / 5</td><td>Clippy is clean on live, ui-egui and web.</td></tr>
+<tr><td>ShareCraft server lib</td><td>640 / 640</td><td></td></tr>
+<tr><td>ShareCraft server integration (two threads)</td><td>1305 passed, 1 failed</td><td><code>new_from_template_copies_latest_version_only</code> also fails on main.</td></tr>
+<tr><td>ShareCraft records</td><td>66 / 66 on one thread</td><td>On four threads, one lock timeout.</td></tr>
+<tr><td>ShareCraft workspace, rest</td><td>714 passed, 1 failed</td><td><code>the_real_editors_toml_lists_the_four_editors</code> expects every editor on branch <code>sharecraft</code>. PdfCraft stays on <code>live-coauthoring</code> until that branch merges there, as GridCraft did on <code>g5-compaction</code>.</td></tr>
+<tr><td>ShareCraft page tests</td><td>1460 / 1460</td><td></td></tr>
+<tr><td><code>cargo xtask check</code></td><td>Licences, fmt and clippy clean</td><td>Its test step can't replace the running <code>xtask.exe</code> on Windows. The tests it runs are the rows above.</td></tr>
+</table>
+</body>
+</html>

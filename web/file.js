@@ -851,6 +851,12 @@ function contentUrl(revision) {
   return `/api/docs/${seg(docId)}/content?revision=${encodeURIComponent(revision)}`;
 }
 
+// The editor's own read of a revision: the same bytes, answered without the attachment header a
+// download manager would take over.
+function editorContentUrl(revision) {
+  return `${contentUrl(revision)}&for=editor`;
+}
+
 /** A SharePoint file says who has it checked out and, to the library's owners, links to its page there. */
 function showSharePointNote() {
   const box = $('sharepoint-note');
@@ -1205,7 +1211,7 @@ async function loadEditor() {
 async function fetchContent(revision) {
   let response;
   try {
-    response = await fetch(contentUrl(revision), { credentials: 'same-origin' });
+    response = await fetch(editorContentUrl(revision), { credentials: 'same-origin' });
   } catch {
     return { ok: false, status: 0, error: 'network' };
   }
@@ -1275,6 +1281,7 @@ function startLive() {
     memory: liveMemory,
     state: (state) => {
       liveState = state;
+      liveTrack = trackUnsaved(liveTrack, { type: 'state', waiting: state.waiting });
       // The editor answered: an offer to reload it is over.
       liveBanner = pickBanner(liveBanner, { topic: 'not_answering', clear: true });
       // Joined again: what was said about reconnecting is over.
@@ -1300,6 +1307,9 @@ function startLive() {
     access: (yes) => {
       liveCanEdit = yes;
       render();
+    },
+    entry: (seq) => {
+      liveTrack = trackUnsaved(liveTrack, { type: 'head', seq });
     },
     changed: () => {
       liveTrack = trackUnsaved(liveTrack, { type: 'sent' });
@@ -1355,6 +1365,7 @@ function liveContext() {
     nameOf: (participant) => livePeople.find((person) => person?.participant === participant)?.name ?? null,
     onlyEditor: onlyEditor(livePeople, liveCanEdit),
     canManage: can(doc?.access, 'manage_access'),
+    editorName: EDITORS[doc?.editor]?.name ?? null,
   };
 }
 

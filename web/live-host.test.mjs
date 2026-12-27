@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   MAX_SEND_BYTES,
   connectLive,
+  entrySeq,
   liveNotice,
   liveRetry,
   onlyEditor,
@@ -429,7 +430,7 @@ test('base_load_fetches_revision_and_session_data', async () => {
   });
   const { page, fetched } = live({
     routes: {
-      '/api/docs/doc-1/content?revision=r1': file,
+      '/api/docs/doc-1/content?revision=r1&for=editor': file,
       '/api/docs/doc-1/live-base?at=5': sessionData,
       '/api/docs/doc-1/live-base?at=6': new Response(null, { status: 204 }),
     },
@@ -466,7 +467,7 @@ test('base_load_fetches_revision_and_session_data', async () => {
 
 test('a_base_that_cannot_be_fetched_resets_the_connection', async () => {
   const { page, socket, sockets, clock } = live({
-    routes: { '/api/docs/doc-1/content?revision=r1': new Response(null, { status: 503 }) },
+    routes: { '/api/docs/doc-1/content?revision=r1&for=editor': new Response(null, { status: 503 }) },
   });
   page.fromEditor({ type: 'gridcraft:live-load', revision: 'r1', at: 5 });
   await settle();
@@ -706,7 +707,7 @@ test('a_late_base_fetch_does_not_reset_a_newer_connection', async () => {
   let fail;
   const pending = new Promise((resolve) => (fail = resolve));
   const { page, socket, sockets, clock } = live({
-    routes: { '/api/docs/doc-1/content?revision=r1': () => pending },
+    routes: { '/api/docs/doc-1/content?revision=r1&for=editor': () => pending },
   });
   page.fromEditor({ type: 'gridcraft:live-load', revision: 'r1', at: 5 });
   await settle();
@@ -730,7 +731,7 @@ test('leaving_warns_while_live_changes_wait', () => {
 
 // ---- notices (Task 13) ----
 
-const CTX = { nameOf: (participant) => (participant === 4 ? 'Ann Tester' : null), onlyEditor: false, canManage: false };
+const CTX = { nameOf: (participant) => (participant === 4 ? 'Ann Tester' : null), onlyEditor: false, canManage: false, editorName: 'GridCraft' };
 
 test('live_notice_wording_for_each_kind', () => {
   const rows = [
@@ -763,9 +764,9 @@ test('live_notice_wording_for_each_kind', () => {
     ['editor', { kind: 'cannot_open' }, "This document can't be opened together, because one of its changes can't be applied. You can download the last stored version.", 'alert'],
     ['editor', { kind: 'incompatible' }, 'This editor is out of date. Reload to keep working together.', 'alert'],
     ['editor', { kind: 'build_refused' }, "Editing together isn't available in the desktop app yet.", 'alert'],
-    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
-    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
-    ['stop', 'engine_mismatch', 'This file is open in a different version of the editor. Try again when the others have reloaded or closed it.', 'alert'],
+    ['editor', { kind: 'engine_mismatch' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
+    ['server', { type: 'engine_mismatch', room_engine: 'abc123' }, 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
+    ['stop', 'engine_mismatch', 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.', 'alert'],
     // The server messages the page peeks at.
     ['server', { type: 'changes_paused', entries: 10, bytes: 99 }, 'Changes are paused until the latest version is saved. A lot of changes are waiting to go into the stored file.', 'status'],
     ['server', { type: 'returning', participant: 4 }, "Changes Ann Tester made while away are arriving. The version before them is kept.", 'status'],
@@ -933,6 +934,58 @@ test('saved_clears_unsaved_only_for_changes_it_can_cover', () => {
   assert.equal(trackUnsaved(track, { type: 'saved', through: 'x' }), track);
 });
 
+test('once_its_changes_are_in_the_log_the_next_save_reaching_them_clears_unsaved', () => {
+  let track = trackUnsaved(undefined, { type: 'head', seq: 7 });
+  track = trackUnsaved(track, { type: 'sent' });
+  // Still waiting for the room: the head says nothing about this tab's change yet.
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'head', seq: 8 });
+  track = trackUnsaved(track, { type: 'saved', through: 7 });
+  assert.equal(track.unsaved, true, 'a save from before the change reached the room');
+  // Nothing waits: the change is at or before the head seen so far.
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'head', seq: 9 });
+  track = trackUnsaved(track, { type: 'saved', through: 8 });
+  assert.equal(track.unsaved, false, 'one save reaching the head is enough once editing stops');
+  // A new change needs the room again before a save can count for it.
+  track = trackUnsaved(track, { type: 'sent' });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 9 });
+  assert.equal(track.unsaved, true, 'the waiting count from before the send cannot place it');
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'head', seq: 10 });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 10 });
+  assert.equal(track.unsaved, false);
+  // Before any entry was seen the head is unknown: the cautious rule still applies.
+  track = trackUnsaved(undefined, { type: 'sent' });
+  track = trackUnsaved(track, { type: 'state', waiting: 1 });
+  track = trackUnsaved(track, { type: 'state', waiting: 0 });
+  track = trackUnsaved(track, { type: 'saved', through: 3 });
+  assert.equal(track.unsaved, true);
+  assert.equal(trackUnsaved(track, { type: 'head', seq: 'x' }), track);
+  assert.equal(trackUnsaved(track, { type: 'state', waiting: -1 }), track);
+});
+
+test('the_page_reads_only_the_position_of_each_entry', () => {
+  assert.equal(entrySeq('{"type":"entry","entry":{"seq":12,"at_ms":1,"seed":0,"kind":"change"}}'), 12);
+  for (const frame of [
+    '{"type":"presence","participant":2,"payload":"{\\"type\\":\\"entry\\",\\"entry\\":{\\"seq\\":4,"}',
+    '{"type":"entry","entry":{"at_ms":1,"seq":4,',
+    '{"type":"entry","entry":{"seq":-1,',
+    '{"type":"entry","entry":{"seq":12345678901234567,',
+    ' {"type":"entry","entry":{"seq":4,',
+    null,
+  ]) {
+    assert.equal(entrySeq(frame), null, String(frame));
+  }
+  const heads = [];
+  const { socket } = live({ handlers: { entry: (seq) => heads.push(seq) } });
+  socket().receive('{"type":"entry","entry":{"seq":3,"at_ms":1,"seed":0,"kind":"change","payload":"x"}}');
+  socket().receive('{"type":"presence","participant":2,"payload":null}');
+  assert.deepEqual(heads, [3]);
+});
+
 test('the_page_is_told_when_a_socket_opens', () => {
   let opened = 0;
   const { clock, socket } = live({ handlers: { opened: () => (opened += 1) } });
@@ -1005,6 +1058,82 @@ test('the_page_hears_resets_saves_and_its_own_changes', async () => {
   assert.deepEqual(saving, [true, false]);
   page.fromEditor({ type: 'gridcraft:live-reset', kind: 'unavailable' });
   assert.deepEqual(resets, ['unavailable']);
+});
+
+test('notice_texts_for_pdfcraft', () => {
+  const pdf = { ...CTX, editorName: 'PdfCraft' };
+  const rows = [
+    [{ kind: 'held', name: 'Ann Tester' }, 'Ann Tester is editing this'],
+    [{ kind: 'race_lost', name: 'Ann Tester', rank: 1 }, 'Ann Tester (1) was editing this at the same moment'],
+    [{ kind: 'waiting', names: ['Ana'] }, 'Waiting for Ana to finish'],
+    [{ kind: 'waiting', names: ['Ana', 'Ben'] }, 'Waiting for Ana and Ben to finish'],
+    [{ kind: 'waiting', names: ['Ana', 'Ben', 'Cy'] }, 'Waiting for Ana, Ben and Cy to finish'],
+    [{ kind: 'media_too_large' }, 'Attach files under 32 MB while others are editing'],
+    [{ kind: 'not_available' }, 'Not available while editing together'],
+    [{ kind: 'page_deleted', kept_text: null }, "Your change wasn't applied because someone deleted that page."],
+    [{ kind: 'undo_left', count: 1 }, 'Undo left 1 change as it was, because someone changed it since.'],
+    [{ kind: 'undo_left', count: 4 }, 'Undo left 4 changes as they were, because someone changed them since.'],
+  ];
+  for (const [notice, text] of rows) {
+    const parsed = parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice });
+    assert.ok(parsed, `the page takes ${JSON.stringify(notice)}`);
+    const shown = liveNotice('editor', parsed.notice, pdf);
+    assert.equal(shown?.text, text, JSON.stringify(notice));
+    assert.equal(shown.role, 'status');
+  }
+  // A race lost or a deleted page keeps the person's text for them to copy, apart from the text.
+  const kept = liveNotice('editor', parseLiveEditorMessage('pdfcraft', {
+    type: 'pdfcraft:live-notice',
+    notice: { kind: 'race_lost', name: 'Ann Tester', rank: 2, kept_text: 'my note' },
+  }).notice, pdf);
+  assert.equal(kept.text, 'Ann Tester (2) was editing this at the same moment');
+  assert.deepEqual(kept.actions, ['copy']);
+  assert.equal(kept.copy, 'my note');
+  // Fields are checked and bounded.
+  for (const notice of [
+    { kind: 'held' },
+    { kind: 'held', name: 'x'.repeat(201) },
+    { kind: 'race_lost', name: 'Ann', rank: -1 },
+    { kind: 'waiting', names: 'Ana' },
+    { kind: 'waiting', names: [7] },
+    { kind: 'waiting', names: Array(257).fill('A') },
+    { kind: 'undo_left', count: 1.5 },
+  ]) {
+    assert.equal(parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice }), null, JSON.stringify(notice));
+  }
+});
+
+test('pdfcraft_refusals_keep_the_typed_text', () => {
+  const pdf = { ...CTX, editorName: 'PdfCraft' };
+  const shown = (notice) => liveNotice('editor', parseLiveEditorMessage('pdfcraft', { type: 'pdfcraft:live-notice', notice })?.notice, pdf);
+  const held = shown({ kind: 'held', name: 'Ben', kept_text: 'my words' });
+  assert.equal(held.text, 'Ben is editing this');
+  assert.deepEqual(held.actions, ['copy']);
+  assert.equal(held.copy, 'my words');
+  const rows = [
+    ['changed_first', "Your change wasn't applied because someone changed that first."],
+    ['deleted_first', "Your change wasn't applied because someone deleted what it was for."],
+  ];
+  for (const [reason, text] of rows) {
+    const notice = shown({ kind: 'not_applied', seq: 4, reason, kept_text: 'typed' });
+    assert.equal(notice.text, `${text} Your text is kept.`);
+    assert.equal(notice.copy, 'typed');
+  }
+});
+
+test('gridcraft_notices_unchanged', () => {
+  assert.equal(liveNotice('editor', { kind: 'undo_left', cells: 2 }, CTX).text, 'Undo left 2 cells as they were, because someone changed them since.');
+  assert.equal(
+    liveNotice('editor', { kind: 'not_applied', seq: 1, kept_text: null, reason: 'row_deleted' }, CTX).text,
+    "Your change wasn't applied because someone deleted that row.",
+  );
+});
+
+test('build_notice_names_the_editor', () => {
+  const text = (editorName) => liveNotice('stop', 'engine_mismatch', { ...CTX, editorName }).text;
+  assert.equal(text('PdfCraft'), 'This file is open in a different version of PdfCraft. Try again when the others have reloaded or closed it.');
+  assert.equal(text('GridCraft'), 'This file is open in a different version of GridCraft. Try again when the others have reloaded or closed it.');
+  assert.equal(text(undefined), 'This file is open in a different version of this editor. Try again when the others have reloaded or closed it.');
 });
 
 test('media put is uploaded and answered', async () => {

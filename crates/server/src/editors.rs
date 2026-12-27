@@ -26,6 +26,22 @@ use crate::deployment::SameOrigin;
 /// The name of an editor's manifest, in the editor's folder.
 const MANIFEST: &str = "editor.json";
 
+/// The editors that can co-author, each with the one live format this server accepts from it.
+/// Adding an editor here admits it to live rooms (with `SHARECRAFT_LIVE_EDITORS` naming it and
+/// an installed build advertising the format).
+const LIVE_FORMATS: [(Editor, &str); 3] = [
+    (Editor::GridCraft, "gridcraft/1"),
+    (Editor::WordCraft, "wordcraft/1"),
+    (Editor::PdfCraft, "pdfcraft/1"),
+];
+
+/// The live format `editor` co-authors in, or `None` when it cannot co-author.
+pub(crate) fn live_format_of(editor: Editor) -> Option<&'static str> {
+    LIVE_FORMATS
+        .iter()
+        .find(|(candidate, _)| *candidate == editor)
+        .map(|(_, format)| *format)
+}
 /// A Git repository and the commit a build was made from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -102,11 +118,10 @@ impl Manifest {
 /// The only change format this server takes from the editor `id`; `None` for an editor that
 /// cannot be edited together.
 fn expected_live_format(id: &str) -> Option<&'static str> {
-    match id {
-        "gridcraft" => Some("gridcraft/1"),
-        "wordcraft" => Some("wordcraft/1"),
-        _ => None,
-    }
+    LIVE_FORMATS
+        .iter()
+        .find(|(editor, _)| editor.id() == id)
+        .map(|(_, format)| *format)
 }
 
 /// The editors installed when the server started.
@@ -405,10 +420,12 @@ mod tests {
         for (id, format, live) in [
             ("gridcraft", "gridcraft/1", true),
             ("wordcraft", "wordcraft/1", true),
+            ("pdfcraft", "pdfcraft/1", true),
             ("wordcraft", "gridcraft/1", false),
             ("gridcraft", "wordcraft/1", false),
+            ("pdfcraft", "gridcraft/1", false),
             ("wordcraft", "wordcraft/2", false),
-            ("pdfcraft", "pdfcraft/1", false),
+            ("solidcraft", "solidcraft/1", false),
         ] {
             manifest.id = id.to_owned();
             manifest.live = Some(LiveManifest {

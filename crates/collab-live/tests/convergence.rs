@@ -448,6 +448,8 @@ impl World {
                             seed: entry.seed,
                         }),
                         payload,
+                        rank: Some(participant.0),
+                        seen: Seq(0),
                     })
                     .unwrap();
             }

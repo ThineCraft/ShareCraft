@@ -97,7 +97,7 @@ test('editor_url_encodes_the_author', () => {
 test('wordcraft bridge declares its live format', () => {
   assert.equal(BRIDGES.wordcraft.live, 'wordcraft/1');
   assert.equal(BRIDGES.gridcraft.live, 'gridcraft/1');
-  assert.equal(BRIDGES.pdfcraft.live, undefined);
+  assert.equal(BRIDGES.pdfcraft.live, 'pdfcraft/1');
   assert.equal(BRIDGES.solidcraft.live, undefined);
 });
 
@@ -914,4 +914,10 @@ test('a version view starts no writable bridge', async () => {
   await host.start('Book.xlsx', bytes);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].type, 'gridcraft:open');
+});
+test('pdfcraft_bridge_is_live', () => {
+  assert.equal(BRIDGES.pdfcraft.live, 'pdfcraft/1');
+  assert.equal(BRIDGES.pdfcraft.prefix, 'pdfcraft');
+  assert.equal(BRIDGES.gridcraft.live, 'gridcraft/1');
+  assert.equal(BRIDGES.wordcraft.live, 'wordcraft/1');
 });

@@ -26,9 +26,10 @@ upstream = "https://github.com/storytold/pdfcraft"
 base     = "bab0eb014b0dbb480397b9c459fe5d934c607d10"
 fork     = "https://github.com/ThineCraft/PdfCraft"
 branch   = "sharecraft"
-commit   = "fdb209ec99dddcc76872a21294d2d88fac2d76c0"
+commit   = "aad486fd4c47289bbc8cbc6fdf9933f0f8296b1e"
 app      = "apps/pdfcraft-web"
 checkout = "../PdfCraft"
+live_format = "pdfcraft/1"
 
 [solidcraft]
 upstream = "https://github.com/tangency-labs/solidcraft"

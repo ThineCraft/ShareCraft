@@ -11,7 +11,10 @@
 mod common;
 
 use collab_core::ids::DocId;
-use common::{TestServer, TestUser, enable_live_gridcraft, spawn_server_config};
+use common::{
+    TestServer, TestUser, enable_live_gridcraft, enable_live_pdfcraft, enable_live_wordcraft,
+    spawn_server_config,
+};
 use records::{Editor, Principal, pkce_challenge};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
@@ -278,6 +281,132 @@ async fn read_only_person_cannot_put() {
     let answer = put(&server, &bob, doc, &hex(b"no"), PNG, b"no").await;
     assert_eq!(answer.status(), StatusCode::FORBIDDEN);
     let answer = get(&server, &ann, doc, &hex(b"no")).await;
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+}
+
+const DATA: &str = "application/octet-stream";
+const MIB: u64 = 1024 * 1024;
+
+/// A server whose GridCraft, WordCraft and PdfCraft files open in a live room.
+async fn all_live_server() -> TestServer {
+    spawn_server_config(|config| {
+        enable_live_gridcraft(config);
+        enable_live_wordcraft(config);
+        enable_live_pdfcraft(config);
+    })
+    .await
+}
+
+/// A PDF document of `owner`'s with a stored file whose recorded size is `size` bytes.
+async fn pdf_of_size(server: &TestServer, owner: &TestUser, size: u64) -> DocId {
+    let parent = server.home_of(owner).await.0.to_string();
+    let answer = server
+        .http(Some(owner))
+        .post(server.url("/api/docs/upload"))
+        .query(&[
+            ("parent", parent.as_str()),
+            ("name", &format!("paper-{size}.pdf")),
+        ])
+        .body(b"%PDF-1.7\n%%EOF\n".to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::CREATED);
+    let body: Value = answer.json().await.unwrap();
+    let doc = DocId(body["id"].as_str().unwrap().parse().unwrap());
+    sqlx::query("update revisions set size = $2 where document_id = $1")
+        .bind(doc.0)
+        .bind(i64::try_from(size).unwrap())
+        .execute(server.records_db().test_pool())
+        .await
+        .unwrap();
+    doc
+}
+
+/// Fills `doc`'s live media with one stored item of `size` bytes.
+async fn fill_media(server: &TestServer, doc: DocId, size: u64) {
+    sqlx::query(
+        "insert into live_media (document_id, sha256, mime, bytes) \
+         values ($1, $2, 'application/octet-stream', convert_to(repeat('x', $3), 'UTF8'))",
+    )
+    .bind(doc.0)
+    .bind([1u8; 32].as_slice())
+    .bind(i32::try_from(size).unwrap())
+    .execute(server.records_db().test_pool())
+    .await
+    .unwrap();
+}
+
+/// PdfCraft shares stream data (pictures, attached files, fonts) that has no picture type.
+#[tokio::test]
+async fn pdf_doc_accepts_octet_stream_media() {
+    let server = all_live_server().await;
+    let ann = server.user("ann").await;
+    let doc = pdf_of_size(&server, &ann, 1024).await;
+    let bytes = b"stream data";
+    let sha = hex(bytes);
+    let answer = put(&server, &ann, doc, &sha, DATA, bytes).await;
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    let answer = get(&server, &ann, doc, &sha).await;
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_guarded(&answer, DATA);
+    assert_eq!(answer.bytes().await.unwrap().as_ref(), bytes);
+    // A picture type is still taken from PdfCraft too.
+    let answer = put(&server, &ann, doc, &hex(b"png"), PNG, b"png").await;
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn word_doc_still_refuses_octet_stream() {
+    let server = all_live_server().await;
+    let ann = server.user("ann").await;
+    for (name, editor) in [
+        ("paper.docx", Editor::WordCraft),
+        ("sums.xlsx", Editor::GridCraft),
+    ] {
+        let doc = DocId(Uuid::new_v4());
+        server.create_document(doc, name, editor, &ann).await;
+        let answer = put(&server, &ann, doc, &hex(b"data"), DATA, b"data").await;
+        assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "{name}");
+    }
+}
+
+/// A PDF may keep four times its file's size in live media, never less than the usual cap.
+#[tokio::test]
+async fn pdf_quota_scales_with_file_size() {
+    let server = all_live_server().await;
+    let ann = server.user("ann").await;
+    // 100 MiB on record allows 400 MiB: 300 MiB kept already leaves room for more.
+    let large = pdf_of_size(&server, &ann, 100 * MIB).await;
+    fill_media(&server, large, 300 * MIB).await;
+    let answer = put(&server, &ann, large, &hex(b"more"), DATA, b"more").await;
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    // A small file keeps the usual 256 MiB.
+    let small = pdf_of_size(&server, &ann, 1024).await;
+    fill_media(&server, small, 256 * MIB).await;
+    let answer = put(&server, &ann, small, &hex(b"more"), DATA, b"more").await;
+    assert_eq!(answer.status(), StatusCode::INSUFFICIENT_STORAGE);
+}
+
+#[tokio::test]
+async fn media_over_32_mib_refused() {
+    let server = all_live_server().await;
+    let ann = server.user("ann").await;
+    let doc = pdf_of_size(&server, &ann, 1024).await;
+    let bytes = vec![7u8; MAX_PICTURE + 1];
+    // The declared length is refused before any of the body is read.
+    let never = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+    let answer = server
+        .http(Some(&ann))
+        .put(server.url(&path(doc, &hex(&bytes))))
+        .header(CONTENT_TYPE, DATA)
+        .header(CONTENT_LENGTH, bytes.len())
+        .body(reqwest::Body::wrap_stream(never))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let answer = get(&server, &ann, doc, &hex(&bytes)).await;
     assert_eq!(answer.status(), StatusCode::NOT_FOUND);
 }
 

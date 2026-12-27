@@ -82,17 +82,22 @@ pub(crate) enum RoomKind {
     Live,
 }
 
-/// Whether `editor` can be edited by several people at once.
-fn live_capable(editor: Editor) -> bool {
-    matches!(editor, Editor::GridCraft | Editor::WordCraft)
-}
-
-/// Which room opens a document of `editor`. Only a co-authoring editor ([`live_capable`]) may
-/// use the live room; one-seat editors keep their file session and its whole-file return rule
-/// (C22) even when listed. `installed_live` says the installed build of the editor declares a
-/// live format; without it the document keeps its file session.
-pub(crate) fn room_kind(live_editors: &[Editor], editor: Editor, installed_live: bool) -> RoomKind {
-    if live_capable(editor) && live_editors.contains(&editor) && installed_live {
+/// Which room opens a document of `editor`. Only a co-authoring editor (one with a live format:
+/// GridCraft, WordCraft, PdfCraft) may use the live room; one-seat editors keep their file
+/// session and its whole-file return rule (C22) even when listed. `installed_live` says the
+/// installed build of the editor declares a live format; without it the document keeps its file
+/// session. A password-protected file (`protected`) keeps its file session too.
+pub(crate) fn room_kind(
+    live_editors: &[Editor],
+    editor: Editor,
+    installed_live: bool,
+    protected: bool,
+) -> RoomKind {
+    if crate::editors::live_format_of(editor).is_some()
+        && live_editors.contains(&editor)
+        && installed_live
+        && !protected
+    {
         RoomKind::Live
     } else if editor.is_file() {
         RoomKind::File
@@ -115,7 +120,7 @@ pub(crate) fn room_kind_for(state: &AppState, editor: Editor, saves: SavesTo) ->
         .get(editor.id())
         .and_then(|manifest| manifest.live_format())
         .is_some();
-    match room_kind(&state.config().live_editors, editor, installed_live) {
+    match room_kind(&state.config().live_editors, editor, installed_live, false) {
         RoomKind::Live
             if !matches!(
                 saves,
@@ -147,6 +152,13 @@ pub(crate) async fn room_kind_of(
     saves: SavesTo,
 ) -> Result<RoomKind, ApiError> {
     let kind = room_kind_for(state, editor, saves);
+    // A password-protected PDF stays one person at a time (PdfCraft design, D527).
+    if kind == RoomKind::Live
+        && editor == Editor::PdfCraft
+        && crate::pdf_probe::current_is_protected(state, doc).await?
+    {
+        return Ok(RoomKind::File);
+    }
     if kind == RoomKind::Live
         && saves == SavesTo::Queued(crate::write_queue::QueueKind::GitHub)
         && crate::github_queue::lfs_file(state.db(), NodeId(doc.0))
@@ -1093,32 +1105,74 @@ mod tests {
     #[test]
     fn one_seat_return_remains_the_file_session_rule() {
         let all = Editor::ALL.to_vec();
-        for editor in [Editor::PdfCraft, Editor::SolidCraft] {
-            assert_eq!(room_kind(&all, editor, true), RoomKind::File, "{editor:?}");
+        assert_eq!(
+            room_kind(&all, Editor::SolidCraft, true, false),
+            RoomKind::File
+        );
+        for editor in [Editor::GridCraft, Editor::WordCraft] {
+            assert_eq!(
+                room_kind(&all, editor, true, false),
+                RoomKind::Live,
+                "{editor:?}"
+            );
+            assert_eq!(room_kind(&[], editor, true, false), RoomKind::File);
+            assert_eq!(room_kind(&all, editor, false, false), RoomKind::File);
         }
-        assert_eq!(room_kind(&all, Editor::WordCraft, true), RoomKind::Live);
-        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::WordCraft, false), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::GridCraft, true), RoomKind::Live);
-        assert_eq!(room_kind(&[], Editor::GridCraft, true), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::GridCraft, false), RoomKind::File);
-        assert_eq!(room_kind(&all, Editor::Text, true), RoomKind::Text);
+        assert_eq!(room_kind(&all, Editor::Text, true, false), RoomKind::Text);
+    }
+
+    #[test]
+    fn pdfcraft_is_live_when_listed() {
+        let all = Editor::ALL.to_vec();
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, true, false),
+            RoomKind::Live
+        );
+        assert_eq!(
+            room_kind(&[Editor::GridCraft], Editor::PdfCraft, true, false),
+            RoomKind::File
+        );
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, false, false),
+            RoomKind::File
+        );
+    }
+
+    #[test]
+    fn protected_pdf_gets_file_session() {
+        let all = Editor::ALL.to_vec();
+        assert_eq!(
+            room_kind(&all, Editor::PdfCraft, true, true),
+            RoomKind::File
+        );
     }
 
     #[test]
     fn wordcraft_opens_live_only_when_switched_on_and_its_build_is_live() {
         let on = [Editor::WordCraft];
-        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::Live);
-        assert_eq!(room_kind(&on, Editor::WordCraft, false), RoomKind::File);
-        assert_eq!(room_kind(&[], Editor::WordCraft, true), RoomKind::File);
+        assert_eq!(
+            room_kind(&on, Editor::WordCraft, true, false),
+            RoomKind::Live
+        );
+        assert_eq!(
+            room_kind(&on, Editor::WordCraft, false, false),
+            RoomKind::File
+        );
+        assert_eq!(
+            room_kind(&[], Editor::WordCraft, true, false),
+            RoomKind::File
+        );
     }
 
     #[test]
     fn gridcraft_switch_does_not_make_wordcraft_live() {
         let on = [Editor::GridCraft];
-        assert_eq!(room_kind(&on, Editor::WordCraft, true), RoomKind::File);
         assert_eq!(
-            room_kind(&[Editor::WordCraft], Editor::GridCraft, true),
+            room_kind(&on, Editor::WordCraft, true, false),
+            RoomKind::File
+        );
+        assert_eq!(
+            room_kind(&[Editor::WordCraft], Editor::GridCraft, true, false),
             RoomKind::File
         );
     }
