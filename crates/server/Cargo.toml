@@ -80,7 +80,7 @@ revisions = { path = "../revisions", features = ["test-support"] }
 rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15", "encoding"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "stream"] }
 sha2 = "0.11.1"
-sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio", "tls-native-tls"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }

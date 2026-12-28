@@ -56,6 +56,9 @@ jobs:
     env:
       # A throwaway database inside this job only; nothing secret.
       TEST_DATABASE_URL: postgres://sharecraft:ci-only-throwaway@localhost:5432/sharecraft_test
+      # A second server with TLS on, for the test that the connection can be encrypted.
+      # sslmode=require does not check the certificate, which suits a self-signed one.
+      TEST_TLS_DATABASE_URL: postgres://sharecraft:ci-only-throwaway@localhost:5433/sharecraft_test?sslmode=require
     steps:
       - uses: actions/checkout@v5
       # Started by hand rather than as a service container, so it can allow more connections:
@@ -71,6 +74,28 @@ jobs:
             sleep 1
           done
           echo "PostgreSQL did not start" && exit 1
+      # A throwaway certificate, made afresh in each job. The image's server runs as uid 999,
+      # which must own the key, and nobody else may read it.
+      - name: PostgreSQL with TLS
+        run: |
+          dir="$RUNNER_TEMP/pgtls"
+          mkdir -p "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost \
+            -keyout "$dir/server.key" -out "$dir/server.crt"
+          chmod 600 "$dir/server.key"
+          chmod 644 "$dir/server.crt"
+          sudo chown 999:999 "$dir/server.key"
+          docker run -d --name pg-tls -p 5433:5432 -v "$dir:/tls:ro" \
+            -e POSTGRES_USER=sharecraft -e POSTGRES_PASSWORD=ci-only-throwaway \
+            -e POSTGRES_DB=sharecraft_test \
+            postgres:18 -c ssl=on -c ssl_cert_file=/tls/server.crt -c ssl_key_file=/tls/server.key
+          # Over TCP: the image's temporary server, used while it sets up, listens only on a socket.
+          for i in $(seq 1 60); do
+            docker exec pg-tls pg_isready -h 127.0.0.1 -U sharecraft -d sharecraft_test && exit 0
+            sleep 1
+          done
+          docker logs pg-tls
+          echo "PostgreSQL with TLS did not start" && exit 1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
