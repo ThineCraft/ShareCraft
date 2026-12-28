@@ -189,7 +189,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h3>4.7 The apt source and the <code>wget</code> line</h3>
 <ul class="band">
 <li>An apt repository signed with a ThineCraft key whose private half is only a GitHub Actions secret (D571). Machines trust it through <code>/etc/apt/keyrings/thinecraft.gpg</code> and a <code>deb822</code> source file with <code>Signed-By</code>, never the old global keyring.</li>
-<li><b>Hosted on Cloudflare R2</b> (D572, owner): a public bucket behind a ThineCraft address, because the package will be several hundred MB and GitHub Pages refuses files over 100 MB. The release workflow uploads with an R2 token held only as a GitHub Actions secret.</li>
+<li><b>Hosted on Cloudflare R2</b> (D572, owner): bucket <code>thinecraft-packages</code> served at <code>https://packages.thinecraft.io/</code> (made 28 December 2026; R2 custom domain, TLS 1.2 or later), because the package will be several hundred MB and GitHub Pages refuses files over 100 MB. The release workflow uploads with an R2 token held only as a GitHub Actions secret.</li>
 <li><code>setup.sh</code> checks it is running as root on a supported system and architecture (and says so plainly otherwise), installs the key and source, runs <code>apt-get update</code> and <code>apt-get install -y sharecraft</code>, then runs <code>sharecraft-server setup</code> with its questions read from the terminal (the script itself arrives on a pipe). It changes nothing else (D573).</li>
 <li>The README shows the same steps by hand for people who do not pipe scripts into <code>bash</code>.</li>
 </ul>
