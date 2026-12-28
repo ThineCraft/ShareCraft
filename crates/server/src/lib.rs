@@ -106,7 +106,8 @@ use tokio::net::TcpListener;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
-use deployment::{Deployment, Production, Refusal, SameOrigin};
+use config::TlsSetting;
+use deployment::{Deployment, Front, Production, Refusal, SameOrigin};
 
 /// This build's version: what `cargo xtask package` names it (`0.1.0-6a18271`, from
 /// `SHARECRAFT_BUILD` at compile time), or the crate's version marked `-dev` for any other build.
@@ -887,6 +888,11 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
 pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     require_loopback(&config.deployment, addr)?;
+    let https_by = match config.tls {
+        TlsSetting::Off => "",
+        TlsSetting::Acme(_) => " (acme)",
+        TlsSetting::Files { .. } => " (files)",
+    };
     let state = prepare(config).await?;
     match state.deployment().production() {
         None => {
@@ -895,10 +901,16 @@ pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()>
         }
         Some(production) => {
             println!("ShareCraft {VERSION} listening on {addr}");
-            println!(
-                "Production mode: public address {}, trusted proxies {}",
-                production.public, production.proxies
-            );
+            match &production.front {
+                Front::Proxies(proxies) => println!(
+                    "Production mode: public address {}, trusted proxies {proxies}",
+                    production.public
+                ),
+                Front::OwnTls => println!(
+                    "Production mode: public address {}, HTTPS by ShareCraft{https_by}",
+                    production.public
+                ),
+            }
         }
     }
     serve_state(state, listener).await
@@ -1057,7 +1069,8 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
 }
 
 /// In development mode the server only ever listens on a loopback address. In production mode
-/// any address is allowed: [`source`] refuses every peer that is not a trusted proxy.
+/// any address is allowed: behind proxies [`source`] refuses every peer that is not a trusted
+/// proxy, and ShareCraft's own HTTPS is meant to be reached from anywhere.
 fn require_loopback(deployment: &Deployment, addr: SocketAddr) -> std::io::Result<()> {
     if deployment.is_production() || addr.ip().is_loopback() {
         return Ok(());

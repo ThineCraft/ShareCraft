@@ -351,7 +351,8 @@ async fn hsts_on_every_production_answer() {
 #[tokio::test]
 async fn hsts_time_can_be_shortened() {
     let server = spawn_server_config(|config| {
-        config.deployment = Deployment::from_values(Some(PUBLIC), None, Some("300")).unwrap();
+        config.deployment =
+            Deployment::from_values(Some(PUBLIC), None, Some("300"), false).unwrap();
     })
     .await;
     let response = send(proxied(None).get(server.url("/api/me"))).await;
