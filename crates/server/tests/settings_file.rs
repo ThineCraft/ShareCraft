@@ -22,7 +22,7 @@ fn private_file(text: &str) -> (TempDir, PathBuf) {
     set_mode(&path, 0o600);
     #[cfg(windows)]
     {
-        let user = format!("{}:F", std::env::var("USERNAME").unwrap());
+        let user = format!("*{}:F", current_user_sid());
         icacls(
             &path,
             &[
@@ -41,6 +41,43 @@ fn private_file(text: &str) -> (TempDir, PathBuf) {
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(windows)]
+fn current_user_sid() -> String {
+    let done = std::process::Command::new("whoami")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    let line = String::from_utf8_lossy(&done.stdout);
+    let sid = line.trim().rsplit(',').next().unwrap().trim_matches('"');
+    assert!(sid.starts_with("S-1-"), "no identifier in whoami's answer");
+    sid.to_owned()
+}
+
+/// The account's name as this Windows, in its language, has it.
+#[cfg(windows)]
+fn account_name(sid: &str) -> String {
+    let script = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+         ([Security.Principal.SecurityIdentifier]'{sid}')\
+         .Translate([Security.Principal.NTAccount]).Value"
+    );
+    let done = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "cannot name {sid}: {done:?}");
+    String::from_utf8_lossy(&done.stdout).trim().to_owned()
+}
+
+/// Who `check_private` says can read or owns `path`, which it must refuse.
+#[cfg(windows)]
+fn refused_for(path: &Path) -> String {
+    match check_private(path) {
+        Err(SettingsFileError::ReadableByOthers { who, .. }) => who,
+        other => panic!("expected ReadableByOthers, got {other:?}"),
+    }
 }
 
 #[cfg(windows)]
@@ -99,6 +136,7 @@ fn missing_file_is_named() {
 #[cfg(unix)]
 #[test]
 fn mode_0644_refused_0640_and_0600_accepted() {
+    use std::os::unix::fs::MetadataExt;
     let (_folder, path) = private_file("");
     set_mode(&path, 0o644);
     let error = check_private(&path).unwrap_err();
@@ -106,10 +144,16 @@ fn mode_0644_refused_0640_and_0600_accepted() {
         matches!(&error, SettingsFileError::ReadableByOthers { who, .. } if who.contains("0644")),
         "{error:?}"
     );
-    for mode in [0o640, 0o600] {
-        set_mode(&path, mode);
-        check_private(&path).unwrap();
-    }
+    set_mode(&path, 0o600);
+    check_private(&path).unwrap();
+    // The group may read only if it is root's or ShareCraft's.
+    set_mode(&path, 0o640);
+    let gid = std::fs::metadata(&path).unwrap().gid();
+    let groups = std::fs::read_to_string("/etc/group").unwrap();
+    let service = groups.lines().any(|line| {
+        line.starts_with("sharecraft:") && line.split(':').nth(2) == Some(&gid.to_string())
+    });
+    assert_eq!(check_private(&path).is_ok(), gid == 0 || service);
 }
 
 #[cfg(windows)]
@@ -118,8 +162,9 @@ fn file_readable_by_everyone_refused() {
     let (_folder, path) = private_file("SHARECRAFT_E_TEST=1\n");
     icacls(&path, &["/grant", "*S-1-1-0:R"]);
     let error = load(&path).unwrap_err();
+    let everyone = account_name("S-1-1-0");
     assert!(
-        matches!(&error, SettingsFileError::ReadableByOthers { who, .. } if who == "Everyone"),
+        matches!(&error, SettingsFileError::ReadableByOthers { who, .. } if *who == everyone),
         "{error:?}"
     );
     assert!(std::env::var("SHARECRAFT_E_TEST").is_err());
@@ -130,11 +175,98 @@ fn file_readable_by_everyone_refused() {
 fn file_readable_by_users_refused() {
     let (_folder, path) = private_file("");
     icacls(&path, &["/grant", "*S-1-5-32-545:R"]);
-    let error = check_private(&path).unwrap_err();
-    assert!(
-        matches!(&error, SettingsFileError::ReadableByOthers { who, .. } if who == "BUILTIN\\Users"),
-        "{error:?}"
+    assert_eq!(refused_for(&path), account_name("S-1-5-32-545"));
+}
+
+#[cfg(windows)]
+#[test]
+fn file_readable_by_all_services_or_another_service_refused() {
+    let (_folder, path) = private_file("");
+    icacls(&path, &["/grant", "*S-1-5-80-0:R"]);
+    assert_eq!(refused_for(&path), account_name("S-1-5-80-0"));
+    // The print spooler's service.
+    let spooler = "S-1-5-80-3951239711-1671533544-1416304335-3763227691-3930497994";
+    let (_folder, path) = private_file("");
+    icacls(&path, &["/grant", &format!("*{spooler}:R")]);
+    refused_for(&path);
+}
+
+#[cfg(windows)]
+#[test]
+fn file_readable_by_the_sharecraft_service_accepted() {
+    let (_folder, path) = private_file("");
+    // icacls refuses an account Windows cannot name yet, as before the service is installed.
+    let script = format!(
+        "$rule = New-Object Security.AccessControl.FileSystemAccessRule(\
+         [Security.Principal.SecurityIdentifier]\
+         'S-1-5-80-2938993308-571709103-31469388-2116614626-620034349', 'Read', 'Allow'); \
+         $list = [IO.File]::GetAccessControl('{0}'); $list.AddAccessRule($rule); \
+         [IO.File]::SetAccessControl('{0}', $list)",
+        path.display().to_string().replace('\'', "''")
     );
+    let done = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "cannot grant the service: {done:?}");
+    check_private(&path).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn permission_to_change_permissions_or_owner_counts_as_reading() {
+    for right in ["WDAC", "WO"] {
+        let (_folder, path) = private_file("");
+        icacls(&path, &["/grant", &format!("*S-1-1-0:({right})")]);
+        assert_eq!(refused_for(&path), account_name("S-1-1-0"), "{right}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn file_owned_by_others_refused() {
+    let (_folder, path) = private_file("");
+    let done = std::process::Command::new("icacls")
+        .arg(&path)
+        .args(["/setowner", "*S-1-5-32-545"])
+        .output()
+        .unwrap();
+    if !done.status.success() {
+        println!("skipped: giving a file another owner needs an administrator");
+        return;
+    }
+    assert_eq!(refused_for(&path), account_name("S-1-5-32-545"));
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn remove_access_list(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `name` is NUL-terminated and lives through the call; a null access list is what
+    // is being set, and nothing else is.
+    let code = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(code, 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn file_without_an_access_list_refused() {
+    let (_folder, path) = private_file("");
+    remove_access_list(&path);
+    assert_eq!(refused_for(&path), "Everyone");
 }
 
 #[cfg(windows)]

@@ -17,17 +17,60 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation,
+    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation,
     INHERIT_ONLY_ACE, LookupAccountSidW, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, WRITE_DAC, WRITE_OWNER};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-/// The two kinds of entry of a file's access list that allow something; both are laid out as
-/// [`ACCESS_ALLOWED_ACE`].
-const ALLOWED: u8 = 0;
-const ALLOWED_CALLBACK: u8 = 9;
+/// The name of the Windows service the installer makes; its account may read the file.
+const SERVICE_NAME: &str = "ShareCraft";
+
+/// What an entry of a file's access list does, by its type.
+#[derive(Debug, PartialEq, Eq)]
+enum EntryKind {
+    /// Allows, and is laid out as [`ACCESS_ALLOWED_ACE`] (types 0 and 9).
+    Allows,
+    /// Denies, audits or labels: gives no one anything.
+    GivesNothing,
+    /// Allows in a form not read here (compound and object entries), or a type not known.
+    Unknown,
+}
+
+fn entry_kind(ace_type: u8) -> EntryKind {
+    match ace_type {
+        0 | 9 => EntryKind::Allows,
+        1..=3 | 6..=8 | 10 | 12..=21 => EntryKind::GivesNothing,
+        _ => EntryKind::Unknown,
+    }
+}
+
+/// The identifier of the account of the service `name` (`NT SERVICE\name`), known from the name
+/// alone, so the check works before the service is installed: `S-1-5-80-` and the SHA-1 of the
+/// upper-case name in UTF-16LE, as five numbers.
+fn service_sid(name: &str) -> io::Result<String> {
+    let bytes: Vec<u8> = name
+        .to_uppercase()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+    hasher.update(&bytes);
+    let digest = hasher.try_finalize().map_err(io::Error::other)?;
+    let mut sid = "S-1-5-80".to_owned();
+    for part in digest.as_bytes().as_chunks::<4>().0 {
+        let part = u32::from_le_bytes(*part);
+        sid = format!("{sid}-{part}");
+    }
+    Ok(sid)
+}
+
+/// Whether `sid` may own or read the file: SYSTEM, Administrators, ShareCraft's service or the
+/// user of this process.
+fn may_read(sid: &str, service: &str, user: &str) -> bool {
+    matches!(sid, "S-1-5-18" | "S-1-5-32-544") || sid == service || sid == user
+}
 
 /// Memory Windows allocated, freed when dropped.
 struct Local(*mut c_void);
@@ -40,8 +83,8 @@ impl Drop for Local {
     }
 }
 
-/// The name of an account other than SYSTEM, Administrators, a Windows service, the file's
-/// owner and the user of this process that may read `path`, if there is one.
+/// Who else than SYSTEM, Administrators, ShareCraft's service and the user of this process owns
+/// or may read `path` (or change who may), if anyone does.
 ///
 /// # Errors
 /// If the file's access list or this process's user cannot be read.
@@ -76,7 +119,16 @@ pub(super) fn other_reader(path: &Path) -> io::Result<Option<String>> {
     if dacl.is_null() {
         return Ok(Some("Everyone".to_owned()));
     }
-    let user = current_user()?;
+    let user = sid_text(current_user()?.sid())?;
+    let service = service_sid(SERVICE_NAME)?;
+    // The owner may always change who can read the file.
+    if owner.is_null() {
+        return Ok(Some("an unknown owner".to_owned()));
+    }
+    let owner_text = sid_text(owner)?;
+    if !may_read(&owner_text, &service, &user) {
+        return Ok(Some(account_name(owner).unwrap_or(owner_text)));
+    }
     // SAFETY: `dacl` is a non-null access list inside the live descriptor.
     let count = unsafe { (*dacl).AceCount };
     for index in 0..u32::from(count) {
@@ -89,36 +141,36 @@ pub(super) fn other_reader(path: &Path) -> io::Result<Option<String>> {
         // SAFETY: every entry starts with a header, and `GetAce` returned one of this list.
         let header = unsafe { (*entry).Header };
         // An inherit-only entry is for what a folder holds, not for this file.
-        if !matches!(header.AceType, ALLOWED | ALLOWED_CALLBACK)
-            || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0
-        {
+        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
             continue;
+        }
+        match entry_kind(header.AceType) {
+            EntryKind::Allows => {}
+            EntryKind::GivesNothing => continue,
+            EntryKind::Unknown => {
+                return Ok(Some(format!(
+                    "an access entry of type {} that is not understood",
+                    header.AceType
+                )));
+            }
         }
         // SAFETY: an entry of these two types is laid out as `ACCESS_ALLOWED_ACE`.
         let mask = unsafe { (*entry).Mask };
-        if mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL) == 0 {
+        // Who may change the permissions or the owner can give themselves reading.
+        if mask & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL | WRITE_DAC | WRITE_OWNER) == 0 {
             continue;
         }
         // SAFETY: the account's identifier starts at `SidStart` and lies inside the entry.
         let sid: PSID = unsafe { &raw mut (*entry).SidStart }.cast();
-        // SAFETY: `sid`, `owner` and the user's identifier are valid and live; `EqualSid` only
-        // reads them.
-        let same = |other: PSID| !other.is_null() && unsafe { EqualSid(sid, other) } != 0;
-        if same(owner) || same(user.sid()) {
-            continue;
-        }
         let text = sid_text(sid)?;
-        // SYSTEM, Administrators, creator owner, and the accounts of services (NT SERVICE\…).
-        if matches!(text.as_str(), "S-1-5-18" | "S-1-5-32-544" | "S-1-3-0")
-            || text.starts_with("S-1-5-80-")
-        {
+        // Creator owner stands for the owner, checked above.
+        if text == "S-1-3-0" || may_read(&text, &service, &user) {
             continue;
         }
         return Ok(Some(account_name(sid).unwrap_or(text)));
     }
     Ok(None)
 }
-
 /// The user this process runs as: the answer of `GetTokenInformation`, in a buffer aligned for
 /// [`TOKEN_USER`].
 struct User(Vec<u64>);
@@ -209,4 +261,48 @@ fn account_name(sid: PSID) -> Option<String> {
     } else {
         format!("{domain}\\{name}")
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// What `sc showsid ShareCraft` prints.
+    const SHARECRAFT: &str = "S-1-5-80-2938993308-571709103-31469388-2116614626-620034349";
+
+    #[test]
+    fn the_service_sid_is_computed_from_the_name() {
+        assert_eq!(service_sid(SERVICE_NAME).unwrap(), SHARECRAFT);
+    }
+
+    #[test]
+    fn only_system_administrators_the_service_and_the_process_user_may_read() {
+        let user = "S-1-5-21-1-2-3-1001";
+        for sid in ["S-1-5-18", "S-1-5-32-544", SHARECRAFT, user] {
+            assert!(may_read(sid, SHARECRAFT, user), "{sid}");
+        }
+        for sid in [
+            "S-1-1-0",
+            "S-1-5-32-545",
+            "S-1-5-80-0",
+            "S-1-5-80-3951239711-1671533544-1416304335-3763227691-3930497994",
+            "S-1-5-21-1-2-3-1002",
+        ] {
+            assert!(!may_read(sid, SHARECRAFT, user), "{sid}");
+        }
+    }
+
+    #[test]
+    fn allowing_entries_of_other_types_are_not_passed_over() {
+        for ace_type in [4, 5, 11, 22, 255] {
+            assert_eq!(entry_kind(ace_type), EntryKind::Unknown, "{ace_type}");
+        }
+        for ace_type in [0, 9] {
+            assert_eq!(entry_kind(ace_type), EntryKind::Allows, "{ace_type}");
+        }
+        for ace_type in [1, 2, 6, 10, 12, 17] {
+            assert_eq!(entry_kind(ace_type), EntryKind::GivesNothing, "{ace_type}");
+        }
+    }
 }

@@ -25,16 +25,16 @@ pub enum SettingsFileError {
         /// The number of the line, from 1.
         line: usize,
     },
-    /// Others on the machine can read the passwords in the file.
+    /// Others on the machine can read the passwords in the file, or own it.
     #[error(
-        "settings file {} can be read by {who}: it holds passwords, so only its owner, the \
-         service account and administrators may read it",
+        "settings file {} can be read by {who}: it holds passwords, so only the service account \
+         and administrators may read or own it",
         .path.display()
     )]
     ReadableByOthers {
         /// The settings file.
         path: PathBuf,
-        /// Who else can read it.
+        /// Who else can read or owns it.
         who: String,
     },
 }
@@ -47,34 +47,81 @@ fn io_error(path: &Path, error: &std::io::Error) -> SettingsFileError {
     }
 }
 
-/// Checks that only the file's owner, the service and administrators can read `path`: on Unix
-/// that its mode gives others nothing, on Windows that its access list allows no one else to
-/// read it.
+/// Checks that only the service and administrators (and the user running this) own and can read
+/// `path`: on Unix by its owner, group and mode, on Windows by its owner and access list.
 ///
 /// # Errors
-/// If the file is not there, its permissions cannot be read, or others can read it.
+/// If the file is not there, its permissions cannot be read, or others own or can read it.
 #[cfg(unix)]
 pub fn check_private(path: &Path) -> Result<(), SettingsFileError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(path)
-        .map_err(|e| io_error(path, &e))?
-        .permissions()
-        .mode();
-    if mode & 0o007 == 0 {
-        return Ok(());
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::metadata(path).map_err(|e| io_error(path, &e))?;
+    // The owner of `/proc/self` is the user this process runs as; if it cannot be read, only
+    // root's files pass.
+    let running = std::fs::metadata("/proc/self").ok().map(|own| own.uid());
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    match unix_reader(
+        (file.uid(), file.gid(), file.mode()),
+        running,
+        &users,
+        &groups,
+    ) {
+        None => Ok(()),
+        Some(who) => Err(SettingsFileError::ReadableByOthers {
+            path: path.to_owned(),
+            who,
+        }),
     }
-    Err(SettingsFileError::ReadableByOthers {
-        path: path.to_owned(),
-        who: format!("others (mode {:04o})", mode & 0o7777),
+}
+
+/// Who else than root, the user `running` this and (for its group bits) the groups root and
+/// `sharecraft` the owner, group and mode of a file let at it. `users` and `groups` are the
+/// text of `/etc/passwd` and `/etc/group`.
+#[cfg(any(unix, test))]
+fn unix_reader(
+    (uid, gid, mode): (u32, u32, u32),
+    running: Option<u32>,
+    users: &str,
+    groups: &str,
+) -> Option<String> {
+    if mode & 0o007 != 0 {
+        return Some(format!("others (mode {:04o})", mode & 0o7777));
+    }
+    if uid != 0 && Some(uid) != running {
+        let name = entries(users).find(|&(_, id)| id == uid);
+        return Some(name.map_or_else(
+            || format!("its owner, user {uid}"),
+            |(name, _)| format!("its owner, {name}"),
+        ));
+    }
+    let service = entries(groups).find(|&(name, _)| name == "sharecraft");
+    if mode & 0o070 != 0 && gid != 0 && service.is_none_or(|(_, id)| id != gid) {
+        let name = entries(groups).find(|&(_, id)| id == gid);
+        return Some(name.map_or_else(
+            || format!("group {gid} (mode {:04o})", mode & 0o7777),
+            |(name, _)| format!("group {name} (mode {:04o})", mode & 0o7777),
+        ));
+    }
+    None
+}
+
+/// The name and number of each line of `/etc/passwd` or `/etc/group` (`name:x:number:…`).
+#[cfg(any(unix, test))]
+fn entries(text: &str) -> impl Iterator<Item = (&str, u32)> {
+    text.lines().filter_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let id = fields.nth(1)?.parse().ok()?;
+        Some((name, id))
     })
 }
 
-/// Checks that only the file's owner, the service and administrators can read `path`: on Unix
-/// that its mode gives others nothing, on Windows that its access list allows no one else to
-/// read it.
+/// Checks that only the service and administrators (and the user running this) own and can read
+/// `path`: on Unix by its owner, group and mode, on Windows by its owner and access list.
 ///
 /// # Errors
-/// If the file is not there, its permissions cannot be read, or others can read it.
+/// If the file is not there, its permissions cannot be read, or others own or can read it.
 #[cfg(windows)]
 pub fn check_private(path: &Path) -> Result<(), SettingsFileError> {
     match acl_windows::other_reader(path).map_err(|e| io_error(path, &e))? {
@@ -85,7 +132,6 @@ pub fn check_private(path: &Path) -> Result<(), SettingsFileError> {
         }),
     }
 }
-
 /// Sets the variables of the settings file `path` that are not set already, after
 /// [`check_private`]. The format is that of `.env`; a byte-order mark and Windows line endings
 /// are accepted.
@@ -210,6 +256,42 @@ mod tests {
         assert!(error.contains("--settings needs a file"), "{error}");
         let error = split_settings_arg(args(&["--settings", "a", "--settings", "b"])).unwrap_err();
         assert!(error.contains("given twice"), "{error}");
+    }
+
+    #[test]
+    fn unix_owner_group_and_others_are_judged() {
+        let users = "root:x:0:0::/root:/bin/sh\nann:x:1000:1000::/home/ann:/bin/sh\n";
+        let groups = "root:x:0:\nann:x:1000:\nsharecraft:x:990:\n";
+        let reader = |file, running| unix_reader(file, running, users, groups);
+        for file in [
+            (0, 990, 0o100_640),
+            (0, 0, 0o100_640),
+            (1000, 1000, 0o100_600),
+        ] {
+            assert_eq!(reader(file, Some(1000)), None, "{file:?}");
+        }
+        assert_eq!(
+            reader((0, 990, 0o100_644), Some(0)).as_deref(),
+            Some("others (mode 0644)")
+        );
+        assert_eq!(
+            reader((1000, 0, 0o100_600), Some(990)).as_deref(),
+            Some("its owner, ann")
+        );
+        assert_eq!(
+            reader((1001, 0, 0o100_600), None).as_deref(),
+            Some("its owner, user 1001")
+        );
+        assert_eq!(
+            reader((0, 1000, 0o100_640), Some(0)).as_deref(),
+            Some("group ann (mode 0640)")
+        );
+        assert_eq!(
+            reader((0, 1001, 0o100_620), Some(0)).as_deref(),
+            Some("group 1001 (mode 0620)")
+        );
+        // Without a `sharecraft` group only root's group may be given anything.
+        assert!(unix_reader((0, 990, 0o640), Some(0), users, "root:x:0:\n").is_some());
     }
 
     #[test]
