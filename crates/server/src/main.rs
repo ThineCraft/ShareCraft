@@ -5,19 +5,24 @@
 //! `sharecraft-server add-user --email <email> --name <name> [--admin]` creates an account
 //! instead, and `sharecraft-server rebuild` rebuilds the revisions recorded in the database
 //! from Git; see [`server::cli`].
+//!
+//! With `--settings <file>`, as the installers start it, the settings are read from that file
+//! instead of `.env`; see [`server::settings_file`].
 
 use std::process::ExitCode;
 
-use server::{Config, cli, serve};
+use server::{Config, cli, serve, settings_file};
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    if let Err(message) = load_env() {
-        eprintln!("sharecraft-server: {message}");
-        return ExitCode::FAILURE;
-    }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match load_settings(std::env::args().skip(1).collect()) {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("sharecraft-server: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     match args.split_first() {
         None => run_server().await,
         Some((command, rest)) if command == "add-user" => match cli::add_user(rest).await {
@@ -50,12 +55,22 @@ async fn main() -> ExitCode {
         Some((other, _)) => {
             eprintln!("sharecraft-server: unknown command {other:?}");
             eprintln!(
-                "usage: sharecraft-server [add-user --email <email> --name <name> [--admin] \
-                 | rebuild]"
+                "usage: sharecraft-server [--settings <file>] [add-user … | rebuild | setup … \
+                 | service]"
             );
             ExitCode::FAILURE
         }
     }
+}
+
+/// Loads the settings file `--settings` names, or else `.env`, and returns the other arguments.
+fn load_settings(args: Vec<String>) -> Result<Vec<String>, String> {
+    let (path, args) = settings_file::split_settings_arg(args)?;
+    match path {
+        Some(path) => settings_file::load(&path).map_err(|e| e.to_string())?,
+        None => load_env()?,
+    }
+    Ok(args)
 }
 
 /// Loads `.env` from the current directory or a parent, if there is one. Variables already set
