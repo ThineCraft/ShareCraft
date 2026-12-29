@@ -19,6 +19,9 @@
 //!   `unregister` stops and removes them, the event source and the firewall rules.
 //! - `firewall [--state <dir>]` sets the firewall rules the settings need (see [`firewall`]).
 //! - `open-address [--state <dir>]` prints the address to open in a browser.
+//! - `bring-over --from <folder> [--user <account>] [--check-only] [--program <dir>]
+//!   [--state <dir>]` brings a ShareCraft installed from the zip over into the state folder
+//!   (see [`bring_over`]).
 //!
 //! The permissions are worked out as text (SDDL) on every system, so they are tested on every
 //! system; setting and reading them is Windows only. The same holds for the services' command
@@ -32,7 +35,10 @@ use time::{Date, OffsetDateTime};
 
 #[cfg(windows)]
 mod acl;
+pub mod bring_over;
 pub mod firewall;
+#[cfg(windows)]
+mod registry;
 #[cfg(windows)]
 mod scm;
 pub mod services;
@@ -46,7 +52,8 @@ pub use services::{
 /// How `install-windows` is used, shown with an error in its arguments.
 pub const USAGE: &str = "usage: sharecraft-server install-windows prepare [--state <dir>] \
      [--final] | register [--program <dir>] [--state <dir>] | start | stop | unregister \
-     | firewall [--state <dir>] | open-address [--state <dir>]";
+     | firewall [--state <dir>] | open-address [--state <dir>] | bring-over --from <folder> \
+     [--user <account>] [--check-only] [--program <dir>] [--state <dir>]";
 
 /// The error of every action off Windows.
 #[cfg(not(windows))]
@@ -213,6 +220,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{}", open_address(&read_settings(&state)?));
             Ok(())
         }
+        "bring-over" => bring_over_action(bring_over::parse_args(rest)?),
         other => Err(format!(
             "unknown install-windows action{}; {USAGE}",
             crate::cli::shown_argument(other)
@@ -334,6 +342,34 @@ fn system_action(action: &'static str, folders: Folders) -> Result<(), String> {
 /// The system actions off Windows: refused.
 #[cfg(not(windows))]
 fn system_action(_action: &'static str, _folders: Folders) -> Result<(), String> {
+    Err(NOT_WINDOWS.to_owned())
+}
+
+/// `bring-over`: see [`bring_over`]. What it says is printed at the end.
+#[cfg(windows)]
+fn bring_over_action(args: bring_over::Args) -> Result<(), String> {
+    let from = std::path::absolute(&args.from)
+        .map_err(|e| format!("cannot find folder {}: {e}", args.from.display()))?;
+    let program = args.folders.program_or_own()?;
+    let state = args.folders.state_or_default()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start: {e}"))?;
+    let said = runtime.block_on(bring_over::bring_over(
+        &from,
+        args.user.as_deref(),
+        &program,
+        &state,
+        args.check_only,
+    ))?;
+    println!("{said}");
+    Ok(())
+}
+
+/// `bring-over` off Windows: refused.
+#[cfg(not(windows))]
+fn bring_over_action(_args: bring_over::Args) -> Result<(), String> {
     Err(NOT_WINDOWS.to_owned())
 }
 
