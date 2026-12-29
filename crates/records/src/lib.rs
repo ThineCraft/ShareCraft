@@ -56,7 +56,7 @@ mod uploads;
 pub use ::revisions::BlobRef;
 pub use accounts::{
     AccountError, NewUser, SESSION_LIFETIME, Session, SessionToken, SignInError, SignInFailure,
-    SignInMethod, SignedOut, User,
+    SignInMethod, SignedOut, User, check_new_user,
 };
 pub use adoption::{Adoption, Unplaced};
 pub use bin::{BIN_DAYS, BinCursor, BinEntry, BinStage, BinState};

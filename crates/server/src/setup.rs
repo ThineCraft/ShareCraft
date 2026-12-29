@@ -15,6 +15,12 @@
 //! Passwords come only on standard input, one per line (the database's first, then the
 //! administrator's), or typed without echo at a terminal (D564); never as options. No message
 //! shows a password or the database URL.
+//!
+//! With `--check-only` setup checks the answers given and answers `ok`, writing no file, making
+//! no cluster and running no migration: the installer's pages ask this before moving on. An
+//! address or an administrator not given is not asked for; with no database named (and none in
+//! the settings file) no database is looked at; and a settings folder not made yet is not
+//! judged, as the installer makes and narrows it before the real setup.
 
 pub mod own_postgres;
 
@@ -22,11 +28,12 @@ use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use records::{DatabaseFacts, Db, NewUser};
+use records::{AccountError, DatabaseFacts, Db, NewUser};
 
 use crate::cli::{read_secret, shown_argument};
 use crate::config::{Config, DatabaseUrl};
 use crate::settings_file::{self, SettingsFileError, value_of};
+use crate::standin_scanner::{SCANNER_PORTS, first_free_scanner_port, scanner_url};
 use own_postgres::{OwnPostgres, Running};
 
 /// The oldest PostgreSQL `setup` accepts, as `server_version_num` (ruling P8).
@@ -39,7 +46,11 @@ pub const SETUP_USAGE: &str = "usage: sharecraft-server setup [--settings <file>
      [--pg-port <port>] [--public-address <https://…>|local] \
      [--https off|acme|files] [--acme-email <email>] [--tls-cert <file>] [--tls-key <file>] \
      [--proxies <list>] [--listen <address>] [--live-editors <list>] [--data <folder>] \
-     [--admin-email <email>] [--admin-name <name>] [--no-admin]\n\
+     [--admin-email <email>] [--admin-name <name>] [--no-admin] \
+     [--scanner-port auto|<port>] [--check-only]\n\
+     --check-only checks the answers given, changes nothing and prints ok.\n\
+     --scanner-port sets ShareCraft's scanner to the stand-in on that port of this computer \
+     (auto: the first free one from 1344 to 1354).\n\
      Passwords come on standard input, one per line, or are asked for at a terminal.\n\
      With --database own on Windows, --pg-bin defaults to pgsql\\bin in this program's \
      folder, and --pg-data to the db folder of the system's settings folder \
@@ -71,6 +82,8 @@ const REDIRECT_ADDR: &str = "SHARECRAFT_REDIRECT_ADDR";
 pub const PG_BIN: &str = "SHARECRAFT_PG_BIN";
 /// The folder of ShareCraft's own database; only setup and the service read it.
 pub const PG_DATA: &str = "SHARECRAFT_PG_DATA";
+/// The port of the stand-in scanner; only setup and the installer read it.
+pub const SCANNER_PORT: &str = "SHARECRAFT_SCANNER_PORT";
 /// The role and the database of ShareCraft's own PostgreSQL.
 const OWN_NAME: &str = "sharecraft";
 
@@ -98,6 +111,14 @@ pub enum HttpsMode {
     Off,
     Acme,
     Files,
+}
+
+/// `--scanner-port`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScannerPort {
+    /// The first free one of [`SCANNER_PORTS`].
+    Auto,
+    Port(u16),
 }
 
 /// The options of `setup`, one field per option; `None` (or `false`) when not given.
@@ -129,6 +150,10 @@ pub struct SetupArgs {
     pub admin_email: Option<String>,
     pub admin_name: Option<String>,
     pub no_admin: bool,
+    /// `--scanner-port`: the stand-in scanner to use.
+    pub scanner_port: Option<ScannerPort>,
+    /// `--check-only`: check the answers and change nothing.
+    pub check_only: bool,
 }
 
 impl SetupArgs {
@@ -217,10 +242,14 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
                 out.no_admin = true;
                 continue;
             }
+            "--check-only" => {
+                out.check_only = true;
+                continue;
+            }
             "--settings" | "--database" | "--db-host" | "--db-port" | "--db-name" | "--db-user"
             | "--public-address" | "--https" | "--acme-email" | "--tls-cert" | "--tls-key"
             | "--proxies" | "--listen" | "--live-editors" | "--data" | "--admin-email"
-            | "--admin-name" | "--pg-bin" | "--pg-data" | "--pg-port" => {}
+            | "--admin-name" | "--pg-bin" | "--pg-data" | "--pg-port" | "--scanner-port" => {}
             // What is not an option may be a password given by mistake: see `shown_argument`.
             _ if option.contains('=') => {
                 return Err(format!(
@@ -261,6 +290,7 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             "--live-editors" => out.live_editors = Some(value),
             "--data" => out.data = Some(value),
             "--admin-email" => out.admin_email = Some(value),
+            "--scanner-port" => out.scanner_port = Some(parse_scanner_port(&value)?),
             _ => out.admin_name = Some(value),
         }
     }
@@ -282,6 +312,13 @@ fn parse_port(option: &str, value: &str) -> Result<u16, String> {
     match value.trim().parse::<u16>() {
         Ok(port) if port > 0 => Ok(port),
         _ => Err(format!("{option} {value:?} is not a port number")),
+    }
+}
+
+fn parse_scanner_port(value: &str) -> Result<ScannerPort, String> {
+    match value.trim() {
+        "auto" => Ok(ScannerPort::Auto),
+        port => parse_port("--scanner-port", port).map(ScannerPort::Port),
     }
 }
 
@@ -460,7 +497,8 @@ fn refusal(check: &DatabaseCheck, place: &str) -> Option<String> {
 }
 
 /// Runs `setup` with `args`, reading passwords and missing answers from `input` (at a
-/// `terminal`, asking for them; passwords without echo). Returns the closing summary.
+/// `terminal`, asking for them; passwords without echo). Returns the closing summary, or with
+/// `--check-only`, `ok`.
 ///
 /// # Errors
 /// A message for the person running it. It never holds a password or the database URL.
@@ -490,7 +528,9 @@ async fn setup(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<String, St
         .map(str::trim)
         .filter(|url| !url.is_empty());
     let database = match named {
-        Some(url) => {
+        // A check of answers that name no database: there is none to look at.
+        None if args.check_only && !args.names_a_database() => None,
+        Some(url) => Some({
             if args.names_a_database() {
                 return Err(format!(
                     "{} already names a database: --database and the --db-… options are only \
@@ -507,10 +547,18 @@ async fn setup(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<String, St
                 first: false,
                 own,
             }
-        }
-        None => first_database(args, answers)?,
+        }),
+        None => Some(first_database(args, answers)?),
     };
-    finish(args, &path, old.as_deref(), &old_values, &database, answers).await
+    match database {
+        Some(database) if !args.check_only => {
+            finish(args, &path, old.as_deref(), &old_values, &database, answers).await
+        }
+        database => {
+            let database = database.as_ref();
+            check_only(args, &path, old.as_deref(), &old_values, database, answers).await
+        }
+    }
 }
 
 /// The database setup uses, and how the summary names it.
@@ -623,11 +671,20 @@ fn own_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database,
 }
 
 /// `<folder of exe>\pgsql\bin`: the installer puts `sharecraft-server.exe` and `pgsql\` in one
-/// program folder (D562).
+/// program folder (D562). Where that holds no `initdb` but the folder above has one in its own
+/// `pgsql\bin`, the latter: the zip keeps the program in `bin\`.
 #[cfg(any(windows, test))]
 fn pg_bin_beside(exe: &Path) -> Option<PathBuf> {
-    exe.parent()
-        .map(|program| program.join("pgsql").join("bin"))
+    let program = exe.parent()?;
+    let beside = program.join("pgsql").join("bin");
+    let initdb = format!("initdb{}", std::env::consts::EXE_SUFFIX);
+    if !beside.join(&initdb).is_file()
+        && let Some(above) = program.parent().map(|up| up.join("pgsql").join("bin"))
+        && above.join(&initdb).is_file()
+    {
+        return Some(above);
+    }
+    Some(beside)
 }
 
 /// [`pg_bin_beside`] this program.
@@ -705,19 +762,25 @@ fn place_of(url: &str) -> String {
     }
 }
 
-/// The rest of setup, once the database is known (shared with setup with ShareCraft's own
-/// PostgreSQL): checks the settings and the database, migrates it, creates the first
-/// administrator and only then writes the settings file.
-async fn finish(
+/// The settings file as setup would write it, and as the server would read it: if the server
+/// would refuse it, nothing is written. `database` is `None` only for a check that names none.
+fn new_settings(
     args: &SetupArgs,
     path: &Path,
     old_text: Option<&str>,
     old_values: &[(String, String)],
-    database: &Database,
+    database: Option<&Database>,
+    scanner_port: Option<u16>,
     answers: &mut Answers<'_>,
-) -> Result<String, String> {
-    let mut changes = setting_changes(args, old_values, database.first, answers)?;
-    if database.first {
+) -> Result<(String, Config), String> {
+    let first = database.is_none_or(|database| database.first);
+    let mut changes = setting_changes(args, old_values, first, answers)?;
+    if let Some(port) = scanner_port {
+        set(&mut changes, SCANNER_PORT, Some(port.to_string()));
+    }
+    if let Some(database) = database
+        && database.first
+    {
         if let Some(own) = &database.own {
             changes.insert(0, (PG_DATA, Some(path_text(&own.cluster.data)?)));
             changes.insert(0, (PG_BIN, Some(path_text(&own.cluster.bin)?)));
@@ -732,10 +795,139 @@ async fn finish(
         .map_err(|e| e.to_string())?;
     // The file as the server would read it: if the server would refuse it, nothing is written.
     let values = settings_file::parse_values(path, &text).map_err(|e| e.to_string())?;
-    let config =
-        Config::from_lookup(&|name| value_of(&values, name).map(str::to_owned)).map_err(|e| {
-            format!("the server would refuse these settings, so nothing was changed: {e}")
-        })?;
+    let config = Config::from_lookup(&|name| {
+        value_of(&values, name).map(str::to_owned).or_else(|| {
+            // With no database named, any will do to judge the other settings.
+            (database.is_none() && name == DATABASE_URL)
+                .then(|| "postgres://localhost/sharecraft".to_owned())
+        })
+    })
+    .map_err(|e| format!("the server would refuse these settings, so nothing was changed: {e}"))?;
+    Ok((text, config))
+}
+
+/// The port `--scanner-port` asks for.
+fn scanner_port(args: &SetupArgs) -> Result<Option<u16>, String> {
+    Ok(match args.scanner_port {
+        None => None,
+        Some(ScannerPort::Port(port)) => Some(port),
+        Some(ScannerPort::Auto) => Some(first_free_scanner_port().ok_or_else(|| {
+            format!(
+                "no free port for the stand-in scanner between {} and {}",
+                SCANNER_PORTS.start(),
+                SCANNER_PORTS.end()
+            )
+        })?),
+    })
+}
+
+/// Connects to `database` and refuses it if ShareCraft may not use it.
+async fn usable(database: &Database) -> Result<(Db, DatabaseCheck), String> {
+    let db = Db::connect(database.url.expose()).await.map_err(|e| {
+        format!(
+            "cannot connect to the database {}: {e}. Nothing was changed",
+            database.place
+        )
+    })?;
+    let found = check(&db).await?;
+    match refusal(&found, &database.place) {
+        Some(refused) => Err(refused),
+        None => Ok((db, found)),
+    }
+}
+
+/// `--check-only`: what [`finish`] checks, changing nothing.
+async fn check_only(
+    args: &SetupArgs,
+    path: &Path,
+    old_text: Option<&str>,
+    old_values: &[(String, String)],
+    database: Option<&Database>,
+    answers: &mut Answers<'_>,
+) -> Result<String, String> {
+    let port = scanner_port(args)?;
+    new_settings(args, path, old_text, old_values, database, port, answers)?;
+    // A folder not made yet is the installer's to make and narrow before the real setup.
+    if path.parent().is_some_and(Path::is_dir) {
+        check_folder(path)?;
+    }
+    let connect = match database {
+        Some(database) => match &database.own {
+            Some(own) => check_own(own)?,
+            None => true,
+        },
+        None => false,
+    };
+    let mut users = Vec::new();
+    if let Some(database) = database.filter(|_| connect) {
+        let (db, found) = usable(database).await?;
+        // An empty database has no accounts to read.
+        if found == DatabaseCheck::ShareCraft {
+            users = db
+                .users()
+                .await
+                .map_err(|e| format!("cannot read the accounts: {e}"))?;
+        }
+    }
+    let has_admin = users.iter().any(|user| user.is_admin && !user.disabled);
+    if !args.no_admin && !has_admin && args.admin_email.is_some() {
+        let admin = admin_answers(args, answers)?;
+        let cannot = |e: AccountError| format!("cannot create the administrator: {e}");
+        records::check_new_user(&NewUser {
+            email: &admin.email,
+            name: &admin.name,
+            password: &admin.password,
+            is_admin: true,
+        })
+        .map_err(cannot)?;
+        if users
+            .iter()
+            .any(|user| user.email.eq_ignore_ascii_case(admin.email.trim()))
+        {
+            return Err(cannot(AccountError::EmailTaken));
+        }
+    }
+    Ok("ok".to_owned())
+}
+
+/// Checks ShareCraft's own cluster without making or starting it; whether it runs, so that its
+/// database can be looked at.
+fn check_own(own: &Own) -> Result<bool, String> {
+    let cluster = &own.cluster;
+    if own.new_role_password.is_some() {
+        cluster.check_programs()?;
+        // As with the settings folder: one not made yet is the installer's to narrow.
+        let folder_there = cluster.data.parent().is_some_and(Path::is_dir);
+        check_new_cluster(cluster, folder_there)?;
+        Ok(false)
+    } else {
+        check_made_cluster(cluster)?;
+        cluster.check_programs()?;
+        cluster.is_running()
+    }
+}
+
+/// The rest of setup, once the database is known (shared with setup with ShareCraft's own
+/// PostgreSQL): checks the settings and the database, migrates it, creates the first
+/// administrator, sets the scanner and only then writes the settings file.
+async fn finish(
+    args: &SetupArgs,
+    path: &Path,
+    old_text: Option<&str>,
+    old_values: &[(String, String)],
+    database: &Database,
+    answers: &mut Answers<'_>,
+) -> Result<String, String> {
+    let port = scanner_port(args)?;
+    let (text, config) = new_settings(
+        args,
+        path,
+        old_text,
+        old_values,
+        Some(database),
+        port,
+        answers,
+    )?;
     check_folder(path)?;
 
     // Declared before the connection, so that it is dropped after it: the cluster stops (and a
@@ -744,15 +936,7 @@ async fn finish(
         Some(own) => Some(ready_own(own).await?),
         None => None,
     };
-    let db = Db::connect(database.url.expose()).await.map_err(|e| {
-        format!(
-            "cannot connect to the database {}: {e}. Nothing was changed",
-            database.place
-        )
-    })?;
-    if let Some(refused) = refusal(&check(&db).await?, &database.place) {
-        return Err(refused);
-    }
+    let (db, _) = usable(database).await?;
     db.migrate()
         .await
         .map_err(|e| format!("cannot migrate the database: {e}"))?;
@@ -775,6 +959,11 @@ async fn finish(
         )
         .await
         .map_err(|e| format!("cannot create the administrator: {e}"))?;
+    }
+    if let Some(port) = port {
+        db.set_scanner_url_as_server(&scanner_url(port))
+            .await
+            .map_err(|e| format!("cannot set the scanner: {e}"))?;
     }
 
     // Checked again just before writing: the folder may have changed during the database work.
@@ -847,37 +1036,31 @@ fn remove_cluster(data: &Path, existed: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Readies ShareCraft's own cluster: on the first setup makes it (initdb with a superuser
-/// password used only here), starts it and makes the role and the database `sharecraft`; on a
-/// later one starts it unless it runs already (its service may run it).
-async fn ready_own(own: &Own) -> Result<OwnRun, String> {
-    let cluster = &own.cluster;
-    let Some(role_password) = &own.new_role_password else {
-        if cluster.bin.as_os_str().is_empty() {
-            return Err(format!(
-                "the settings file names ShareCraft's own database in {} but not its PostgreSQL \
-                 programs: set {PG_BIN} in the settings file to PostgreSQL's bin folder",
-                cluster.data.display()
-            ));
-        }
-        if !cluster.is_made() {
-            return Err(format!(
-                "the settings file names ShareCraft's own database in {}, but there is none \
-                 there",
-                cluster.data.display()
-            ));
-        }
-        let running = if cluster.is_running()? {
-            None
-        } else {
-            Some(cluster.start()?)
-        };
-        return Ok(OwnRun {
-            running,
-            made: None,
-        });
-    };
-    own_postgres::check_private_folder(&cluster.data)?;
+/// Refuses a cluster made earlier whose programs the settings file does not name, or that is
+/// not there.
+fn check_made_cluster(cluster: &OwnPostgres) -> Result<(), String> {
+    if cluster.bin.as_os_str().is_empty() {
+        return Err(format!(
+            "the settings file names ShareCraft's own database in {} but not its PostgreSQL \
+             programs: set {PG_BIN} in the settings file to PostgreSQL's bin folder",
+            cluster.data.display()
+        ));
+    }
+    if !cluster.is_made() {
+        return Err(format!(
+            "the settings file names ShareCraft's own database in {}, but there is none there",
+            cluster.data.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a folder a new cluster may not be made in: one others can read (when
+/// `judge_readers`), one that holds a database or anything else. Whether it is there already.
+fn check_new_cluster(cluster: &OwnPostgres, judge_readers: bool) -> Result<bool, String> {
+    if judge_readers {
+        own_postgres::check_private_folder(&cluster.data)?;
+    }
     if cluster.is_made() {
         return Err(format!(
             "{} holds a database already, which no settings file names; give another --pg-data, \
@@ -898,6 +1081,27 @@ async fn ready_own(own: &Own) -> Result<OwnRun, String> {
             cluster.data.display()
         ));
     }
+    Ok(existed)
+}
+
+/// Readies ShareCraft's own cluster: on the first setup makes it (initdb with a superuser
+/// password used only here), starts it and makes the role and the database `sharecraft`; on a
+/// later one starts it unless it runs already (its service may run it).
+async fn ready_own(own: &Own) -> Result<OwnRun, String> {
+    let cluster = &own.cluster;
+    let Some(role_password) = &own.new_role_password else {
+        check_made_cluster(cluster)?;
+        let running = if cluster.is_running()? {
+            None
+        } else {
+            Some(cluster.start()?)
+        };
+        return Ok(OwnRun {
+            running,
+            made: None,
+        });
+    };
+    let existed = check_new_cluster(cluster, true)?;
     // The superuser's password is used for the next few steps and kept nowhere.
     let superuser_password = own_postgres::random_password()?;
     let mut run = OwnRun {
@@ -945,7 +1149,7 @@ fn setting_changes(
     let mut changes = Vec::new();
     let public = match &args.public_address {
         Some(public) => Some(public.clone()),
-        None if first => Some(parse_public(&answers.text(
+        None if first && !args.check_only => Some(parse_public(&answers.text(
             None,
             "--public-address",
             "Public address (https://…, or local for this computer only)",
@@ -1470,6 +1674,45 @@ mod tests {
         let error = parse_setup(&args(&["abcdefghijklmnopqrstuvwxyz"])).unwrap_err();
         assert!(error.contains("\"abcdefghijklmnopqrst\""), "{error}");
         assert!(!error.contains("uvwxyz"), "{error}");
+    }
+
+    #[test]
+    fn parse_setup_reads_check_only_and_the_scanner_port() {
+        let parsed = parse_setup(&args(&["--check-only", "--scanner-port", "auto"])).unwrap();
+        assert!(parsed.check_only);
+        assert_eq!(parsed.scanner_port, Some(ScannerPort::Auto));
+        let parsed = parse_setup(&args(&["--scanner-port", "1350"])).unwrap();
+        assert!(!parsed.check_only);
+        assert_eq!(parsed.scanner_port, Some(ScannerPort::Port(1350)));
+        for bad in ["x", "0", "70000"] {
+            let error = parse_setup(&args(&["--scanner-port", bad])).unwrap_err();
+            assert!(error.contains("--scanner-port"), "{error}");
+        }
+        assert!(SETUP_USAGE.contains("--check-only"));
+        assert!(SETUP_USAGE.contains("--scanner-port auto|<port>"));
+    }
+
+    #[test]
+    fn pg_bin_fallback() {
+        let folder = tempfile::tempdir().unwrap();
+        let exe = folder.path().join("bin").join("sharecraft-server.exe");
+        let above = folder.path().join("pgsql").join("bin");
+        std::fs::create_dir_all(&above).unwrap();
+        std::fs::write(
+            above.join(format!("initdb{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(pg_bin_beside(&exe), Some(above));
+        // PostgreSQL beside the program wins.
+        let beside = folder.path().join("bin").join("pgsql").join("bin");
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::write(
+            beside.join(format!("initdb{}", std::env::consts::EXE_SUFFIX)),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(pg_bin_beside(&exe), Some(beside));
     }
 
     #[test]

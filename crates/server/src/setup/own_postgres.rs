@@ -129,6 +129,16 @@ impl OwnPostgres {
         self.configure()
     }
 
+    /// Checks that the programs setup runs are in `bin`, running neither.
+    ///
+    /// # Errors
+    /// A message naming the one missing.
+    pub fn check_programs(&self) -> Result<(), String> {
+        self.tool("initdb")?;
+        self.tool("pg_ctl")?;
+        Ok(())
+    }
+
     /// `initdb` for this cluster, its superuser's password in `pwfile`.
     fn initdb_command(&self, pwfile: &Path) -> Result<Command, String> {
         let mut command = self.tool("initdb")?;

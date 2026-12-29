@@ -43,12 +43,14 @@ pub fn start_scanner(port: u16) -> io::Result<FakeIcap> {
     FakeIcap::start(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), behaviour)
 }
 
-/// The first of [`SCANNER_PORTS`] that can be listened on at 127.0.0.1 now.
+/// The first of [`SCANNER_PORTS`] that can be listened on now, at 127.0.0.1 and at 0.0.0.0:
+/// Windows lets 127.0.0.1 be bound while another program holds the port on every address.
 #[must_use]
 pub fn first_free_scanner_port() -> Option<u16> {
+    let free = |ip: Ipv4Addr, port: u16| TcpListener::bind((ip, port)).is_ok();
     SCANNER_PORTS
         .into_iter()
-        .find(|&port| TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
+        .find(|&port| free(Ipv4Addr::LOCALHOST, port) && free(Ipv4Addr::UNSPECIFIED, port))
 }
 
 /// The port the options of `scanner` name: `[--port <port>]`, else 1344.
@@ -93,7 +95,7 @@ pub fn run_scanner(args: &[String]) -> Result<(), String> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{Ipv4Addr, TcpStream};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::time::Duration;
 
     use super::*;
@@ -136,6 +138,14 @@ mod tests {
         let first = first_free_scanner_port().unwrap();
         assert!(SCANNER_PORTS.contains(&first));
         let _held = start_scanner(first).unwrap();
+        assert_ne!(first_free_scanner_port(), Some(first));
+    }
+
+    #[test]
+    fn a_port_held_on_every_address_is_not_free() {
+        let first = first_free_scanner_port().unwrap();
+        // Windows lets 127.0.0.1 be bound all the same.
+        let _held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, first)).unwrap();
         assert_ne!(first_free_scanner_port(), Some(first));
     }
 

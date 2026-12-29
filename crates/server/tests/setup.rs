@@ -14,7 +14,9 @@ use std::str::FromStr;
 
 use server::settings_file::{check_private, parse_values, value_of};
 use server::setup::own_postgres::{OwnPostgres, free_port, random_password};
-use server::setup::{DatabaseChoice, HttpsMode, PublicAddress, SetupArgs, run_setup};
+use server::setup::{
+    DatabaseChoice, HttpsMode, PublicAddress, SCANNER_PORT, ScannerPort, SetupArgs, run_setup,
+};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Executor, PgPool};
 use tempfile::TempDir;
@@ -467,6 +469,258 @@ async fn refuses_a_folder_others_can_read() {
         .unwrap_err();
     assert!(error.contains("can be read by"), "{error}");
     assert!(!deeper.exists());
+}
+
+// --- --check-only ----
+
+/// How many tables `scratch`'s `public` schema holds.
+async fn table_count(scratch: &Scratch) -> i64 {
+    let db = scratch.pool().await;
+    let count = sqlx::query_scalar("select count(*) from pg_tables where schemaname = 'public'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    count
+}
+
+/// Runs a check with `args` and `input`; its error.
+async fn refused(args: SetupArgs, input: &str) -> String {
+    match run_setup(args, &mut input.as_bytes(), false).await {
+        Ok(answer) => panic!("the check passed: {answer}"),
+        Err(error) => error,
+    }
+}
+
+// As the installer's database page asks: no address and no administrator yet.
+#[tokio::test]
+async fn check_only_existing_writes_nothing() {
+    let scratch = Scratch::new().await;
+    let (_folder, path) = settings_folder();
+    let args = SetupArgs {
+        check_only: true,
+        ..scratch.args(&path)
+    };
+    let input = format!("{}\n", scratch.password);
+    let answer = run_setup(args, &mut input.as_bytes(), false).await;
+    assert_eq!(answer.as_deref(), Ok("ok"));
+    assert!(!path.exists(), "the settings file was written");
+    assert_eq!(table_count(&scratch).await, 0);
+
+    // With everything answered, the database's password is read first.
+    let args = SetupArgs {
+        check_only: true,
+        public_address: Some(PublicAddress::Local),
+        admin_email: Some("a@example.com".into()),
+        scanner_port: Some(ScannerPort::Port(1350)),
+        ..scratch.args(&path)
+    };
+    let input = format!("{}\n{ADMIN_PASSWORD}\n", scratch.password);
+    let answer = run_setup(args, &mut input.as_bytes(), false).await;
+    assert_eq!(answer.as_deref(), Ok("ok"));
+    assert!(!path.exists(), "the settings file was written");
+    assert_eq!(table_count(&scratch).await, 0);
+}
+
+#[tokio::test]
+async fn check_only_refuses_a_foreign_database() {
+    let scratch = Scratch::new().await;
+    let db = scratch.pool().await;
+    db.execute("create table invoices (id int)").await.unwrap();
+    db.close().await;
+    let (_folder, path) = settings_folder();
+    let args = SetupArgs {
+        check_only: true,
+        ..scratch.args(&path)
+    };
+    let error = refused(args, &format!("{}\n", scratch.password)).await;
+    assert!(error.contains("invoices"), "{error}");
+}
+
+#[tokio::test]
+async fn check_only_wrong_password() {
+    let scratch = Scratch::new().await;
+    let (_folder, path) = settings_folder();
+    let args = SetupArgs {
+        check_only: true,
+        ..scratch.args(&path)
+    };
+    let error = refused(args, "not-the-password-at-all\n").await;
+    let place = format!("{}:{}/{}", scratch.host, scratch.port, scratch.database);
+    assert!(error.contains(&place), "{error}");
+    assert!(!error.contains("not-the-password-at-all"));
+    assert!(!path.exists());
+}
+
+// As the installer's administrator page asks: no database named.
+#[tokio::test]
+async fn check_only_admin_password_checked() {
+    let (_folder, path) = settings_folder();
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        check_only: true,
+        admin_email: Some("a@b.example".into()),
+        ..SetupArgs::default()
+    };
+    let error = refused(args.clone(), "abc\n").await;
+    assert!(
+        error.contains("the password must be between 10 and 256 characters"),
+        "{error}"
+    );
+    let input = format!("{ADMIN_PASSWORD}\n");
+    let answer = run_setup(args.clone(), &mut input.as_bytes(), false).await;
+    assert_eq!(answer.as_deref(), Ok("ok"));
+    let args = SetupArgs {
+        admin_email: Some("not an address".into()),
+        ..args
+    };
+    let error = refused(args, &input).await;
+    assert!(error.contains("not a valid email address"), "{error}");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn check_only_own_names_missing_initdb() {
+    let (_folder, path) = settings_folder();
+    let folder = path.parent().unwrap();
+    let empty = folder.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        check_only: true,
+        database: Some(DatabaseChoice::Own),
+        pg_bin: Some(empty),
+        pg_data: Some(folder.join("db")),
+        ..SetupArgs::default()
+    };
+    let error = refused(args, "").await;
+    assert!(error.contains("initdb"), "{error}");
+    assert!(!folder.join("db").exists());
+}
+
+#[tokio::test]
+async fn check_only_own_makes_no_cluster() {
+    let Some(bin) = test_pg_bin() else { return };
+    let (_folder, path) = settings_folder();
+    let folder = path.parent().unwrap();
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        check_only: true,
+        database: Some(DatabaseChoice::Own),
+        pg_bin: Some(bin),
+        pg_data: Some(folder.join("db")),
+        ..SetupArgs::default()
+    };
+    let answer = run_setup(args.clone(), &mut &b""[..], false).await;
+    assert_eq!(answer.as_deref(), Ok("ok"));
+    assert!(!folder.join("db").exists());
+    assert!(!path.exists());
+    // A folder that holds something is refused, as a real setup refuses it.
+    std::fs::create_dir(folder.join("db")).unwrap();
+    std::fs::write(folder.join("db").join("keep.txt"), "x").unwrap();
+    let error = refused(args, "").await;
+    assert!(error.contains("is not empty"), "{error}");
+}
+
+// A settings folder that is there must be private; one not made yet is the installer's to make.
+#[cfg(windows)]
+#[tokio::test]
+async fn check_only_judges_only_a_folder_that_is_there() {
+    let (_folder, path) = settings_folder();
+    let folder = path.parent().unwrap();
+    let done = std::process::Command::new("icacls")
+        .arg(folder)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "icacls failed: {done:?}");
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        check_only: true,
+        ..SetupArgs::default()
+    };
+    let error = refused(args, "").await;
+    assert!(error.contains("can be read by"), "{error}");
+    let args = SetupArgs {
+        settings: Some(folder.join("not-yet").join("sharecraft.env")),
+        check_only: true,
+        ..SetupArgs::default()
+    };
+    let answer = run_setup(args, &mut &b""[..], false).await;
+    assert_eq!(answer.as_deref(), Ok("ok"));
+    assert!(!folder.join("not-yet").exists());
+}
+
+// --- --scanner-port ----
+
+/// The `scanner_url` setting and how many `setting.changed` events name it.
+async fn scanner_setting(scratch: &Scratch) -> (String, i64) {
+    let db = scratch.pool().await;
+    let url = sqlx::query_scalar("select value #>> '{}' from settings where key = 'scanner_url'")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let events = sqlx::query_scalar(
+        "select count(*) from events where kind = 'setting.changed' \
+         and detail ->> 'key' = 'scanner_url' and actor is null",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    db.close().await;
+    (url, events)
+}
+
+async fn scanner_setup(scratch: &Scratch, path: &Path, port: ScannerPort) {
+    let args = SetupArgs {
+        public_address: Some(PublicAddress::Local),
+        no_admin: true,
+        scanner_port: Some(port),
+        ..scratch.args(path)
+    };
+    let input = format!("{}\n", scratch.password);
+    if let Err(error) = run_setup(args, &mut input.as_bytes(), false).await {
+        panic!("setup failed: {error}");
+    }
+}
+
+#[tokio::test]
+async fn scanner_port_written_and_set_once() {
+    let scratch = Scratch::new().await;
+    let (_folder, path) = settings_folder();
+    scanner_setup(&scratch, &path, ScannerPort::Port(1350)).await;
+    assert_eq!(value_of(&values(&path), SCANNER_PORT), Some("1350"));
+    let expected = ("icap://127.0.0.1:1350/scan".to_owned(), 1);
+    assert_eq!(scanner_setting(&scratch).await, expected);
+
+    // Again with the same port: no database option now, and nothing new recorded.
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        scanner_port: Some(ScannerPort::Port(1350)),
+        ..SetupArgs::default()
+    };
+    if let Err(error) = run_setup(args, &mut &b""[..], false).await {
+        panic!("second setup failed: {error}");
+    }
+    assert_eq!(scanner_setting(&scratch).await, expected);
+}
+
+#[tokio::test]
+async fn scanner_port_auto_skips_taken() {
+    let scratch = Scratch::new().await;
+    let (_folder, path) = settings_folder();
+    // Held here, or by whatever else holds it already.
+    let _held = std::net::TcpListener::bind(("127.0.0.1", 1344));
+    scanner_setup(&scratch, &path, ScannerPort::Auto).await;
+    let port: u16 = value_of(&values(&path), SCANNER_PORT)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1345..=1354).contains(&port), "{port}");
+    assert_eq!(
+        scanner_setting(&scratch).await.0,
+        format!("icap://127.0.0.1:{port}/scan")
+    );
 }
 
 // --- ShareCraft's own PostgreSQL (--database own) ---------------------------------------------
