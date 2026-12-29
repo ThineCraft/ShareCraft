@@ -4,6 +4,9 @@
 //! file for each day in the `logs` folder beside the settings file, kept for [`KEEP_LOG_DAYS`]
 //! days, and a failure to start also to the Windows Application event log.
 //!
+//! `sharecraft-server scanner-service --port <port>` is the stand-in scanner's service (see
+//! [`standin_scanner`](crate::standin_scanner)); it has no settings and no log file.
+//!
 //! ShareCraft's own PostgreSQL is not started here: it runs as a Windows service of its own.
 //! The names of the log files are worked out on every system, so that they are tested on every
 //! system; everything else is Windows only.
@@ -15,10 +18,14 @@ use time::Date;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]
+mod scanner;
+#[cfg(windows)]
 mod win32;
 
 #[cfg(windows)]
 pub use run::run_service;
+#[cfg(windows)]
+pub use scanner::run_scanner_service;
 
 /// The name of the Windows service, and of the source of its event log entries.
 pub const SERVICE_NAME: &str = "ShareCraft";

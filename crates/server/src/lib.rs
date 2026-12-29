@@ -81,6 +81,7 @@ pub mod source;
 pub mod source_switch;
 pub mod source_sync;
 pub mod source_write;
+pub mod standin_scanner;
 mod sync;
 mod sync_runs;
 pub mod templates;

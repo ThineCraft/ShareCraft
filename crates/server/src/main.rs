@@ -21,22 +21,32 @@
 //!
 //! `sharecraft-server --settings <file> service` is what the Windows installer's service runs;
 //! see [`server::service_windows`].
+//!
+//! `sharecraft-server scanner [--port <port>]` runs the stand-in malware scanner, and
+//! `sharecraft-server scanner-service --port <port>` is its Windows service; see
+//! [`server::standin_scanner`].
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use server::{Config, cli, serve, settings_file, setup};
+use server::{Config, cli, serve, settings_file, setup, standin_scanner};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The service brings its own runtime, on the thread the service manager gives it, and loads
-    // its settings there, once its output goes to the log.
+    // its settings there, once its output goes to the log. The stand-in scanner has no settings
+    // and needs no runtime.
     if let Ok((_, rest)) = settings_file::split_settings_arg(args.clone())
-        && rest.first().is_some_and(|command| command == "service")
+        && let Some((command, options)) = rest.split_first()
     {
-        return run_service();
+        match command.as_str() {
+            "service" => return run_service(),
+            "scanner" => return finished(standin_scanner::run_scanner(options)),
+            "scanner-service" => return run_scanner_service(options),
+            _ => {}
+        }
     }
     command_line(args)
 }
@@ -48,6 +58,23 @@ fn run_service() -> ExitCode {
     #[cfg(not(windows))]
     let done: Result<(), String> =
         Err("the service command is for Windows; use systemd on Linux".to_owned());
+    finished(done)
+}
+
+/// Runs `scanner-service`: see [`server::service_windows`].
+fn run_scanner_service(options: &[String]) -> ExitCode {
+    #[cfg(windows)]
+    let done = server::service_windows::run_scanner_service(options);
+    #[cfg(not(windows))]
+    let done: Result<(), String> = {
+        let _ = options;
+        Err("the scanner-service command is for Windows; use scanner".to_owned())
+    };
+    finished(done)
+}
+
+/// Says what went wrong, if anything did, and how the program ends.
+fn finished(done: Result<(), String>) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -57,7 +84,7 @@ fn run_service() -> ExitCode {
     }
 }
 
-/// Every command but `service`.
+/// Every command but `service` and the scanner's.
 #[tokio::main]
 async fn command_line(args: Vec<String>) -> ExitCode {
     // `setup` reads and writes the settings file itself and loads nothing into the environment.
@@ -114,7 +141,7 @@ async fn command_line(args: Vec<String>) -> ExitCode {
             eprintln!("sharecraft-server: unknown command{shown}");
             eprintln!(
                 "usage: sharecraft-server [--settings <file>] [add-user … | rebuild | setup … \
-                 | service]"
+                 | service | scanner [--port <port>] | scanner-service --port <port>]"
             );
             ExitCode::FAILURE
         }

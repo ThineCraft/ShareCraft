@@ -84,7 +84,7 @@ fn work_in_program_folder() -> Result<(), String> {
 }
 
 /// What went wrong: `windows-service` keeps Windows' own message inside its error.
-fn cause(error: &windows_service::Error) -> String {
+pub(super) fn cause(error: &windows_service::Error) -> String {
     std::error::Error::source(error)
         .map_or_else(|| error.to_string(), std::string::ToString::to_string)
 }
@@ -131,7 +131,7 @@ fn service_main(_arguments: Vec<OsString>) {
 
 /// Tells the service manager the service is in `state`. `exit` other than zero is the service's
 /// own exit code.
-fn report(status: ServiceStatusHandle, state: ServiceState, checkpoint: u32, exit: u32) {
+pub(super) fn report(status: ServiceStatusHandle, state: ServiceState, checkpoint: u32, exit: u32) {
     let pending = matches!(
         state,
         ServiceState::StartPending | ServiceState::StopPending
