@@ -59,6 +59,9 @@ jobs:
       # A second server with TLS on, for the test that the connection can be encrypted.
       # sslmode=require does not check the certificate, which suits a self-signed one.
       TEST_TLS_DATABASE_URL: postgres://sharecraft:ci-only-throwaway@localhost:5433/sharecraft_test?sslmode=require
+      # PostgreSQL's programs on ubuntu-latest, for the tests of setup --database own, which make
+      # and start private clusters of their own in temporary folders.
+      TEST_PG_BIN: /usr/lib/postgresql/16/bin
     steps:
       - uses: actions/checkout@v5
       # Started by hand rather than as a service container, so it can allow more connections:

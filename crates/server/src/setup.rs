@@ -4,12 +4,19 @@
 //!
 //! The first setup needs a database. With `--database existing` it connects with the details
 //! given and checks the database is PostgreSQL 15 or later, empty or already ShareCraft's, and
-//! that the account may create tables; nothing is written otherwise. Run again on an install,
+//! that the account may create tables; nothing is written otherwise. With `--database own` it
+//! makes ShareCraft's own private PostgreSQL cluster from the programs in `--pg-bin` (see
+//! [`own_postgres`]), with the role and database `sharecraft` and a random password that only
+//! `DATABASE_URL` holds; the file also names the cluster (`SHARECRAFT_PG_BIN`,
+//! `SHARECRAFT_PG_DATA`). Setup starts the cluster while it works and stops it afterwards
+//! unless it was running already: after setup, its service (or `OwnPostgres::start`) runs it. Run again on an install,
 //! it changes only the settings it is asked to and keeps every other line of the file.
 //!
 //! Passwords come only on standard input, one per line (the database's first, then the
 //! administrator's), or typed without echo at a terminal (D564); never as options. No message
 //! shows a password or the database URL.
+
+pub mod own_postgres;
 
 use std::io::{BufRead, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -20,6 +27,7 @@ use records::{DatabaseFacts, Db, NewUser};
 use crate::cli::read_secret;
 use crate::config::{Config, DatabaseUrl};
 use crate::settings_file::{self, SettingsFileError, value_of};
+use own_postgres::{OwnPostgres, Running};
 
 /// The oldest PostgreSQL `setup` accepts, as `server_version_num` (ruling P8).
 pub const MIN_POSTGRES_VERSION_NUM: i32 = 150_000;
@@ -27,7 +35,8 @@ pub const MIN_POSTGRES_VERSION_NUM: i32 = 150_000;
 /// How to call `setup`.
 pub const SETUP_USAGE: &str = "usage: sharecraft-server setup [--settings <file>] \
      [--database own|existing] [--db-host <host>] [--db-port <port>] [--db-name <name>] \
-     [--db-user <account>] [--db-tls] [--public-address <https://…>|local] \
+     [--db-user <account>] [--db-tls] [--pg-bin <folder>] [--pg-data <folder>] \
+     [--pg-port <port>] [--public-address <https://…>|local] \
      [--https off|acme|files] [--acme-email <email>] [--tls-cert <file>] [--tls-key <file>] \
      [--proxies <list>] [--listen <address>] [--live-editors <list>] [--data <folder>] \
      [--admin-email <email>] [--admin-name <name>] [--no-admin]\n\
@@ -52,6 +61,12 @@ const ACME_DIRECTORY: &str = "SHARECRAFT_ACME_DIRECTORY";
 const TLS_CERT: &str = "SHARECRAFT_TLS_CERT";
 const TLS_KEY: &str = "SHARECRAFT_TLS_KEY";
 const REDIRECT_ADDR: &str = "SHARECRAFT_REDIRECT_ADDR";
+/// The PostgreSQL programs of ShareCraft's own database; only setup and the service read it.
+pub const PG_BIN: &str = "SHARECRAFT_PG_BIN";
+/// The folder of ShareCraft's own database; only setup and the service read it.
+pub const PG_DATA: &str = "SHARECRAFT_PG_DATA";
+/// The role and the database of ShareCraft's own PostgreSQL.
+const OWN_NAME: &str = "sharecraft";
 
 /// Which database ShareCraft uses (`--database`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +105,12 @@ pub struct SetupArgs {
     pub db_name: Option<String>,
     pub db_user: Option<String>,
     pub db_tls: bool,
+    /// `--pg-bin`: the PostgreSQL programs that make and run ShareCraft's own database.
+    pub pg_bin: Option<PathBuf>,
+    /// `--pg-data`: where ShareCraft's own database is made.
+    pub pg_data: Option<PathBuf>,
+    /// `--pg-port`: the port ShareCraft's own database listens on (at 127.0.0.1).
+    pub pg_port: Option<u16>,
     pub public_address: Option<PublicAddress>,
     pub https: Option<HttpsMode>,
     pub acme_email: Option<String>,
@@ -107,12 +128,21 @@ pub struct SetupArgs {
 impl SetupArgs {
     /// Whether any option of the first setup's database is given.
     fn names_a_database(&self) -> bool {
-        self.database.is_some()
-            || self.db_host.is_some()
+        self.database.is_some() || self.names_existing() || self.names_own()
+    }
+
+    /// Whether any option of an existing database (`--db-…`) is given.
+    fn names_existing(&self) -> bool {
+        self.db_host.is_some()
             || self.db_port.is_some()
             || self.db_name.is_some()
             || self.db_user.is_some()
             || self.db_tls
+    }
+
+    /// Whether any option of ShareCraft's own database (`--pg-…`) is given.
+    fn names_own(&self) -> bool {
+        self.pg_bin.is_some() || self.pg_data.is_some() || self.pg_port.is_some()
     }
 }
 
@@ -186,7 +216,7 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             "--settings" | "--database" | "--db-host" | "--db-port" | "--db-name" | "--db-user"
             | "--public-address" | "--https" | "--acme-email" | "--tls-cert" | "--tls-key"
             | "--proxies" | "--listen" | "--live-editors" | "--data" | "--admin-email"
-            | "--admin-name" => {}
+            | "--admin-name" | "--pg-bin" | "--pg-data" | "--pg-port" => {}
             _ if option.contains('=') => {
                 return Err(format!(
                     "unknown option {shown:?} (give an option and its value as two arguments, \
@@ -207,7 +237,10 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             "--settings" => out.settings = Some(PathBuf::from(value)),
             "--database" => out.database = Some(parse_choice(&value)?),
             "--db-host" => out.db_host = Some(checked_host(value)?),
-            "--db-port" => out.db_port = Some(parse_port(&value)?),
+            "--db-port" => out.db_port = Some(parse_port(option, &value)?),
+            "--pg-bin" => out.pg_bin = Some(PathBuf::from(value)),
+            "--pg-data" => out.pg_data = Some(PathBuf::from(value)),
+            "--pg-port" => out.pg_port = Some(parse_port(option, &value)?),
             "--db-name" => out.db_name = Some(value),
             "--db-user" => out.db_user = Some(value),
             "--public-address" => out.public_address = Some(parse_public(&value)?),
@@ -237,10 +270,10 @@ fn parse_choice(value: &str) -> Result<DatabaseChoice, String> {
     }
 }
 
-fn parse_port(value: &str) -> Result<u16, String> {
+fn parse_port(option: &str, value: &str) -> Result<u16, String> {
     match value.trim().parse::<u16>() {
         Ok(port) if port > 0 => Ok(port),
-        _ => Err(format!("--db-port {value:?} is not a port number")),
+        _ => Err(format!("{option} {value:?} is not a port number")),
     }
 }
 
@@ -457,13 +490,17 @@ async fn setup(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<String, St
                     path.display()
                 ));
             }
+            let own = own_from_settings(&old_values, url);
             Database {
                 url: DatabaseUrl::new(url),
-                place: place_of(url),
+                place: own
+                    .as_ref()
+                    .map_or_else(|| place_of(url), |own| own_place(&own.cluster)),
                 first: false,
+                own,
             }
         }
-        None => existing_database(args, answers)?,
+        None => first_database(args, answers)?,
     };
     finish(args, &path, old.as_deref(), &old_values, &database, answers).await
 }
@@ -475,10 +512,50 @@ struct Database {
     place: String,
     /// Whether this is the first setup, which writes `DATABASE_URL`.
     first: bool,
+    /// ShareCraft's own PostgreSQL, if it is that.
+    own: Option<Own>,
 }
 
-/// The first setup's existing database, from the options, the answers and the password.
-fn existing_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database, String> {
+/// ShareCraft's own PostgreSQL, which setup makes (the first time) or starts while it works.
+struct Own {
+    cluster: OwnPostgres,
+    /// On the first setup, the password of the role `sharecraft` to make; `None` when the
+    /// cluster is made already.
+    new_role_password: Option<String>,
+}
+
+/// How the summary names ShareCraft's own database.
+fn own_place(cluster: &OwnPostgres) -> String {
+    format!(
+        "ShareCraft's own PostgreSQL in {} (127.0.0.1:{})",
+        cluster.data.display(),
+        cluster.port
+    )
+}
+
+/// ShareCraft's own cluster as the settings file names it, if it does: its folders, and the
+/// port of the database URL `url`.
+fn own_from_settings(values: &[(String, String)], url: &str) -> Option<Own> {
+    let data = value_of(values, PG_DATA)
+        .map(str::trim)
+        .filter(|data| !data.is_empty())?;
+    let bin = value_of(values, PG_BIN).map(str::trim).unwrap_or_default();
+    let port = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|url| url.port())
+        .unwrap_or(DEFAULT_DB_PORT);
+    Some(Own {
+        cluster: OwnPostgres {
+            bin: PathBuf::from(bin),
+            data: PathBuf::from(data),
+            port,
+        },
+        new_role_password: None,
+    })
+}
+
+/// The first setup's database: ShareCraft's own, or an existing one.
+fn first_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database, String> {
     let choice = match args.database {
         Some(choice) => choice,
         None => parse_choice(&answers.text(
@@ -487,11 +564,86 @@ fn existing_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Data
             "Database: own (ShareCraft's own PostgreSQL) or existing",
         )?)?,
     };
-    if choice == DatabaseChoice::Own {
-        return Err(
-            "--database own is not available in this version; use --database existing".to_owned(),
-        );
+    match choice {
+        DatabaseChoice::Own if args.names_existing() => Err(
+            "the --db-… options are for --database existing; ShareCraft's own database takes \
+             --pg-bin, --pg-data and --pg-port"
+                .to_owned(),
+        ),
+        DatabaseChoice::Own => own_database(args, answers),
+        DatabaseChoice::Existing if args.names_own() => {
+            Err("--pg-bin, --pg-data and --pg-port are for --database own".to_owned())
+        }
+        DatabaseChoice::Existing => existing_database(args, answers),
     }
+}
+
+/// The first setup's own database: where it goes, its port and its role's new password.
+fn own_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database, String> {
+    let bin = match &args.pg_bin {
+        Some(bin) => bin.clone(),
+        None => default_pg_bin()?,
+    };
+    let data = match &args.pg_data {
+        Some(data) => data.clone(),
+        None => default_pg_data()?,
+    };
+    let absolute = |path: &Path| {
+        std::path::absolute(path)
+            .map_err(|e| format!("cannot find the folder {}: {}", path.display(), e.kind()))
+    };
+    let port = match args.pg_port {
+        Some(port) => port,
+        None => own_postgres::free_port(own_postgres::FIRST_PORT)?,
+    };
+    let cluster = OwnPostgres {
+        bin: absolute(&bin)?,
+        data: absolute(&data)?,
+        port,
+    };
+    let password = own_postgres::random_password()?;
+    answers.secrets.push(password.clone());
+    Ok(Database {
+        url: database_url("127.0.0.1", port, OWN_NAME, OWN_NAME, &password, false),
+        place: own_place(&cluster),
+        first: true,
+        own: Some(Own {
+            cluster,
+            new_role_password: Some(password),
+        }),
+    })
+}
+
+/// `<folder of sharecraft-server>\..\pgsql\bin`, where the Windows installer puts PostgreSQL.
+fn default_pg_bin() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("cannot find this program's folder: {}", e.kind()))?;
+        exe.parent()
+            .and_then(Path::parent)
+            .map(|program| program.join("pgsql").join("bin"))
+            .ok_or_else(|| format!("--pg-bin is required\n{SETUP_USAGE}"))
+    }
+    #[cfg(not(windows))]
+    Err(format!("--pg-bin is required\n{SETUP_USAGE}"))
+}
+
+/// `C:\ProgramData\ShareCraft\db`, next to the settings file of an install.
+fn default_pg_data() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        default_settings_path()
+            .parent()
+            .map(|folder| folder.join("db"))
+            .ok_or_else(|| format!("--pg-data is required\n{SETUP_USAGE}"))
+    }
+    #[cfg(not(windows))]
+    Err(format!("--pg-data is required\n{SETUP_USAGE}"))
+}
+
+/// The first setup's existing database, from the options, the answers and the password.
+fn existing_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database, String> {
     let host = checked_host(answers.text(
         args.db_host.clone(),
         "--db-host",
@@ -509,6 +661,7 @@ fn existing_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Data
         url: database_url(&host, port, &name, &user, &password, args.db_tls),
         place: format!("{host}:{port}/{name}"),
         first: true,
+        own: None,
     })
 }
 
@@ -538,6 +691,10 @@ async fn finish(
 ) -> Result<String, String> {
     let mut changes = setting_changes(args, old_values, database.first, answers)?;
     if database.first {
+        if let Some(own) = &database.own {
+            changes.insert(0, (PG_DATA, Some(path_text(&own.cluster.data)?)));
+            changes.insert(0, (PG_BIN, Some(path_text(&own.cluster.bin)?)));
+        }
         changes.insert(0, (DATABASE_URL, Some(database.url.expose().to_owned())));
     }
     let changes: Vec<(&str, Option<&str>)> = changes
@@ -554,6 +711,12 @@ async fn finish(
         })?;
     check_folder(path)?;
 
+    // Declared before the connection, so that it is dropped after it: the cluster stops (and a
+    // cluster made by a failed first setup goes) once the connection has closed.
+    let mut own_run = match &database.own {
+        Some(own) => Some(ready_own(own).await?),
+        None => None,
+    };
     let db = Db::connect(database.url.expose()).await.map_err(|e| {
         format!(
             "cannot connect to the database {}: {e}. Nothing was changed",
@@ -607,7 +770,127 @@ async fn finish(
         }
         return Err(e.to_string());
     }
+    if let Some(run) = &mut own_run {
+        run.made = None;
+    }
     Ok(summary(&config, path, &database.place))
+}
+
+/// ShareCraft's own cluster while setup works with it: stopped when dropped if setup started
+/// it, and, if this setup made it and has not finished, deleted.
+struct OwnRun {
+    running: Option<Running>,
+    /// The cluster's folder, while it is one this setup made and may still take away, and
+    /// whether that folder was there (empty) before.
+    made: Option<(PathBuf, bool)>,
+}
+
+impl Drop for OwnRun {
+    fn drop(&mut self) {
+        // Stopped first: a running server holds its files.
+        drop(self.running.take());
+        if let Some((data, existed)) = self.made.take() {
+            let _ = remove_cluster(&data, existed);
+        }
+    }
+}
+
+/// Removes the cluster setup made in `data`: the folder, or if it was there before, what it
+/// holds.
+fn remove_cluster(data: &Path, existed: bool) -> std::io::Result<()> {
+    if !existed {
+        return std::fs::remove_dir_all(data);
+    }
+    for entry in std::fs::read_dir(data)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+        } else {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Readies ShareCraft's own cluster: on the first setup makes it (initdb with a superuser
+/// password used only here), starts it and makes the role and the database `sharecraft`; on a
+/// later one starts it unless it runs already (its service may run it).
+async fn ready_own(own: &Own) -> Result<OwnRun, String> {
+    let cluster = &own.cluster;
+    let Some(role_password) = &own.new_role_password else {
+        if !cluster.is_made() {
+            return Err(format!(
+                "the settings file names ShareCraft's own database in {}, but there is none \
+                 there",
+                cluster.data.display()
+            ));
+        }
+        let running = if cluster.is_running()? {
+            None
+        } else {
+            Some(cluster.start()?)
+        };
+        return Ok(OwnRun {
+            running,
+            made: None,
+        });
+    };
+    own_postgres::check_private_folder(&cluster.data)?;
+    if cluster.is_made() {
+        return Err(format!(
+            "{} holds a database already, which no settings file names; give another --pg-data, \
+             or move that folder away. Nothing was changed",
+            cluster.data.display()
+        ));
+    }
+    let existed = cluster.data.exists();
+    let empty = !existed
+        || std::fs::read_dir(&cluster.data)
+            .map_err(|e| format!("cannot read {}: {}", cluster.data.display(), e.kind()))?
+            .next()
+            .is_none();
+    if !empty {
+        return Err(format!(
+            "{} is not empty: ShareCraft's own database needs an empty or new folder. Nothing \
+             was changed",
+            cluster.data.display()
+        ));
+    }
+    // The superuser's password is used for the next few steps and kept nowhere.
+    let superuser_password = own_postgres::random_password()?;
+    let mut run = OwnRun {
+        running: None,
+        made: None,
+    };
+    if let Err(e) = cluster.init(&superuser_password) {
+        // initdb leaves no cluster when it fails; a folder made for it goes too.
+        if !existed {
+            let _ = std::fs::remove_dir(&cluster.data);
+        }
+        return Err(format!("{e}. Nothing was changed"));
+    }
+    run.made = Some((cluster.data.clone(), existed));
+    run.running = Some(cluster.start()?);
+    records::Db::create_owned_database(
+        cluster.port,
+        own_postgres::SUPERUSER,
+        &superuser_password,
+        OWN_NAME,
+        role_password,
+    )
+    .await
+    .map_err(|e| format!("cannot make ShareCraft's database and its account: {e}"))?;
+    Ok(run)
+}
+
+/// `path` as the settings file holds it.
+fn path_text(path: &Path) -> Result<String, String> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        format!(
+            "{} is not a name the settings file can hold",
+            path.display()
+        )
+    })
 }
 
 /// The settings `args` change, in order; `None` removes one.
@@ -1071,6 +1354,47 @@ mod tests {
         );
         assert_eq!(refusal(&DatabaseCheck::Empty, "p"), None);
         assert_eq!(refusal(&DatabaseCheck::ShareCraft, "p"), None);
+    }
+
+    #[tokio::test]
+    async fn own_and_existing_options_do_not_mix() {
+        let parsed = parse_setup(&args(&[
+            "--database",
+            "own",
+            "--pg-bin",
+            "pg/bin",
+            "--pg-data",
+            "pg/data",
+            "--pg-port",
+            "55500",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.database, Some(DatabaseChoice::Own));
+        assert_eq!(parsed.pg_bin, Some(PathBuf::from("pg/bin")));
+        assert_eq!(parsed.pg_data, Some(PathBuf::from("pg/data")));
+        assert_eq!(parsed.pg_port, Some(55500));
+        let error = parse_setup(&args(&["--pg-port", "0"])).unwrap_err();
+        assert!(error.contains("--pg-port"), "{error}");
+
+        let folder = tempfile::tempdir().unwrap();
+        let settings = Some(folder.path().join("sharecraft.env"));
+        let mixed = SetupArgs {
+            settings: settings.clone(),
+            database: Some(DatabaseChoice::Own),
+            db_host: Some("db.example.com".into()),
+            ..SetupArgs::default()
+        };
+        let error = run_setup(mixed, &mut &b""[..], false).await.unwrap_err();
+        assert!(error.contains("--database existing"), "{error}");
+        let mixed = SetupArgs {
+            settings,
+            database: Some(DatabaseChoice::Existing),
+            pg_data: Some(folder.path().join("db")),
+            ..SetupArgs::default()
+        };
+        let error = run_setup(mixed, &mut &b""[..], false).await.unwrap_err();
+        assert!(error.contains("--database own"), "{error}");
+        assert!(!folder.path().join("db").exists());
     }
 
     #[test]

@@ -128,6 +128,62 @@ impl Db {
         })
     }
 
+    /// Makes the login role `name` with `password` and the database `name` it owns, signed in
+    /// to the PostgreSQL at 127.0.0.1:`port` as `superuser`: for `sharecraft-server setup
+    /// --database own`, on the cluster it has just made. The server logs neither statement, even
+    /// if one fails.
+    ///
+    /// # Errors
+    /// If `name` is not a lower-case letter then lower-case letters, digits and `_`, or
+    /// `password` is not letters and digits (both are written into the statements), or the server
+    /// refuses. No message holds either password.
+    pub async fn create_owned_database(
+        port: u16,
+        superuser: &str,
+        superuser_password: &str,
+        name: &str,
+        password: &str,
+    ) -> Result<(), DbError> {
+        use sqlx::Connection;
+        use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+
+        let plain_name = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !plain_name {
+            return Err(DbError::new(
+                "the database name must be lower-case letters, digits and _",
+            ));
+        }
+        if password.is_empty() || !password.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(DbError::new(
+                "the database password must be letters and digits",
+            ));
+        }
+        let options = PgConnectOptions::new_without_pgpass()
+            .host("127.0.0.1")
+            .port(port)
+            .username(superuser)
+            .password(superuser_password)
+            .database("postgres")
+            .ssl_mode(PgSslMode::Disable);
+        let mut connection = PgConnection::connect_with(&options).await?;
+        // Each on its own: CREATE DATABASE may not run inside a transaction.
+        for statement in [
+            "set log_statement = 'none'".to_owned(),
+            "set log_min_error_statement = panic".to_owned(),
+            format!("create role {name} login password '{password}'"),
+            format!("create database {name} owner {name} encoding 'UTF8' template template0"),
+        ] {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+                .execute(&mut connection)
+                .await?;
+        }
+        connection.close().await?;
+        Ok(())
+    }
+
     /// The underlying pool, for the queries in this crate.
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
     pub(crate) fn pool(&self) -> &PgPool {

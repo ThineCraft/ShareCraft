@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use server::settings_file::{check_private, parse_values, value_of};
+use server::setup::own_postgres::{OwnPostgres, free_port, random_password};
 use server::setup::{DatabaseChoice, HttpsMode, PublicAddress, SetupArgs, run_setup};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Executor, PgPool};
@@ -466,4 +467,372 @@ async fn refuses_a_folder_others_can_read() {
         .unwrap_err();
     assert!(error.contains("can be read by"), "{error}");
     assert!(!deeper.exists());
+}
+
+// --- ShareCraft's own PostgreSQL (--database own) ---------------------------------------------
+//
+// These need a PostgreSQL bin folder (initdb, pg_ctl) in TEST_PG_BIN and are skipped with a note
+// without one. Each cluster lives in a temporary folder and is stopped by the test, also when it
+// fails.
+
+/// The PostgreSQL bin folder `TEST_PG_BIN` names, or `None` with a note.
+fn test_pg_bin() -> Option<PathBuf> {
+    match std::env::var_os("TEST_PG_BIN") {
+        Some(bin) if !bin.is_empty() => Some(PathBuf::from(bin)),
+        _ => {
+            eprintln!("skipped: TEST_PG_BIN does not name a PostgreSQL bin folder");
+            None
+        }
+    }
+}
+
+/// Stops the cluster when dropped, whatever the test did, so none outlives it.
+struct StopCluster(OwnPostgres);
+
+impl Drop for StopCluster {
+    fn drop(&mut self) {
+        let _ = self.0.stop();
+    }
+}
+
+/// A first setup with ShareCraft's own PostgreSQL in `pg_data`, local only, with an
+/// administrator; the summary.
+async fn own_first_setup(bin: &Path, path: &Path, pg_data: &Path, port: Option<u16>) -> String {
+    let files = path.parent().unwrap().join("files");
+    let args = SetupArgs {
+        settings: Some(path.to_owned()),
+        database: Some(DatabaseChoice::Own),
+        pg_bin: Some(bin.to_owned()),
+        pg_data: Some(pg_data.to_owned()),
+        pg_port: port,
+        public_address: Some(PublicAddress::Local),
+        data: Some(files.display().to_string()),
+        admin_email: Some("a@example.com".into()),
+        ..SetupArgs::default()
+    };
+    let input = format!("{ADMIN_PASSWORD}\n");
+    match run_setup(args, &mut input.as_bytes(), false).await {
+        Ok(summary) => summary,
+        Err(error) => panic!("setup with its own database failed: {error}"),
+    }
+}
+
+/// The lines of a PostgreSQL configuration file that are not blank or comments.
+fn active_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test]
+async fn own_cluster_first_setup() {
+    let Some(bin) = test_pg_bin() else { return };
+    let (_folder, path) = settings_folder();
+    let pg_data = path.parent().unwrap().join("db");
+    let stop = StopCluster(OwnPostgres {
+        bin: bin.clone(),
+        data: pg_data.clone(),
+        port: 0,
+    });
+    let summary = own_first_setup(&bin, &path, &pg_data, None).await;
+    assert!(!summary.contains(ADMIN_PASSWORD));
+    assert!(!summary.contains("postgres:"), "the database URL is shown");
+    assert!(
+        summary.contains(&format!(
+            "Database: ShareCraft's own PostgreSQL in {}",
+            pg_data.display()
+        )),
+        "{summary}"
+    );
+
+    // Stopped afterwards.
+    assert!(
+        !stop.0.is_running().unwrap(),
+        "the cluster was left running"
+    );
+
+    // Only this computer, and a password for everyone.
+    let conf = active_lines(&pg_data.join("postgresql.conf"));
+    assert_eq!(
+        conf.iter()
+            .rfind(|line| line.starts_with("listen_addresses")),
+        Some(&"listen_addresses = '127.0.0.1'".to_owned())
+    );
+    let hba = active_lines(&pg_data.join("pg_hba.conf"));
+    assert!(!hba.is_empty());
+    for line in &hba {
+        assert!(line.ends_with("scram-sha-256"), "{line}");
+    }
+
+    // The settings file names the database on 127.0.0.1 and where the cluster is.
+    let written = values(&path);
+    let url = value_of(&written, "DATABASE_URL").expect("no DATABASE_URL written");
+    let options = PgConnectOptions::from_str(url).unwrap();
+    assert_eq!(options.get_host(), "127.0.0.1");
+    assert!(options.get_port() >= 55432);
+    assert_eq!(options.get_username(), "sharecraft");
+    assert_eq!(options.get_database(), Some("sharecraft"));
+    assert_eq!(
+        value_of(&written, "SHARECRAFT_PG_DATA"),
+        Some(
+            std::path::absolute(&pg_data)
+                .unwrap()
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        value_of(&written, "SHARECRAFT_PG_BIN"),
+        Some(
+            std::path::absolute(&bin)
+                .unwrap()
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    assert!(conf.contains(&format!("port = {}", options.get_port())));
+
+    // Started again: the database belongs to sharecraft, migrated, with the administrator.
+    let cluster = OwnPostgres {
+        port: options.get_port(),
+        ..stop.0.clone()
+    };
+    let running = cluster.start().unwrap();
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(url)
+        .await
+        .expect("the written DATABASE_URL does not connect");
+    let owner: String = sqlx::query_scalar(
+        "select pg_get_userbyid(datdba)::text from pg_database where datname = current_database()",
+    )
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(owner, "sharecraft");
+    let admin: bool =
+        sqlx::query_scalar("select is_admin from users where email = 'a@example.com'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(admin);
+    // Not a superuser: ShareCraft's role owns its database and nothing more.
+    let superuser: bool =
+        sqlx::query_scalar("select rolsuper from pg_roles where rolname = current_user")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(!superuser);
+    db.close().await;
+    running.stop().unwrap();
+}
+
+#[tokio::test]
+async fn own_cluster_rerun_keeps_cluster() {
+    let Some(bin) = test_pg_bin() else { return };
+    let (_folder, path) = settings_folder();
+    let pg_data = path.parent().unwrap().join("db");
+    let port = free_port(56100).unwrap();
+    let stop = StopCluster(OwnPostgres {
+        bin: bin.clone(),
+        data: pg_data.clone(),
+        port,
+    });
+    own_first_setup(&bin, &path, &pg_data, Some(port)).await;
+    let before = line_of(&path, "DATABASE_URL");
+    let made = std::fs::metadata(pg_data.join("PG_VERSION"))
+        .unwrap()
+        .modified()
+        .unwrap();
+
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        https: Some(HttpsMode::Files),
+        public_address: Some(PublicAddress::Url("https://share.example.com".into())),
+        tls_cert: Some("cert.pem".into()),
+        tls_key: Some("key.pem".into()),
+        ..SetupArgs::default()
+    };
+    // No input: no password and no administrator may be asked for.
+    if let Err(error) = run_setup(args, &mut &b""[..], false).await {
+        panic!("second setup failed: {error}");
+    }
+    assert_eq!(line_of(&path, "DATABASE_URL"), before);
+    assert_eq!(value_of(&values(&path), "SHARECRAFT_TLS"), Some("files"));
+    // initdb did not run again: the same cluster, still holding the administrator.
+    assert_eq!(
+        std::fs::metadata(pg_data.join("PG_VERSION"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        made
+    );
+    assert!(
+        !stop.0.is_running().unwrap(),
+        "the cluster was left running"
+    );
+
+    // A cluster already running (as its service would run it) is used and left running.
+    let running = stop.0.start().unwrap();
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        live_editors: Some("gridcraft".into()),
+        ..SetupArgs::default()
+    };
+    if let Err(error) = run_setup(args, &mut &b""[..], false).await {
+        panic!("third setup failed: {error}");
+    }
+    assert!(
+        stop.0.is_running().unwrap(),
+        "setup stopped a cluster it did not start"
+    );
+    let url = value_of(&values(&path), "DATABASE_URL").unwrap().to_owned();
+    let db = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let admins: i64 = sqlx::query_scalar("select count(*) from users where is_admin")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(admins, 1);
+    db.close().await;
+    running.stop().unwrap();
+
+    // The cluster's options are for the first setup only.
+    let args = SetupArgs {
+        settings: Some(path.clone()),
+        pg_data: Some(pg_data.clone()),
+        ..SetupArgs::default()
+    };
+    let error = run_setup(args, &mut &b""[..], false).await.unwrap_err();
+    assert!(error.contains("first setup"), "{error}");
+}
+
+#[tokio::test]
+async fn initdb_password_never_on_command_line() {
+    let Some(bin) = test_pg_bin() else { return };
+    let (_folder, path) = settings_folder();
+    let parent = path.parent().unwrap().to_owned();
+    let password = random_password().unwrap();
+    let listing = |folder: &Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    // initdb refuses a folder that holds something: the password file goes all the same.
+    let refused = OwnPostgres {
+        bin: bin.clone(),
+        data: parent.join("busy"),
+        port: free_port(56200).unwrap(),
+    };
+    std::fs::create_dir(&refused.data).unwrap();
+    std::fs::write(refused.data.join("keep.txt"), "not PostgreSQL's").unwrap();
+    let error = refused.init(&password).unwrap_err();
+    assert!(error.contains("initdb"), "{error}");
+    assert!(!error.contains(&password));
+    assert_eq!(listing(&parent), vec!["busy".to_owned()]);
+    assert_eq!(listing(&refused.data), vec!["keep.txt".to_owned()]);
+
+    // Made: no password file is left, and no file of the cluster holds the password.
+    let cluster = OwnPostgres {
+        bin,
+        data: parent.join("db"),
+        port: refused.port,
+    };
+    let _stop = StopCluster(cluster.clone());
+    cluster.init(&password).unwrap();
+    assert_eq!(listing(&parent), vec!["busy".to_owned(), "db".to_owned()]);
+    let mut folders = vec![cluster.data.clone()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+            } else {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(
+                    !bytes
+                        .windows(password.len())
+                        .any(|w| w == password.as_bytes()),
+                    "{} holds the superuser password",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+    // A second init leaves a made cluster alone.
+    cluster.init("another-password").unwrap();
+
+    // The superuser signs in with that password, by SCRAM, on 127.0.0.1 only.
+    let running = cluster.start().unwrap();
+    let superuser = PgConnectOptions::new()
+        .host("127.0.0.1")
+        .port(cluster.port)
+        .username("postgres")
+        .password(&password)
+        .database("postgres");
+    let db = pool(&superuser).await;
+    let listen: String = sqlx::query_scalar("select current_setting('listen_addresses')")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(listen, "127.0.0.1");
+    db.close().await;
+    let wrong = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(superuser.password("not-the-password"))
+        .await;
+    assert!(wrong.is_err(), "a wrong password was let in");
+    running.stop().unwrap();
+}
+
+// On Windows the password file's folder must be private: one others can read is refused before
+// anything is written (ruling P5).
+#[cfg(windows)]
+#[test]
+fn initdb_refuses_a_folder_others_can_read() {
+    let Some(bin) = test_pg_bin() else { return };
+    let (_folder, path) = settings_folder();
+    let parent = path.parent().unwrap().to_owned();
+    let done = std::process::Command::new("icacls")
+        .arg(&parent)
+        .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "icacls failed: {done:?}");
+    let cluster = OwnPostgres {
+        bin,
+        data: parent.join("db"),
+        port: 1,
+    };
+    let error = cluster.init("made-up-superuser-pw").unwrap_err();
+    assert!(error.contains("can be read by"), "{error}");
+    let left: Vec<_> = std::fs::read_dir(&parent).unwrap().collect();
+    assert!(left.iter().all(|entry| {
+        let name = entry.as_ref().unwrap().file_name();
+        !name.to_string_lossy().starts_with(".initdb")
+    }));
+}
+
+#[test]
+fn random_password_is_32_alnum() {
+    let one = random_password().unwrap();
+    assert_eq!(one.chars().count(), 32);
+    assert!(
+        one.chars().all(|c| c.is_ascii_alphanumeric()),
+        "not letters and digits"
+    );
+    assert_ne!(one, random_password().unwrap());
 }
