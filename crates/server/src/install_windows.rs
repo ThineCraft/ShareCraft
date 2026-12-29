@@ -11,20 +11,53 @@
 //!   administrator's own account may also use `db` (ruling Q5: `initdb` and `pg_ctl` run by an
 //!   administrator use a restricted token in which Administrators is deny-only); `--final`
 //!   takes that away again, before the services start.
+//! - `register [--program <dir>] [--state <dir>]` registers the services (see [`services`]) for
+//!   the program folder (by default this program's) and the settings file in the state folder,
+//!   and the event source. `SHARECRAFT_PG_BIN` in the settings file means ShareCraft's own
+//!   PostgreSQL; `SHARECRAFT_SCANNER_PORT` must be there.
+//! - `start` starts them and waits up to 300 s for ShareCraft to run; `stop` stops them;
+//!   `unregister` stops and removes them, the event source and the firewall rules.
+//! - `firewall [--state <dir>]` sets the firewall rules the settings need (see [`firewall`]).
+//! - `open-address [--state <dir>]` prints the address to open in a browser.
 //!
 //! The permissions are worked out as text (SDDL) on every system, so they are tested on every
-//! system; setting and reading them is Windows only.
+//! system; setting and reading them is Windows only. The same holds for the services' command
+//! lines and the firewall rules.
 
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::time::Duration;
 
 use time::{Date, OffsetDateTime};
 
 #[cfg(windows)]
 mod acl;
+pub mod firewall;
+#[cfg(windows)]
+mod scm;
+pub mod services;
+
+pub use firewall::{firewall_rules, open_address};
+pub use services::{
+    ServicePlan, register, register_event_source, register_postgres, scanner_service,
+    server_service, start_all, stop_all, unregister_all,
+};
 
 /// How `install-windows` is used, shown with an error in its arguments.
-pub const USAGE: &str =
-    "usage: sharecraft-server install-windows prepare [--state <dir>] [--final]";
+pub const USAGE: &str = "usage: sharecraft-server install-windows prepare [--state <dir>] \
+     [--final] | register [--program <dir>] [--state <dir>] | start | stop | unregister \
+     | firewall [--state <dir>] | open-address [--state <dir>]";
+
+/// The error of every action off Windows.
+#[cfg(not(windows))]
+const NOT_WINDOWS: &str = "install-windows is for Windows";
+
+/// The settings file's name in the state folder.
+pub const SETTINGS_FILE: &str = "sharecraft.env";
+
+/// How long `start` waits for the services to run.
+#[cfg(windows)]
+const START_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The names of ShareCraft's Windows services, whose virtual accounts (`NT SERVICE\<name>`) the
 /// state folder is opened to.
@@ -162,17 +195,192 @@ pub fn default_state() -> PathBuf {
 /// # Errors
 /// An unknown action or argument (with [`USAGE`]), or the action's failure.
 pub fn run(args: &[String]) -> Result<(), String> {
-    match args.split_first() {
-        Some((action, rest)) if action == "prepare" => {
+    let Some((action, rest)) = args.split_first() else {
+        return Err(format!("install-windows needs an action; {USAGE}"));
+    };
+    match action.as_str() {
+        "prepare" => {
             let (state, installer_access) = parse_prepare(rest)?;
             prepare(&state, &Names::installed(), installer_access)
         }
-        Some((other, _)) => Err(format!(
+        "register" => system_action("register", parse_folders(rest, &["--program", "--state"])?),
+        "start" => system_action("start", parse_folders(rest, &[])?),
+        "stop" => system_action("stop", parse_folders(rest, &[])?),
+        "unregister" => system_action("unregister", parse_folders(rest, &[])?),
+        "firewall" => system_action("firewall", parse_folders(rest, &["--state"])?),
+        "open-address" => {
+            let state = parse_folders(rest, &["--state"])?.state_or_default()?;
+            println!("{}", open_address(&read_settings(&state)?));
+            Ok(())
+        }
+        other => Err(format!(
             "unknown install-windows action{}; {USAGE}",
             crate::cli::shown_argument(other)
         )),
-        None => Err(format!("install-windows needs an action; {USAGE}")),
     }
+}
+
+/// The folders an action is given: `--program <dir>` and `--state <dir>`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Folders {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    program: Option<PathBuf>,
+    state: Option<PathBuf>,
+}
+
+impl Folders {
+    /// The state folder, absolute: by default [`default_state`].
+    fn state_or_default(&self) -> Result<PathBuf, String> {
+        self.state.as_deref().map_or_else(
+            || Ok(default_state()),
+            |state| {
+                std::path::absolute(state)
+                    .map_err(|e| format!("cannot find folder {}: {e}", state.display()))
+            },
+        )
+    }
+
+    /// The program folder, absolute: by default this program's own.
+    #[cfg(windows)]
+    fn program_or_own(&self) -> Result<PathBuf, String> {
+        match self.program.as_deref() {
+            Some(program) => std::path::absolute(program)
+                .map_err(|e| format!("cannot find folder {}: {e}", program.display())),
+            None => own_program()?
+                .parent()
+                .map(Path::to_owned)
+                .ok_or_else(|| "cannot tell this program's folder".to_owned()),
+        }
+    }
+}
+
+/// The folder options `args`, of which only those in `allowed` may be given, each once.
+fn parse_folders(args: &[String], allowed: &[&str]) -> Result<Folders, String> {
+    let mut folders = Folders::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
+            "--program" if allowed.contains(&"--program") => &mut folders.program,
+            "--state" if allowed.contains(&"--state") => &mut folders.state,
+            other => {
+                return Err(format!(
+                    "unknown argument{}; {USAGE}",
+                    crate::cli::shown_argument(other)
+                ));
+            }
+        };
+        let folder = args
+            .next()
+            .filter(|folder| !folder.is_empty())
+            .ok_or_else(|| format!("{arg} needs a folder"))?;
+        if slot.replace(PathBuf::from(folder)).is_some() {
+            return Err(format!("{arg} is given twice"));
+        }
+    }
+    Ok(folders)
+}
+
+/// The settings in the settings file of the state folder `state`. Its values are never shown.
+///
+/// # Errors
+/// If the file cannot be read or has a malformed line (named by its number only).
+pub fn read_settings(state: &Path) -> Result<Vec<(String, String)>, String> {
+    let path = state.join(SETTINGS_FILE);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read settings file {}: {e}", path.display()))?;
+    crate::settings_file::parse_values(&path, &text).map_err(|e| e.to_string())
+}
+
+/// This program's own path.
+#[cfg(windows)]
+fn own_program() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))
+}
+
+/// Runs the action `action` (`register`, `start`, `stop`, `unregister` or `firewall`), logging
+/// its steps in the state folder.
+#[cfg(windows)]
+fn system_action(action: &'static str, folders: Folders) -> Result<(), String> {
+    use services::windows;
+    let state = folders.state_or_default()?;
+    let names = Names::installed();
+    let mut steps = Steps::new(action);
+    let done = match action {
+        "register" => folders
+            .program_or_own()
+            .and_then(|program| register_steps(&program, &state, &names, &mut steps)),
+        "start" => windows::is_installed(&names.postgres).and_then(|own_postgres| {
+            windows::start_all(
+                &names,
+                own_postgres,
+                &StatePart::Logs.folder(&state),
+                START_TIMEOUT,
+                &mut steps,
+            )
+        }),
+        "stop" => windows::stop_all(&names, &mut steps),
+        "unregister" => {
+            own_program().and_then(|exe| windows::unregister_all(&names, &exe, &mut steps))
+        }
+        "firewall" => own_program().and_then(|exe| {
+            read_settings(&state).and_then(|values| firewall::set_rules(&values, &exe, &mut steps))
+        }),
+        other => Err(format!("unknown install-windows action {other}")),
+    };
+    steps.finish(&state, done.as_ref().err());
+    done
+}
+
+/// The system actions off Windows: refused.
+#[cfg(not(windows))]
+fn system_action(_action: &'static str, _folders: Folders) -> Result<(), String> {
+    Err(NOT_WINDOWS.to_owned())
+}
+
+/// `register`: PostgreSQL's service when the settings name ShareCraft's own, the scanner's,
+/// the server's for the settings file in `state`, all running the programs in `program`, and
+/// the event source.
+#[cfg(windows)]
+fn register_steps(
+    program: &Path,
+    state: &Path,
+    names: &Names,
+    steps: &mut Steps,
+) -> Result<(), String> {
+    use crate::settings_file::value_of;
+    use crate::setup::{PG_BIN, PG_DATA, SCANNER_PORT};
+    use services::windows;
+    let settings = state.join(SETTINGS_FILE);
+    let values = read_settings(state)?;
+    let set = |name: &str| {
+        value_of(&values, name)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let port = set(SCANNER_PORT)
+        .ok_or_else(|| {
+            format!(
+                "{SCANNER_PORT} is not set in {}; run setup first",
+                settings.display()
+            )
+        })?
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port != 0)
+        .ok_or_else(|| format!("{SCANNER_PORT} in {} is not a port", settings.display()))?;
+    let pg_bin = set(PG_BIN);
+    if let Some(pg_bin) = pg_bin {
+        let db = set(PG_DATA).map_or_else(|| StatePart::Db.folder(state), PathBuf::from);
+        windows::register_postgres(names, Path::new(pg_bin), &db, steps)?;
+    }
+    windows::register(&scanner_service(names, program, port), false, steps)?;
+    steps.note(&format!("service {} listens on port {port}", names.scanner));
+    windows::register(
+        &server_service(names, program, &settings, pg_bin.is_some()),
+        true,
+        steps,
+    )?;
+    windows::register_event_source(&names.server, steps)
 }
 
 /// The state folder and whether the installing administrator keeps access to `db` (no
@@ -392,7 +600,7 @@ fn prepare_steps(
     _installer_access: bool,
     _steps: &mut Steps,
 ) -> Result<(), String> {
-    Err("install-windows is for Windows".to_owned())
+    Err(NOT_WINDOWS.to_owned())
 }
 
 /// Who `part`'s permissions let in, for the log.
@@ -547,6 +755,60 @@ mod tests {
         );
         assert!(error.contains(USAGE), "{error}");
         assert!(run(&[]).unwrap_err().contains(USAGE));
+    }
+
+    #[test]
+    fn install_windows_folder_arguments() {
+        assert_eq!(
+            parse_folders(
+                &args(&["--state", r"D:\S", "--program", r"D:\P"]),
+                &["--program", "--state"]
+            ),
+            Ok(Folders {
+                program: Some(PathBuf::from(r"D:\P")),
+                state: Some(PathBuf::from(r"D:\S")),
+            })
+        );
+        assert_eq!(parse_folders(&[], &[]), Ok(Folders::default()));
+        for (bad, allowed) in [
+            (&["--program", "x"][..], &["--state"][..]),
+            (&["--state", "x"], &[]),
+            (&["--state"], &["--state"]),
+            (&["--state", ""], &["--state"]),
+            (&["--state", "a", "--state", "b"], &["--state"]),
+            (&["--final"], &["--program", "--state"]),
+        ] {
+            assert!(parse_folders(&args(bad), allowed).is_err(), "{bad:?}");
+        }
+        for bad in [
+            &["register", "--final"][..],
+            &["start", "--state", "x"],
+            &["stop", "extra"],
+            &["unregister", "--program", "x"],
+            &["firewall", "--program", "x"],
+            &["open-address", "--program", "x"],
+        ] {
+            let error = run(&args(bad)).unwrap_err();
+            assert!(error.contains(USAGE), "{bad:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn install_windows_open_address_reads_the_settings_file() {
+        let state = tempfile::tempdir().unwrap();
+        let folder = state.path().to_str().unwrap();
+        let error = run(&args(&["open-address", "--state", folder])).unwrap_err();
+        assert!(error.contains("cannot read settings file"), "{error}");
+        std::fs::write(
+            state.path().join(SETTINGS_FILE),
+            "SHARECRAFT_ADDR=0.0.0.0:8787\r\nDATABASE_URL=postgres://u:p@h/d\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_settings(state.path()).map(|values| open_address(&values)),
+            Ok("http://127.0.0.1:8787".to_owned())
+        );
+        assert_eq!(run(&args(&["open-address", "--state", folder])), Ok(()));
     }
 
     #[test]

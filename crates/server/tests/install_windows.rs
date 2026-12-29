@@ -1,13 +1,22 @@
-//! `install-windows prepare` on a real folder: the permissions it sets. These change permissions,
-//! so they run only elevated with `SHARECRAFT_ADMIN_TESTS=1` (ruling S1), which GitHub's
-//! Windows job sets; anywhere else each prints a skip note and passes.
+//! `install-windows` on a real computer: the permissions `prepare` sets; the services, event
+//! source and firewall rules the other actions make, start and remove. These change the
+//! computer, so they run only elevated with `SHARECRAFT_ADMIN_TESTS=1` (ruling S1), which
+//! GitHub's Windows job sets; anywhere else each prints a skip note and passes. Every test
+//! removes what it made, also when it fails.
 
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::Path;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use server::install_windows::{Names, StatePart, dacl_entries, is_elevated, prepare};
+use server::install_windows::firewall::{HTTPS_RULE, remove_firewall, set_firewall};
+use server::install_windows::{
+    Names, StatePart, dacl_entries, is_elevated, prepare, register, register_event_source,
+    scanner_service, start_all, unregister_all,
+};
 
 /// Whether this test may change permissions; prints why not when it may not.
 fn admin(test: &str) -> bool {
@@ -238,4 +247,254 @@ fn prepare_twice_same() {
     let first = all_entries(&state);
     prepare(&state, &names, true).unwrap();
     assert_eq!(all_entries(&state), first);
+}
+
+/// Runs `program` with `args`: whether it succeeded, and what it printed.
+fn output(program: &str, args: &[&str]) -> (bool, String) {
+    let done = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        done.status.success(),
+        String::from_utf8_lossy(&done.stdout).into_owned(),
+    )
+}
+
+/// The folder holding the built `sharecraft-server.exe`, as the program folder.
+fn program_folder() -> PathBuf {
+    Path::new(env!("CARGO_BIN_EXE_sharecraft-server"))
+        .parent()
+        .unwrap()
+        .to_owned()
+}
+
+/// A port of 127.0.0.1 nothing listens on now.
+fn free_port() -> u16 {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Stops and removes the test's services and event source when dropped, also after a failure.
+struct Unregister(Names);
+
+impl Drop for Unregister {
+    fn drop(&mut self) {
+        if let Err(e) = unregister_all(&self.0) {
+            eprintln!("cleaning up: {e}");
+        }
+    }
+}
+
+/// The scanner's service, and a second scanner under the server's name standing in for the
+/// server, which would need a database: `start_all` runs them in its order without one.
+fn register_two_scanners(names: &Names, scanner_port: u16, server_port: u16) {
+    let program = program_folder();
+    register(&scanner_service(names, &program, scanner_port), false).unwrap();
+    let server = Names {
+        scanner: names.server.clone(),
+        ..names.clone()
+    };
+    register(&scanner_service(&server, &program, server_port), true).unwrap();
+}
+
+/// The first line of the answer to an ICAP `OPTIONS` on `port`.
+fn icap_options(port: u16) -> String {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let url = server::standin_scanner::scanner_url(port);
+    write!(
+        stream,
+        "OPTIONS {url} ICAP/1.0\r\nHost: 127.0.0.1\r\nEncapsulated: null-body=0\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    let mut byte = [0_u8];
+    while !answer.ends_with(b"\r\n") && stream.read(&mut byte).unwrap() == 1 {
+        answer.extend(byte);
+    }
+    String::from_utf8_lossy(&answer).trim().to_owned()
+}
+
+/// The event source key of `name`, for reg.exe.
+fn event_source(name: &str) -> String {
+    format!(r"HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\{name}")
+}
+
+/// Whether the service `name` is gone, waiting a little for Windows to let it go.
+fn service_gone(name: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if !output("sc.exe", &["query", name]).0 {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+#[test]
+fn services_start_and_go() {
+    if !admin("services_start_and_go") {
+        return;
+    }
+    let names = test_names();
+    let _cleanup = Unregister(names.clone());
+    let logs = tempfile::tempdir().unwrap();
+    let (scanner_port, server_port) = (free_port(), free_port());
+    register_two_scanners(&names, scanner_port, server_port);
+    register_event_source(&names.server).unwrap();
+
+    start_all(&names, false, logs.path(), Duration::from_secs(120)).unwrap();
+    for port in [scanner_port, server_port] {
+        let answer = icap_options(port);
+        assert!(answer.starts_with("ICAP/1.0 200"), "{port}: {answer}");
+    }
+    // Running again leaves them running.
+    start_all(&names, false, logs.path(), Duration::from_secs(120)).unwrap();
+
+    let (found, config) = output("sc.exe", &["qc", &names.scanner]);
+    assert!(found, "{config}");
+    assert!(
+        config.contains(&format!(r"NT SERVICE\{}", names.scanner)),
+        "{config}"
+    );
+    assert!(config.contains("AUTO_START"), "{config}");
+    let (_, flag) = output("sc.exe", &["qfailureflag", &names.scanner]);
+    assert!(flag.contains("TRUE"), "{flag}");
+    let (_, failure) = output("sc.exe", &["qfailure", &names.scanner]);
+    assert!(failure.contains("86400"), "{failure}");
+    assert!(failure.contains("60000"), "{failure}");
+    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{}", names.server);
+    let (_, preshutdown) = output("reg.exe", &["query", &key, "/v", "PreshutdownTimeout"]);
+    assert!(preshutdown.contains("0x7530"), "{preshutdown}");
+    let (registered, source) = output(
+        "reg.exe",
+        &[
+            "query",
+            &event_source(&names.server),
+            "/v",
+            "EventMessageFile",
+        ],
+    );
+    assert!(registered, "{source}");
+    assert!(source.contains("EventLogMessages.dll"), "{source}");
+
+    unregister_all(&names).unwrap();
+    assert!(service_gone(&names.scanner));
+    assert!(service_gone(&names.server));
+    assert!(!output("reg.exe", &["query", &event_source(&names.server)]).0);
+    // A second time finds nothing to do, and is no error.
+    unregister_all(&names).unwrap();
+}
+
+#[test]
+fn server_that_stops_is_named_with_its_log() {
+    if !admin("server_that_stops_is_named_with_its_log") {
+        return;
+    }
+    let names = test_names();
+    let _cleanup = Unregister(names.clone());
+    let logs = tempfile::tempdir().unwrap();
+    std::fs::write(logs.path().join("sharecraft-2026-12-29.log"), "x").unwrap();
+    // The stand-in server's port is taken, so it stops as soon as it starts.
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let taken = held.local_addr().unwrap().port();
+    register_two_scanners(&names, free_port(), taken);
+    let error = start_all(&names, false, logs.path(), Duration::from_secs(120)).unwrap_err();
+    assert!(error.contains(&names.server), "{error}");
+    assert!(error.contains("stopped instead of starting"), "{error}");
+    assert!(error.contains("sharecraft-2026-12-29.log"), "{error}");
+}
+
+/// Removes the test's firewall rules when dropped, also after a failure.
+struct RemoveRules(Vec<(String, PathBuf)>);
+
+impl Drop for RemoveRules {
+    fn drop(&mut self) {
+        for (name, program) in &self.0 {
+            let _ = output(
+                "netsh.exe",
+                &[
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={name}"),
+                    &format!("program={}", program.display()),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn firewall_rules_made_and_removed() {
+    if !admin("firewall_rules_made_and_removed") {
+        return;
+    }
+    let exe = PathBuf::from(env!("CARGO_BIN_EXE_sharecraft-server"));
+    let other = PathBuf::from(r"C:\Windows\System32\notepad.exe");
+    let _cleanup = RemoveRules(vec![
+        (HTTPS_RULE.to_owned(), exe.clone()),
+        (HTTPS_RULE.to_owned(), other.clone()),
+    ]);
+    let values = vec![("SHARECRAFT_TLS".to_owned(), "acme".to_owned())];
+    let show = || {
+        output(
+            "netsh.exe",
+            &[
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={HTTPS_RULE}"),
+                "verbose",
+            ],
+        )
+    };
+    // A rule of the same name for another program, which is never ShareCraft's to remove.
+    let (added, text) = output(
+        "netsh.exe",
+        &[
+            "advfirewall",
+            "firewall",
+            "add",
+            "rule",
+            &format!("name={HTTPS_RULE}"),
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            "localport=9",
+            &format!("program={}", other.display()),
+        ],
+    );
+    assert!(added, "{text}");
+
+    // Twice: the second replaces the first rather than adding another.
+    set_firewall(&values, &exe).unwrap();
+    set_firewall(&values, &exe).unwrap();
+    let (found, rules) = show();
+    assert!(found, "{rules}");
+    let ours = rules
+        .split("Rule Name:")
+        .filter(|rule| rule.contains(&exe.display().to_string()))
+        .count();
+    assert_eq!(ours, 1, "{rules}");
+    assert!(rules.contains("443,80"), "{rules}");
+
+    remove_firewall(&exe).unwrap();
+    let (found, rules) = show();
+    assert!(found, "{rules}");
+    assert!(!rules.contains(&exe.display().to_string()), "{rules}");
+    assert!(rules.contains("notepad.exe"), "{rules}");
+    // Nothing of ours left: no error either.
+    remove_firewall(&exe).unwrap();
 }

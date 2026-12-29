@@ -6,13 +6,17 @@ use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 
-use windows_service::service::{ServiceControl, ServiceState};
+use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceState};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use super::run::{cause, report};
 use super::{SERVICE_NAME, win32};
 use crate::standin_scanner::{SCANNER_SERVICE_NAME, parse_scanner_args, start_scanner};
+
+/// What the scanner's service accepts while it runs: it stops in a moment, so Shutdown will do.
+const ACCEPTS: ServiceControlAccept =
+    ServiceControlAccept::STOP.union(ServiceControlAccept::SHUTDOWN);
 
 /// The port, for the thread the service manager runs the service on.
 static PORT: OnceLock<u16> = OnceLock::new();
@@ -74,13 +78,13 @@ fn service_main(_arguments: Vec<OsString>) {
             return;
         }
     };
-    report(status, ServiceState::StartPending, 1, 0);
+    report(status, ServiceState::StartPending, 1, 0, ACCEPTS);
     let exit = match start_scanner(port) {
         Ok(mut scanner) => {
-            report(status, ServiceState::Running, 0, 0);
+            report(status, ServiceState::Running, 0, 0, ACCEPTS);
             // Ends on Stop or Shutdown, or if the handler, which holds the sender, is gone.
             let _ = stopped.recv();
-            report(status, ServiceState::StopPending, 1, 0);
+            report(status, ServiceState::StopPending, 1, 0, ACCEPTS);
             scanner.stop();
             0
         }
@@ -94,7 +98,7 @@ fn service_main(_arguments: Vec<OsString>) {
             1
         }
     };
-    report(status, ServiceState::Stopped, 0, exit);
+    report(status, ServiceState::Stopped, 0, exit, ACCEPTS);
 }
 
 #[cfg(test)]
