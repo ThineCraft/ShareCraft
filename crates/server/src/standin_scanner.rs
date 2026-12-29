@@ -54,7 +54,7 @@ pub fn first_free_scanner_port() -> Option<u16> {
 /// The port the options of `scanner` name: `[--port <port>]`, else 1344.
 ///
 /// # Errors
-/// An argument it does not know, or `--port` without a port number.
+/// An argument it does not know, or `--port` without a port number from 1 to 65535.
 pub fn parse_scanner_args(args: &[String]) -> Result<u16, String> {
     let mut port = DEFAULT_PORT;
     let mut args = args.iter();
@@ -68,7 +68,8 @@ pub fn parse_scanner_args(args: &[String]) -> Result<u16, String> {
         port = args
             .next()
             .and_then(|p| p.parse().ok())
-            .ok_or("--port needs a port number")?;
+            .filter(|&p| p != 0)
+            .ok_or("--port needs a port number from 1 to 65535")?;
     }
     Ok(port)
 }
@@ -142,9 +143,14 @@ mod tests {
     fn the_port_is_read_from_the_command_line() {
         assert_eq!(parse_scanner_args(&args(&[])), Ok(1344));
         assert_eq!(parse_scanner_args(&args(&["--port", "1350"])), Ok(1350));
-        for bad in [&["--port", "x"][..], &["--port"], &["--port", "70000"]] {
+        for bad in [
+            &["--port", "x"][..],
+            &["--port"],
+            &["--port", "70000"],
+            &["--port", "0"],
+        ] {
             let error = parse_scanner_args(&args(bad)).unwrap_err();
-            assert!(error.contains("--port needs a port number"), "{error}");
+            assert_eq!(error, "--port needs a port number from 1 to 65535");
         }
         let error = parse_scanner_args(&args(&["--slow"])).unwrap_err();
         assert!(error.contains("unknown argument"), "{error}");

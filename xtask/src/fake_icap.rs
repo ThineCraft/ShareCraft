@@ -18,6 +18,7 @@
 //!
 //! It uses the standard library only, so the server's tests can include this file as a module.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -116,8 +117,9 @@ struct Shared {
     behaviour: Mutex<Behaviour>,
     counters: Counters,
     stopping: AtomicBool,
-    /// Every connection accepted, to shut them down when stopping.
-    connections: Mutex<Vec<TcpStream>>,
+    /// A handle on every connection being served, to shut them down when stopping. A
+    /// connection's is dropped when its serving ends, so that the socket closes then.
+    connections: Mutex<HashMap<u64, TcpStream>>,
 }
 
 impl Shared {
@@ -153,7 +155,7 @@ impl FakeIcap {
             behaviour: Mutex::new(behaviour),
             counters: Counters::default(),
             stopping: AtomicBool::new(false),
-            connections: Mutex::new(Vec::new()),
+            connections: Mutex::new(HashMap::new()),
         });
         let accepting = Arc::clone(&shared);
         let acceptor = thread::spawn(move || accept(&listener, &accepting));
@@ -204,12 +206,12 @@ impl FakeIcap {
     /// Stops listening and shuts every connection down at once, as a server that stops does.
     pub fn stop(&mut self) {
         self.shared.stopping.store(true, Ordering::SeqCst);
-        for connection in self
+        for (_, connection) in self
             .shared
             .connections
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .drain(..)
+            .drain()
         {
             let _ = connection.shutdown(Shutdown::Both);
         }
@@ -227,18 +229,21 @@ impl Drop for FakeIcap {
 
 /// Accepts connections until stopping, each served on a thread of its own.
 fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
+    let mut next = 0u64;
     while !shared.stopping() {
         match listener.accept() {
             Ok((stream, _)) => {
                 if stream.set_nonblocking(false).is_err() {
                     continue;
                 }
+                next += 1;
+                let id = next;
                 if let Ok(copy) = stream.try_clone() {
                     shared
                         .connections
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .push(copy);
+                        .insert(id, copy);
                 }
                 let serving = Arc::clone(shared);
                 thread::spawn(move || {
@@ -247,6 +252,12 @@ fn accept(listener: &TcpListener, shared: &Arc<Shared>) {
                     {
                         serving.counters.malformed.fetch_add(1, Ordering::SeqCst);
                     }
+                    // The last handle on the socket: `serve` has dropped its own.
+                    serving
+                        .connections
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id);
                 });
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -634,8 +645,71 @@ pub fn run(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn server() -> FakeIcap {
+        FakeIcap::start(SocketAddr::from(([127, 0, 0, 1], 0)), Behaviour::default()).unwrap()
+    }
+
+    /// A connection that has sent `OPTIONS` with the extra `headers`.
+    fn asked(server: &FakeIcap, headers: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(server.addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let request = format!("OPTIONS {} ICAP/1.0\r\n{headers}\r\n", server.url());
+        stream.write_all(request.as_bytes()).unwrap();
+        stream
+    }
+
+    /// Whether the server comes to hold `count` connections within ten seconds.
+    fn holds(server: &FakeIcap, count: usize) -> bool {
+        (0..1000).any(|_| {
+            let held = server.shared.connections.lock().unwrap().len();
+            held == count || {
+                thread::sleep(Duration::from_millis(10));
+                false
+            }
+        })
+    }
+
+    #[test]
+    fn connection_close_ends_the_stream() {
+        let server = server();
+        let mut stream = asked(&server, "Connection: close\r\n");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        assert!(answer.starts_with(b"ICAP/1.0 200"), "{answer:?}");
+    }
+
+    #[test]
+    fn a_connection_that_ends_is_forgotten() {
+        let server = server();
+        // Closed by the server, then by the client.
+        let mut closed = asked(&server, "Connection: close\r\n");
+        closed.read_to_end(&mut Vec::new()).unwrap();
+        assert!(holds(&server, 0));
+        let mut left = asked(&server, "");
+        assert!(left.read(&mut [0; 16]).unwrap() > 0);
+        assert!(holds(&server, 1));
+        drop(left);
+        assert!(holds(&server, 0));
+    }
+
+    #[test]
+    fn stopping_closes_a_live_connection() {
+        let mut server = server();
+        let stream = asked(&server, "");
+        let mut reader = BufReader::new(stream);
+        while read_line(&mut reader)
+            .unwrap()
+            .is_some_and(|l| !l.is_empty())
+        {}
+        server.stop();
+        assert_eq!(reader.read(&mut [0; 16]).unwrap(), 0);
+    }
 
     #[test]
     fn detector_finds_the_string_across_pieces() {
