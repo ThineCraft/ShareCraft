@@ -17,7 +17,10 @@ use axum::extract::ConnectInfo;
 use axum::serve::Listener;
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::sync::watch;
 use tower_service::Service as _;
+
+use crate::SHUTDOWN_GRACE;
 
 /// How long a client has to send a whole request head, and how long a kept-alive connection may
 /// wait for its next request.
@@ -26,29 +29,51 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Serves `app` on `listener` with [`HEADER_READ_TIMEOUT`] until the future is dropped.
 ///
 /// # Errors
-/// None at present: accepting retries by itself. The result is kept so that a shutdown signal
-/// (installers plan task 10) can end serving the way `axum::serve` does.
+/// None at present: accepting retries by itself.
 pub async fn serve_bounded<L>(listener: L, app: Router) -> std::io::Result<()>
 where
     L: Listener<Addr = SocketAddr>,
 {
-    serve_with_limit(listener, app, HEADER_READ_TIMEOUT).await
+    serve_bounded_until(listener, app, std::future::pending()).await
 }
 
-/// [`serve_bounded`] with the header-read limit `limit` (shorter in tests).
-pub(crate) async fn serve_with_limit<L>(
-    mut listener: L,
+/// [`serve_bounded`] until `shutdown` resolves, as `axum::serve`'s graceful shutdown does: the
+/// listener is closed, idle connections are closed, and requests in progress are waited for, but
+/// no longer than [`SHUTDOWN_GRACE`]. Upgraded connections (WebSockets) are not waited for.
+///
+/// # Errors
+/// As [`serve_bounded`].
+pub async fn serve_bounded_until<L>(
+    listener: L,
     app: Router,
-    limit: Duration,
+    shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()>
 where
     L: Listener<Addr = SocketAddr>,
 {
+    serve_with_limit(listener, app, HEADER_READ_TIMEOUT, shutdown).await
+}
+
+/// [`serve_bounded_until`] with the header-read limit `limit` (shorter in tests).
+pub(crate) async fn serve_with_limit<L>(
+    mut listener: L,
+    app: Router,
+    limit: Duration,
+    shutdown: impl Future<Output = ()>,
+) -> std::io::Result<()>
+where
+    L: Listener<Addr = SocketAddr>,
+{
+    let mut shutdown = std::pin::pin!(shutdown);
+    // Sent to when serving ends; each connection holds a receiver until it is done.
+    let (closing, open) = watch::channel(());
     let mut http = hyper::server::conn::http1::Builder::new();
     http.timer(TokioTimer::new()).header_read_timeout(limit);
     loop {
-        // A shutdown signal would be selected here, beside the accept.
-        let (io, peer) = listener.accept().await;
+        let (io, peer) = tokio::select! {
+            () = &mut shutdown => break,
+            accepted = listener.accept() => accepted,
+        };
         let app = app.clone();
         let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
             request.extensions_mut().insert(ConnectInfo(peer));
@@ -58,11 +83,24 @@ where
         let connection = http
             .serve_connection(TokioIo::new(io), service)
             .with_upgrades();
+        let mut closing = open.clone();
         tokio::spawn(async move {
             // A connection that times out or breaks is simply closed.
+            let mut connection = std::pin::pin!(connection);
+            tokio::select! {
+                _ = connection.as_mut() => return,
+                _ = closing.changed() => {}
+            }
+            connection.as_mut().graceful_shutdown();
             let _ = connection.await;
         });
     }
+    drop(listener);
+    drop(open);
+    // With no connection open there is no receiver, and nothing to tell.
+    let _ = closing.send(());
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, closing.closed()).await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -127,7 +165,7 @@ pub(crate) mod tests {
     async fn a_stalled_request_head_is_cut_off() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let serving = tokio::spawn(serve_with_limit(tcp, app(), LIMIT));
+        let serving = tokio::spawn(serve_with_limit(tcp, app(), LIMIT, std::future::pending()));
         let mut stream = TcpStream::connect(addr).await.unwrap();
         half_request_is_cut_off(&mut stream).await;
         serving.abort();
@@ -137,7 +175,7 @@ pub(crate) mod tests {
     async fn an_idle_keep_alive_connection_is_closed_and_connect_info_is_set() {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let serving = tokio::spawn(serve_with_limit(tcp, app(), LIMIT));
+        let serving = tokio::spawn(serve_with_limit(tcp, app(), LIMIT, std::future::pending()));
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let me = stream.local_addr().unwrap().to_string();
         stream
@@ -167,7 +205,12 @@ pub(crate) mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let listener = crate::tls::TlsListener::new(tcp, config);
-        let serving = tokio::spawn(serve_with_limit(listener, app(), LIMIT));
+        let serving = tokio::spawn(serve_with_limit(
+            listener,
+            app(),
+            LIMIT,
+            std::future::pending(),
+        ));
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut stream = crate::tls::test_pki::client(Some(&pki.ca), &[crate::tls::HTTP_1_1])
             .connect(
@@ -178,5 +221,47 @@ pub(crate) mod tests {
             .unwrap();
         half_request_is_cut_off(&mut stream).await;
         serving.abort();
+    }
+
+    // A shutdown closes an idle kept-alive connection at once and lets a request in progress
+    // finish.
+    #[tokio::test]
+    async fn a_shutdown_waits_for_the_request_in_progress_only() {
+        let app = app().route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                "done"
+            }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn(serve_bounded_until(tcp, app, async {
+            let _ = stopped.await;
+        }));
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        assert!(idle.read(&mut buf).await.unwrap() > 0);
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        stop.send(()).unwrap();
+        // Well inside the header-read limit, which would close the idle one anyway.
+        closes_within(&mut idle, Duration::from_secs(3)).await;
+        let (seen, _) = closes_within(&mut slow, Duration::from_secs(3)).await;
+        assert!(String::from_utf8_lossy(&seen).ends_with("done"));
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(std::net::TcpListener::bind(addr).is_ok());
     }
 }

@@ -18,6 +18,9 @@
 //! renews its own certificate from Let's Encrypt (or the authority at `SHARECRAFT_ACME_DIRECTORY`)
 //! through the TLS-ALPN-01 challenge on that listener, keeping it in `<data>/tls`; see
 //! [`server::acme`].
+//!
+//! `sharecraft-server --settings <file> service` is what the Windows installer's service runs;
+//! see [`server::service_windows`].
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -26,9 +29,37 @@ use std::process::ExitCode;
 use server::{Config, cli, serve, settings_file, setup};
 use tokio::net::TcpListener;
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The service brings its own runtime, on the thread the service manager gives it, and loads
+    // its settings there, once its output goes to the log.
+    if let Ok((_, rest)) = settings_file::split_settings_arg(args.clone())
+        && rest.first().is_some_and(|command| command == "service")
+    {
+        return run_service();
+    }
+    command_line(args)
+}
+
+/// Runs `service`: see [`server::service_windows`].
+fn run_service() -> ExitCode {
+    #[cfg(windows)]
+    let done = server::service_windows::run_service();
+    #[cfg(not(windows))]
+    let done: Result<(), String> =
+        Err("the service command is for Windows; use systemd on Linux".to_owned());
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("sharecraft-server: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Every command but `service`.
+#[tokio::main]
+async fn command_line(args: Vec<String>) -> ExitCode {
     // `setup` reads and writes the settings file itself and loads nothing into the environment.
     let (settings, rest) = match settings_file::split_settings_arg(args.clone()) {
         Ok(split) => split,

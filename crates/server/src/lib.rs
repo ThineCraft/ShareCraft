@@ -1,5 +1,5 @@
-// Denied, not forbidden: only share_login's Windows sign-in module and disk's one free-space
-// call allow unsafe code.
+// Denied, not forbidden: only the few modules and calls that say so allow unsafe code (Windows
+// sign-in to a file server, free disk space, the settings file's access list, the service).
 #![deny(unsafe_code)]
 //! The ShareCraft session server: one room per open document, reached over WebSocket, and a
 //! JSON API for signing in.
@@ -63,6 +63,7 @@ mod scan;
 pub mod secret_provider;
 pub mod secret_store;
 pub mod secrets;
+pub mod service_windows;
 pub mod settings_file;
 pub mod setup;
 pub mod share;
@@ -92,6 +93,7 @@ mod ws;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -108,6 +110,7 @@ use collab_core::ids::{DocId, NodeId};
 use records::Db;
 use revisions::{BlobStore, RevisionStore};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
@@ -908,6 +911,10 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
     }
 }
 
+/// How long requests in progress have to finish once a shutdown is asked for; serving ends after
+/// this whether or not they have.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 /// Serves `config` on `listener` until the process ends: in development mode checks that the
 /// listener is on a loopback address, makes the server's state with [`prepare`], prints the
 /// address it listens on and its mode, then accepts connections.
@@ -921,6 +928,33 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
 /// HTTPS settings cannot be used (see [`serve_state`]), if [`prepare`] fails, or if accepting
 /// connections fails.
 pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()> {
+    serve_until(config, listener, std::future::pending()).await
+}
+
+/// [`serve`] until `shutdown` resolves: no more connections are then accepted, on the listener
+/// or the HTTPS redirect, requests in progress get [`SHUTDOWN_GRACE`] to finish, and the
+/// background workers stop as serving ends.
+///
+/// `shutdown` is watched once the server accepts connections; if it has resolved by then,
+/// serving ends at once.
+///
+/// # Errors
+/// As [`serve`].
+pub async fn serve_until(
+    config: Config,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    serve_announced(config, listener, || {}, shutdown).await
+}
+
+/// [`serve_until`], calling `ready` once the server is prepared and about to accept connections.
+pub(crate) async fn serve_announced(
+    config: Config,
+    listener: TcpListener,
+    ready: impl FnOnce(),
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     require_loopback(&config.deployment, addr)?;
     let https = own_https_checked(&config)?;
@@ -949,7 +983,8 @@ pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()>
             }
         }
     }
-    serve_with(state, listener, https).await
+    ready();
+    serve_with(state, listener, https, shutdown).await
 }
 
 /// The state of a server about to accept connections, storing documents in the library
@@ -1096,7 +1131,7 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
 /// fails.
 pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Result<()> {
     let https = own_https_checked(state.config())?;
-    serve_with(state, listener, https).await
+    serve_with(state, listener, https, std::future::pending()).await
 }
 
 /// ShareCraft's own HTTPS, ready to wrap the listener.
@@ -1205,13 +1240,14 @@ fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
     }))
 }
 
-/// Binds the redirect listener at `addr` and serves it until the returned guard is dropped; if
-/// the address cannot be bound, or would share the HTTPS listener's port at `https_addr`, says
-/// so and returns `None`.
+/// Binds the redirect listener at `addr` and serves it until `shutdown` resolves or the returned
+/// guard is dropped; if the address cannot be bound, or would share the HTTPS listener's port at
+/// `https_addr`, says so and returns `None`.
 async fn start_redirect(
     addr: SocketAddr,
     https_addr: SocketAddr,
     public: deployment::PublicUrl,
+    shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Option<lists::worker::AbortOnDrop> {
     let bound = if clashes(addr, https_addr) {
         // Windows lets a specific address bind a port a wildcard listener holds: never rely on
@@ -1227,7 +1263,7 @@ async fn start_redirect(
         Ok(listener) => {
             println!("Redirecting plain HTTP on {addr} to {public}");
             Some(lists::worker::AbortOnDrop::new(tokio::spawn(
-                redirect::serve_redirect(listener, public),
+                redirect::serve_redirect_until(listener, public, shutdown),
             )))
         }
         Err(e) => {
@@ -1246,11 +1282,17 @@ fn clashes(a: SocketAddr, b: SocketAddr) -> bool {
     a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
-/// [`serve_state`] once the HTTPS settings are checked.
+/// Resolves once `stop` holds `true`, or nothing can set it any more.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// [`serve_state`] once the HTTPS settings are checked, ending when `shutdown` resolves.
 async fn serve_with(
     state: AppState,
     listener: TcpListener,
     https: Option<OwnHttps>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     require_loopback(state.deployment(), listener.local_addr()?)?;
     let _sweeper = links::start_sweeper(state.clone());
@@ -1285,21 +1327,44 @@ async fn serve_with(
         )))
     });
     let app = router(state);
+    // One signal for both listeners.
+    let (stop, stopping) = watch::channel(false);
+    let _signal = lists::worker::AbortOnDrop::new(tokio::spawn(async move {
+        shutdown.await;
+        stop.send_replace(true);
+    }));
     let Some(https) = https else {
-        return axum::serve(
+        let serving = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .await;
+        .with_graceful_shutdown(stopped(stopping.clone()));
+        // axum waits for every request in progress, however long it takes: this is the limit.
+        return tokio::select! {
+            served = std::future::IntoFuture::into_future(serving) => served,
+            () = async {
+                stopped(stopping).await;
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            } => Ok(()),
+        };
     };
     let https_addr = listener.local_addr()?;
-    let _redirect = match https.redirect {
-        Some((addr, public)) => start_redirect(addr, https_addr, public).await,
+    let redirect = match https.redirect {
+        Some((addr, public)) => {
+            start_redirect(addr, https_addr, public, stopped(stopping.clone())).await
+        }
         None => None,
     };
     // Nothing stands in front: every request head is time-limited (see `http_server`).
     let listener = tls::TlsListener::new(listener, https.tls);
-    http_server::serve_bounded(listener, app).await
+    let served = http_server::serve_bounded_until(listener, app, stopped(stopping)).await;
+    // The redirect saw the same signal: once it has ended, its port is free too.
+    if let Some(mut redirect) = redirect
+        && served.is_ok()
+    {
+        let _ = redirect.join().await;
+    }
+    served
 }
 
 /// In development mode the server only ever listens on a loopback address. In production mode
@@ -1598,7 +1663,12 @@ mod tests {
             .unwrap();
         let wildcard = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), free.port());
         let public = deployment::PublicUrl::parse("https://share.example.com").unwrap();
-        assert!(start_redirect(free, wildcard, public).await.is_none());
+        let never = std::future::pending();
+        assert!(
+            start_redirect(free, wildcard, public, never)
+                .await
+                .is_none()
+        );
         // Nothing was bound: the port is still free.
         assert!(std::net::TcpListener::bind(free).is_ok());
     }

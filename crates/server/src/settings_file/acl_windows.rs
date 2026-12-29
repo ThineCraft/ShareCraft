@@ -10,6 +10,8 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
 
+// The account of the service the installer makes may read the file.
+use crate::service_windows::SERVICE_NAME;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, HANDLE, LocalFree,
 };
@@ -23,9 +25,6 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_READ_DATA, WRITE_DAC, WRITE_OWNER};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-/// The name of the Windows service the installer makes; its account may read the file.
-const SERVICE_NAME: &str = "ShareCraft";
 
 /// What an entry of a file's access list does, by its type.
 #[derive(Debug, PartialEq, Eq)]

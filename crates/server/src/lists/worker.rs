@@ -54,7 +54,8 @@ impl AbortOnDrop {
         Self(handle)
     }
 
-    async fn join(&mut self) -> Result<(), JoinError> {
+    /// Waits for the task to end.
+    pub(crate) async fn join(&mut self) -> Result<(), JoinError> {
         (&mut self.0).await
     }
 }

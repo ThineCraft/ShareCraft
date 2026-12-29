@@ -18,17 +18,34 @@ use crate::deployment::PublicUrl;
 ///
 /// [`HEADER_READ_TIMEOUT`]: crate::http_server::HEADER_READ_TIMEOUT
 pub async fn serve_redirect(listener: TcpListener, public: PublicUrl) {
-    serve_redirect_with_limit(listener, public, crate::http_server::HEADER_READ_TIMEOUT).await;
+    serve_redirect_until(listener, public, std::future::pending()).await;
 }
 
-/// [`serve_redirect`] with the header-read limit `limit` (shorter in tests).
-async fn serve_redirect_with_limit(listener: TcpListener, public: PublicUrl, limit: Duration) {
+/// [`serve_redirect`] until `shutdown` resolves (see
+/// [`serve_bounded_until`](crate::http_server::serve_bounded_until)).
+pub async fn serve_redirect_until(
+    listener: TcpListener,
+    public: PublicUrl,
+    shutdown: impl Future<Output = ()>,
+) {
+    let limit = crate::http_server::HEADER_READ_TIMEOUT;
+    serve_redirect_with_limit(listener, public, limit, shutdown).await;
+}
+
+/// [`serve_redirect_until`] with the header-read limit `limit` (shorter in tests).
+async fn serve_redirect_with_limit(
+    listener: TcpListener,
+    public: PublicUrl,
+    limit: Duration,
+    shutdown: impl Future<Output = ()>,
+) {
     let origin = public.origin().to_owned();
     let app = Router::new().fallback(move |method: Method, uri: Uri| {
         let answer = redirect_answer(&origin, &method, &uri);
         async move { answer }
     });
-    if let Err(e) = crate::http_server::serve_with_limit(listener, app, limit).await {
+    let served = crate::http_server::serve_with_limit(listener, app, limit, shutdown).await;
+    if let Err(e) = served {
         eprintln!("sharecraft-server: the HTTPS redirect stopped: {e}");
     }
 }
@@ -97,7 +114,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let public = PublicUrl::parse("https://share.example.com").unwrap();
-        let serving = tokio::spawn(serve_redirect_with_limit(listener, public, LIMIT));
+        let never = std::future::pending();
+        let serving = tokio::spawn(serve_redirect_with_limit(listener, public, LIMIT, never));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         half_request_is_cut_off(&mut stream).await;
         serving.abort();

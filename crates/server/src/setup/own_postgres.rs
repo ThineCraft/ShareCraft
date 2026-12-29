@@ -65,7 +65,11 @@ impl Drop for Running {
             && let Err(e) = cluster.stop()
         {
             // A drop cannot return an error: whoever ran this learns of the running server here.
-            eprintln!("sharecraft-server: {e}");
+            // Not every error names the cluster (`cannot run pg_ctl`), so this line does.
+            eprintln!(
+                "sharecraft-server: {e}; the PostgreSQL cluster in {} may still be running",
+                cluster.data.display()
+            );
         }
     }
 }
