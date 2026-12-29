@@ -167,8 +167,11 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
                     .to_owned(),
             );
         }
+        // What an error may show of the argument: never what follows `=`, which may be a
+        // password given by mistake (`--db-pw=…`).
+        let shown = option.split_once('=').map_or(option, |(name, _)| name);
         if seen.contains(&option) {
-            return Err(format!("{option} is given twice\n{SETUP_USAGE}"));
+            return Err(format!("{shown} is given twice\n{SETUP_USAGE}"));
         }
         seen.push(option);
         match option {
@@ -184,7 +187,13 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             | "--public-address" | "--https" | "--acme-email" | "--tls-cert" | "--tls-key"
             | "--proxies" | "--listen" | "--live-editors" | "--data" | "--admin-email"
             | "--admin-name" => {}
-            other => return Err(format!("unknown option {other:?}\n{SETUP_USAGE}")),
+            _ if option.contains('=') => {
+                return Err(format!(
+                    "unknown option {shown:?} (give an option and its value as two arguments, \
+                     and passwords only on standard input)\n{SETUP_USAGE}"
+                ));
+            }
+            _ => return Err(format!("unknown option {shown:?}\n{SETUP_USAGE}")),
         }
         let value = args
             .next()
@@ -578,11 +587,23 @@ async fn finish(
         .map_err(|e| format!("cannot create the administrator: {e}"))?;
     }
 
+    // Checked again just before writing: the folder may have changed during the database work.
+    check_folder(path)?;
     settings_file::write(path, &text).map_err(|e| e.to_string())?;
     if let Err(e) = settings_file::check_private(path) {
-        // Passwords must not stay where others can read them: a file made here goes again.
-        if old_text.is_none() {
-            let _ = std::fs::remove_file(path);
+        match old_text {
+            // Passwords must not stay where others can read them: a file made here goes again.
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+            // On a rerun the file as it was comes back, written the same way.
+            Some(old) => {
+                if let Err(restore) = settings_file::write(path, old) {
+                    return Err(format!(
+                        "{e}; and the previous settings could not be put back: {restore}"
+                    ));
+                }
+            }
         }
         return Err(e.to_string());
     }
@@ -999,5 +1020,75 @@ mod tests {
         };
         let error = run_setup(wanted, &mut &b""[..], false).await.unwrap_err();
         assert!(error.contains("--database is required"), "{error}");
+    }
+
+    fn facts(version_num: i32, tables: &[&str], can_create: bool) -> DatabaseFacts {
+        DatabaseFacts {
+            version_num,
+            tables: tables.iter().map(|t| (*t).to_owned()).collect(),
+            can_create,
+        }
+    }
+
+    #[test]
+    fn judge_versions_and_privileges() {
+        assert_eq!(
+            judge(&facts(140_005, &[], true)),
+            DatabaseCheck::TooOld(140_005)
+        );
+        assert_eq!(
+            refusal(&DatabaseCheck::TooOld(140_005), "db:5432/share").as_deref(),
+            Some(
+                "the database server of db:5432/share is PostgreSQL 14.5; ShareCraft needs \
+                 PostgreSQL 15 or later. Nothing was changed"
+            )
+        );
+        assert_eq!(
+            judge(&facts(149_999, &[], true)),
+            DatabaseCheck::TooOld(149_999)
+        );
+        assert_eq!(judge(&facts(150_000, &[], true)), DatabaseCheck::Empty);
+        assert_eq!(
+            judge(&facts(180_001, &["_sqlx_migrations", "users"], true)),
+            DatabaseCheck::ShareCraft
+        );
+        assert_eq!(
+            judge(&facts(180_001, &[], false)),
+            DatabaseCheck::CannotCreate
+        );
+        assert_eq!(
+            judge(&facts(180_001, &["_sqlx_migrations"], false)),
+            DatabaseCheck::CannotCreate
+        );
+        assert_eq!(
+            judge(&facts(180_001, &["invoices"], false)),
+            DatabaseCheck::NotEmpty(vec!["invoices".to_owned()])
+        );
+        assert!(
+            refusal(&DatabaseCheck::CannotCreate, "p")
+                .unwrap()
+                .contains("CREATE")
+        );
+        assert_eq!(refusal(&DatabaseCheck::Empty, "p"), None);
+        assert_eq!(refusal(&DatabaseCheck::ShareCraft, "p"), None);
+    }
+
+    #[test]
+    fn a_mistyped_password_option_never_shows_its_value() {
+        for bad in [
+            "--db-pw=s3cret-value",
+            "--db-pass=s3cret-value",
+            "--x=s3cret-value",
+        ] {
+            let error = parse_setup(&args(&[bad])).unwrap_err();
+            assert!(!error.contains("s3cret-value"), "{error}");
+            let name = bad.split_once('=').unwrap().0;
+            assert!(
+                error.contains(name) || error.contains("standard input"),
+                "{error}"
+            );
+        }
+        let error = parse_setup(&args(&["--x=s3cret-value", "--x=s3cret-value"])).unwrap_err();
+        assert!(!error.contains("s3cret-value"), "{error}");
     }
 }

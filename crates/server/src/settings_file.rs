@@ -43,6 +43,13 @@ pub enum SettingsFileError {
          break"
     )]
     BadValue(String),
+    /// The `sharecraft` group exists, but the file could not be given to `root:sharecraft`.
+    #[error(
+        "cannot give settings file {} to root:sharecraft, so the service could not read it: run \
+         setup as root",
+        .0.display()
+    )]
+    NotSharedWithService(PathBuf),
     /// The file, or its temporary copy, could not be written.
     #[error("cannot write settings file {}: {}", .0.display(), .1)]
     Unwritable(PathBuf, std::io::ErrorKind),
@@ -398,12 +405,13 @@ fn closes(text: &str, quote: char) -> bool {
 
 /// Writes `text` to the settings file `path` in one step: into a new file in the same folder
 /// (made if missing), which then replaces `path`, so a failed write leaves the old file whole.
-/// On Unix the file is `root:sharecraft` mode 0640 when the `sharecraft` group exists and this
-/// runs as root, else mode 0600 (ruling P5). On Windows it takes the folder's permissions, which
-/// the installer narrows; check them with [`check_private`].
+/// On Unix the file is `root:sharecraft` mode 0640 when the `sharecraft` group exists (and the
+/// write is refused unless this runs as root), else mode 0600 (ruling P5). On Windows it takes
+/// the folder's permissions, which the installer narrows; check them with [`check_private`].
 ///
 /// # Errors
-/// `Unwritable` when the folder, the new file or the replacement cannot be made.
+/// `Unwritable` when the folder, the new file or the replacement cannot be made;
+/// `NotSharedWithService` on Unix when the `sharecraft` group exists but this is not root.
 pub fn write(path: &Path, text: &str) -> Result<(), SettingsFileError> {
     use std::io::Write;
     let unwritable = |e: &std::io::Error| SettingsFileError::Unwritable(path.to_owned(), e.kind());
@@ -424,37 +432,57 @@ pub fn write(path: &Path, text: &str) -> Result<(), SettingsFileError> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temporary)?;
+        let mut file = options.open(&temporary).map_err(|e| unwritable(&e))?;
         #[cfg(unix)]
-        share_with_service(&file)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
+        share_with_service(path, &file)?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| unwritable(&e))?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        std::fs::rename(&temporary, path).map_err(|e| unwritable(&e))
     })();
     if let Err(e) = written {
         // The new file may hold part of the text: it goes. The old file was not touched.
         let _ = std::fs::remove_file(&temporary);
-        return Err(unwritable(&e));
+        return Err(e);
     }
     Ok(())
 }
 
-/// Gives the file to `root:sharecraft` with mode 0640 when the `sharecraft` group exists and
-/// this may do so (it runs as root); otherwise leaves it mode 0600, owned by whoever runs this.
+/// Gives the new settings file to `root:sharecraft` with mode 0640 when the `sharecraft` group
+/// exists; otherwise leaves it mode 0600, owned by whoever runs this.
+///
+/// # Errors
+/// `NotSharedWithService` when the group exists but the file cannot be given to it (this does
+/// not run as root): the service could not read it.
 #[cfg(unix)]
-fn share_with_service(file: &std::fs::File) -> std::io::Result<()> {
+fn share_with_service(path: &Path, file: &std::fs::File) -> Result<(), SettingsFileError> {
     use std::os::unix::fs::PermissionsExt;
     let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    let Some((_, gid)) = entries(&groups).find(|&(name, _)| name == "sharecraft") else {
-        return Ok(());
-    };
-    if std::os::unix::fs::fchown(file, Some(0), Some(gid)).is_ok() {
-        file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    let mode = service_mode(&groups, |gid| {
+        std::os::unix::fs::fchown(file, Some(0), Some(gid))
+    })
+    .map_err(|()| SettingsFileError::NotSharedWithService(path.to_owned()))?;
+    if let Some(mode) = mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|e| SettingsFileError::Unwritable(path.to_owned(), e.kind()))?;
     }
     Ok(())
 }
 
+/// The mode for the new settings file, given `/etc/group`'s text `groups` and a `chown` to
+/// root and a group: `None` (keep 0600) without a `sharecraft` group, 0640 once given to it,
+/// and an error when it exists but `chown` fails.
+#[cfg(any(unix, test))]
+fn service_mode(
+    groups: &str,
+    chown: impl FnOnce(u32) -> std::io::Result<()>,
+) -> Result<Option<u32>, ()> {
+    let Some((_, gid)) = entries(groups).find(|&(name, _)| name == "sharecraft") else {
+        return Ok(None);
+    };
+    chown(gid).map(|()| Some(0o640)).map_err(|_| ())
+}
 /// A reader that gives at most one line at a time, so that what has been read ends with the line
 /// being parsed.
 struct CountedLines<'a> {
@@ -644,6 +672,30 @@ mod tests {
             );
             assert!(!error.to_string().contains(bad));
         }
+    }
+
+    #[test]
+    fn service_group_is_given_the_file_or_the_write_is_refused() {
+        let with_group = "root:x:0:\nsharecraft:x:990:\n";
+        let mut asked = None;
+        let mode = service_mode(with_group, |gid| {
+            asked = Some(gid);
+            Ok(())
+        });
+        assert_eq!(mode, Ok(Some(0o640)));
+        assert_eq!(asked, Some(990));
+        // Not root: the group exists but the file cannot be given to it.
+        let refused = service_mode(with_group, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(refused, Err(()));
+        // No group: the file stays the runner's, mode 0600, and no chown is tried.
+        assert_eq!(
+            service_mode("root:x:0:\n", |_| panic!("no chown without the group")),
+            Ok(None)
+        );
+        let message = SettingsFileError::NotSharedWithService(PathBuf::from("/etc/s.env"));
+        assert!(message.to_string().contains("run setup as root"));
     }
 
     #[test]
