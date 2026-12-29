@@ -59,9 +59,6 @@ jobs:
       # A second server with TLS on, for the test that the connection can be encrypted.
       # sslmode=require does not check the certificate, which suits a self-signed one.
       TEST_TLS_DATABASE_URL: postgres://sharecraft:ci-only-throwaway@localhost:5433/sharecraft_test?sslmode=require
-      # PostgreSQL's programs on ubuntu-latest, for the tests of setup --database own, which make
-      # and start private clusters of their own in temporary folders.
-      TEST_PG_BIN: /usr/lib/postgresql/16/bin
       # The runner's disk filled up once HTTPS, ACME and the service were added: build the
       # tests without debug information and without incremental files, which are most of it.
       CARGO_INCREMENTAL: 0
@@ -73,6 +70,19 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /
+      # PostgreSQL's programs, for the tests of setup --database own, which make and start
+      # private clusters of their own in temporary folders. The version on the runner image
+      # changes over time, so take the newest one there and install it if there is none.
+      - name: PostgreSQL programs
+        run: |
+          bin=$(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$bin" ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q postgresql
+            sudo systemctl stop postgresql || true
+            bin=$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -n 1)
+          fi
+          "$bin/initdb" --version
+          echo "TEST_PG_BIN=$bin" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       # Started by hand rather than as a service container, so it can allow more connections:
       # the tests run in parallel processes and each opens its own pool.
