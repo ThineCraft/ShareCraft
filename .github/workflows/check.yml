@@ -100,6 +100,7 @@ jobs:
       # acme_pebble.rs); nothing is asked of Let's Encrypt itself. On the host network, so its
       # TLS-ALPN-01 check of sharecraft.test (127.0.0.1) reaches the test's listener at tlsPort.
       # The image is built FROM scratch: its test files are under /test and it has no shell.
+      # Pinned to release 2.10.3 by digest (the one `latest` pointed to on 2026-12-28).
       - name: Pebble
         run: |
           dir="$RUNNER_TEMP/pebble"
@@ -130,7 +131,8 @@ jobs:
             --add-host sharecraft.test:127.0.0.1 \
             -e PEBBLE_VA_NOSLEEP=1 -e PEBBLE_WFE_NONCEREJECT=0 \
             -v "$dir:/config:ro" \
-            ghcr.io/letsencrypt/pebble -config /config/pebble-config.json
+            "ghcr.io/letsencrypt/pebble:2.10.3@sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef" \
+            -config /config/pebble-config.json
           docker cp pebble:/test/certs/pebble.minica.pem "$dir/pebble.minica.pem"
           for i in $(seq 1 60); do
             if curl -fsS --cacert "$dir/pebble.minica.pem" https://localhost:14000/dir > /dev/null; then

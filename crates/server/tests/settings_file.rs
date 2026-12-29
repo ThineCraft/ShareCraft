@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use server::settings_file::{SettingsFileError, check_private, load};
+use server::settings_file::{SettingsFileError, check_private, load, other_reader};
 use tempfile::TempDir;
 
 /// A new file holding `text` that only its owner (and, on Windows, the system and
@@ -274,4 +274,64 @@ fn file_without_an_access_list_refused() {
 fn file_with_only_owner_system_admins_accepted() {
     let (_folder, path) = private_file("");
     check_private(&path).unwrap();
+}
+
+/// A new folder that only its owner (and, on Windows, the system and administrators) can open,
+/// with what it holds inheriting the same.
+fn private_folder() -> (TempDir, PathBuf) {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("tls");
+    std::fs::create_dir(&path).unwrap();
+    #[cfg(unix)]
+    set_mode(&path, 0o700);
+    #[cfg(windows)]
+    {
+        let user = format!("*{}:(OI)(CI)F", current_user_sid());
+        icacls(
+            &path,
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                &user,
+            ],
+        );
+    }
+    (parent, path)
+}
+
+#[test]
+fn private_folder_accepted() {
+    let (_parent, path) = private_folder();
+    assert_eq!(other_reader(&path).unwrap(), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn folder_others_can_open_refused() {
+    let (_parent, path) = private_folder();
+    set_mode(&path, 0o755);
+    let who = other_reader(&path).unwrap().unwrap();
+    assert!(who.contains("others"), "{who}");
+}
+
+#[cfg(windows)]
+#[test]
+fn folder_readable_by_everyone_refused() {
+    let (_parent, path) = private_folder();
+    icacls(&path, &["/grant", "*S-1-1-0:R"]);
+    assert_eq!(other_reader(&path).unwrap(), Some(account_name("S-1-1-0")));
+}
+
+// An entry only the folder's files inherit still lets Users read the files made there later.
+#[cfg(windows)]
+#[test]
+fn folder_whose_new_files_users_could_read_refused() {
+    let (_parent, path) = private_folder();
+    icacls(&path, &["/grant", "*S-1-5-32-545:(OI)(IO)R"]);
+    assert_eq!(
+        other_reader(&path).unwrap(),
+        Some(account_name("S-1-5-32-545"))
+    );
 }

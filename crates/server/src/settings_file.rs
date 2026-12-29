@@ -52,27 +52,37 @@ fn io_error(path: &Path, error: &std::io::Error) -> SettingsFileError {
 ///
 /// # Errors
 /// If the file is not there, its permissions cannot be read, or others own or can read it.
-#[cfg(unix)]
 pub fn check_private(path: &Path) -> Result<(), SettingsFileError> {
-    use std::os::unix::fs::MetadataExt;
-    let file = std::fs::metadata(path).map_err(|e| io_error(path, &e))?;
-    // The owner of `/proc/self` is the user this process runs as; if it cannot be read, only
-    // root's files pass.
-    let running = std::fs::metadata("/proc/self").ok().map(|own| own.uid());
-    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    match unix_reader(
-        (file.uid(), file.gid(), file.mode()),
-        running,
-        &users,
-        &groups,
-    ) {
+    match other_reader(path).map_err(|e| io_error(path, &e))? {
         None => Ok(()),
         Some(who) => Err(SettingsFileError::ReadableByOthers {
             path: path.to_owned(),
             who,
         }),
     }
+}
+
+/// Who else than the service, administrators and the user running this owns or can read the
+/// file or folder `path`, if anyone: on Unix by its owner, group and mode, on Windows by its
+/// owner and access list (for a folder, also the entries only what it holds inherits).
+///
+/// # Errors
+/// If `path` is not there or its permissions cannot be read.
+#[cfg(unix)]
+pub fn other_reader(path: &Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let file = std::fs::metadata(path)?;
+    // The owner of `/proc/self` is the user this process runs as; if it cannot be read, only
+    // root's files pass.
+    let running = std::fs::metadata("/proc/self").ok().map(|own| own.uid());
+    let users = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    Ok(unix_reader(
+        (file.uid(), file.gid(), file.mode()),
+        running,
+        &users,
+        &groups,
+    ))
 }
 
 /// Who else than root, the user `running` this and (for its group bits) the groups root and
@@ -117,21 +127,18 @@ fn entries(text: &str) -> impl Iterator<Item = (&str, u32)> {
     })
 }
 
-/// Checks that only the service and administrators (and the user running this) own and can read
-/// `path`: on Unix by its owner, group and mode, on Windows by its owner and access list.
+/// Who else than the service, administrators and the user running this owns or can read the
+/// file or folder `path`, if anyone: on Unix by its owner, group and mode, on Windows by its
+/// owner and access list (for a folder, also the entries only what it holds inherits).
 ///
 /// # Errors
-/// If the file is not there, its permissions cannot be read, or others own or can read it.
+/// If `path` is not there or its permissions cannot be read.
 #[cfg(windows)]
-pub fn check_private(path: &Path) -> Result<(), SettingsFileError> {
-    match acl_windows::other_reader(path).map_err(|e| io_error(path, &e))? {
-        None => Ok(()),
-        Some(who) => Err(SettingsFileError::ReadableByOthers {
-            path: path.to_owned(),
-            who,
-        }),
-    }
+pub fn other_reader(path: &Path) -> std::io::Result<Option<String>> {
+    let folder = std::fs::metadata(path)?.is_dir();
+    acl_windows::other_reader(path, folder)
 }
+
 /// Sets the variables of the settings file `path` that are not set already, after
 /// [`check_private`]. The format is that of `.env`; a byte-order mark and Windows line endings
 /// are accepted.

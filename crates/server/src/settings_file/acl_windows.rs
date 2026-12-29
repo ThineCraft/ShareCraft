@@ -84,11 +84,12 @@ impl Drop for Local {
 }
 
 /// Who else than SYSTEM, Administrators, ShareCraft's service and the user of this process owns
-/// or may read `path` (or change who may), if anyone does.
+/// or may read `path` (or change who may), if anyone does. For a `folder`, entries that only
+/// what it holds inherits count too: files made in it later would be readable by them.
 ///
 /// # Errors
 /// If the file's access list or this process's user cannot be read.
-pub(super) fn other_reader(path: &Path) -> io::Result<Option<String>> {
+pub(super) fn other_reader(path: &Path, folder: bool) -> io::Result<Option<String>> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     if name.iter().filter(|&&unit| unit == 0).count() > 1 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -140,8 +141,9 @@ pub(super) fn other_reader(path: &Path) -> io::Result<Option<String>> {
         let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
         // SAFETY: every entry starts with a header, and `GetAce` returned one of this list.
         let header = unsafe { (*entry).Header };
-        // An inherit-only entry is for what a folder holds, not for this file.
-        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+        // An inherit-only entry is for what a folder holds, not for this file; for a folder it
+        // is checked, so nothing made in it later is readable by others.
+        if !folder && u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
             continue;
         }
         match entry_kind(header.AceType) {

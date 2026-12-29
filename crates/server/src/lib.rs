@@ -922,7 +922,7 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
 pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     require_loopback(&config.deployment, addr)?;
-    let https = own_https(&config)?;
+    let https = own_https_checked(&config)?;
     let https_by = match config.tls {
         TlsSetting::Off => "",
         TlsSetting::Acme(_) => " (acme)",
@@ -1094,7 +1094,7 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
 /// development mode, the listener is not on a loopback address, or if accepting connections
 /// fails.
 pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Result<()> {
-    let https = own_https(state.config())?;
+    let https = own_https_checked(state.config())?;
     serve_with(state, listener, https).await
 }
 
@@ -1138,17 +1138,19 @@ fn https_status_of(
     status
 }
 
-/// The DNS name (or IP address) of the public host `host`, without its `:port`.
-fn certificate_host(host: &str) -> String {
-    if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest).to_owned();
+/// [`own_https`], and with `SHARECRAFT_TLS=acme` the check that no one else can read
+/// `<data>/tls` or the files in it (see [`acme::check_tls_dir`]): start-up stops if they can.
+fn own_https_checked(config: &Config) -> std::io::Result<Option<OwnHttps>> {
+    let https = own_https(config)?;
+    if https.as_ref().is_some_and(|https| https.acme.is_some()) {
+        acme::check_tls_dir(&config.data_dir).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot use SHARECRAFT_TLS=acme: {e}"),
+            )
+        })?;
     }
-    match host.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            name.to_owned()
-        }
-        _ => host.to_owned(),
-    }
+    Ok(https)
 }
 
 /// The HTTPS `config` asks for: `None` without `SHARECRAFT_TLS`. Never lets a listener serve
@@ -1177,7 +1179,10 @@ fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
         // the authority's challenge, and never plain HTTP.
         (TlsSetting::Acme(settings), Some(production)) => (
             production,
-            Some((settings.clone(), certificate_host(production.public.host()))),
+            Some((
+                settings.clone(),
+                acme::certificate_host(production.public.host()),
+            )),
         ),
         (TlsSetting::Files { cert, key }, Some(production)) => {
             resolver.cert.set(
@@ -1264,6 +1269,11 @@ async fn serve_with(
         // Set once: a second serve of the same state shows the first listener's certificate.
         let _ = state.shared.https_cert.set(https.resolver.cert.clone());
         let (settings, host) = https.acme.clone()?;
+        if let Some(production) = state.deployment().production() {
+            for warning in acme::start_warnings(production.public.host(), &settings.directory) {
+                eprintln!("sharecraft-server: {warning}");
+            }
+        }
         Some(lists::worker::AbortOnDrop::new(acme::spawn_acme(
             settings,
             host,
@@ -1453,16 +1463,47 @@ mod tests {
         serving.abort();
     }
 
-    #[test]
-    fn the_certificate_host_has_no_port() {
-        assert_eq!(certificate_host("share.example.com"), "share.example.com");
-        assert_eq!(
-            certificate_host("share.example.com:8443"),
-            "share.example.com"
+    // A key file in <data>/tls that others can read stops start-up before the database is
+    // touched, naming the file and never its contents.
+    #[tokio::test]
+    async fn acme_refuses_a_tls_folder_others_can_read() {
+        let data = tempfile::tempdir().unwrap();
+        let tls_dir = acme::tls_dir(data.path());
+        std::fs::create_dir_all(&tls_dir).unwrap();
+        let key = tls_dir.join("key.pem");
+        std::fs::write(&key, "secret-line").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let done = std::process::Command::new("icacls")
+                .arg(&key)
+                .args(["/grant", "*S-1-1-0:R"])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+        let mut config = own_https_config(
+            TlsSetting::Acme(config::AcmeSettings {
+                email: None,
+                directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+            }),
+            "https://share.example.com",
         );
-        assert_eq!(certificate_host("[2001:db8::1]:8443"), "2001:db8::1");
-        assert_eq!(certificate_host("[2001:db8::1]"), "2001:db8::1");
-        assert_eq!(certificate_host("192.0.2.1:8443"), "192.0.2.1");
+        config.data_dir = data.path().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(config, listener).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let message = err.to_string();
+        // The file, or the folder if a temporary folder lets others in already.
+        assert!(
+            message.contains(&tls_dir.display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains("secret-line"), "{message}");
     }
 
     // Off shows the mode only; files the mode and expiry; ACME also its attempts and error.

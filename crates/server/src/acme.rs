@@ -99,6 +99,47 @@ pub fn renew_at(expiry: OffsetDateTime) -> OffsetDateTime {
         .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// When a certificate valid from `not_before` to `not_after` is renewed: once less than
+/// [`RENEW_BEFORE`] or a third of its lifetime is left, whichever is shorter (so a short-lived
+/// certificate is not renewed the moment it arrives). One whose lifetime is not positive is due
+/// at once; [`run`] still waits at least [`RETRY_FIRST`] after a success.
+#[must_use]
+pub fn renewal_due(not_before: OffsetDateTime, not_after: OffsetDateTime) -> OffsetDateTime {
+    let lifetime = not_after - not_before;
+    if lifetime <= time::Duration::ZERO {
+        return not_after;
+    }
+    let before = time::Duration::try_from(RENEW_BEFORE)
+        .unwrap_or(time::Duration::MAX)
+        .min(lifetime / 3_i32);
+    not_after.checked_sub(before).unwrap_or(not_before)
+}
+
+/// The earliest a certificate valid from `not_before` to `not_after`, got at `now`, is renewed:
+/// half its lifetime later (or when it expires, if sooner), and at least [`RETRY_FIRST`] later
+/// whatever its dates say.
+fn renewal_floor(
+    now: OffsetDateTime,
+    not_before: OffsetDateTime,
+    not_after: OffsetDateTime,
+) -> OffsetDateTime {
+    let lifetime: time::Duration = not_after - not_before;
+    let half = (lifetime / 2_i32).min(not_after - now);
+    let least = time::Duration::try_from(RETRY_FIRST).unwrap_or(time::Duration::ZERO);
+    now.checked_add(half.max(least)).unwrap_or(not_after)
+}
+
+/// The `notBefore` and `notAfter` dates of `key`'s certificate.
+fn validity(key: &CertifiedKey) -> Option<(OffsetDateTime, OffsetDateTime)> {
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(key.end_entity_cert().ok()?.as_ref()).ok()?;
+    let validity = cert.validity();
+    Some((
+        validity.not_before.to_datetime(),
+        validity.not_after.to_datetime(),
+    ))
+}
+
 /// The wait after a failed attempt, given the wait after the one before (`None` after a
 /// success): [`RETRY_FIRST`], doubling, never above [`RETRY_MAX`].
 #[must_use]
@@ -109,14 +150,16 @@ pub fn next_retry(previous: Option<Duration>) -> Duration {
     }
 }
 
-/// How a log line reads: news, or a problem.
+/// How a log line reads: news, or a problem. Public for the integration tests only.
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
     Info,
     Problem,
 }
 
-/// Where the ACME task's log lines go.
+/// Where the ACME task's log lines go. Public for the integration tests only.
+#[doc(hidden)]
 pub type Log = Arc<dyn Fn(LogLevel, &str) + Send + Sync>;
 
 /// The server's log: news on standard output, problems on standard error.
@@ -153,7 +196,8 @@ pub fn spawn_acme(
     )
 }
 
-/// [`spawn_acme`], logging to `log`.
+/// [`spawn_acme`], logging to `log`. Public for the integration tests only, which read the log.
+#[doc(hidden)]
 pub fn spawn_acme_with_log(
     settings: AcmeSettings,
     host: String,
@@ -178,8 +222,12 @@ pub fn spawn_acme_with_log(
         account: None,
         log: Arc::clone(&log),
     };
-    tokio::spawn(run(client, resolver, status, log, authority, host))
+    let clock: Clock = Arc::new(OffsetDateTime::now_utc);
+    tokio::spawn(run(client, resolver, status, log, clock, authority, host))
 }
+
+/// The wall clock; tests give one that follows Tokio's paused time.
+type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 /// One attempt to get a certificate.
 trait Attempt {
@@ -188,21 +236,24 @@ trait Attempt {
 }
 
 /// The loop of [`spawn_acme`]: waits until the certificate in `resolver` is due for renewal (at
-/// once when there is none), asks for one with `attempt`, and after a failure waits
-/// [`next_retry`] before asking again.
+/// once when there is none; see [`renewal_due`], and never sooner than [`renewal_floor`] after a
+/// success), asks for one with `attempt`, and after a failure waits [`next_retry`] before asking
+/// again.
 async fn run<A: Attempt>(
     mut attempt: A,
     resolver: Arc<Resolver>,
     status: Arc<RwLock<HttpsStatus>>,
     log: Log,
+    clock: Clock,
     authority: String,
     host: String,
 ) {
     let mut backoff = None;
+    let mut floor: Option<OffsetDateTime> = None;
     loop {
-        let now = OffsetDateTime::now_utc();
-        if let Some(expiry) = resolver.cert.expiry() {
-            let due = renew_at(expiry);
+        let now = clock();
+        if let Some((not_before, not_after)) = resolver.cert.get().as_deref().and_then(validity) {
+            let due = renewal_due(not_before, not_after).max(floor.unwrap_or(not_before));
             if now < due {
                 let wait = Duration::try_from(due - now).unwrap_or(Duration::ZERO);
                 tokio::time::sleep(wait.min(RECHECK_EVERY)).await;
@@ -218,6 +269,10 @@ async fn run<A: Attempt>(
         resolver.challenge.clear();
         match outcome {
             Ok(key) => {
+                floor = Some(match validity(&key) {
+                    Some((not_before, not_after)) => renewal_floor(clock(), not_before, not_after),
+                    None => renewal_floor(clock(), now, now),
+                });
                 resolver.cert.set(key);
                 let expiry = resolver.cert.expiry();
                 {
@@ -280,6 +335,83 @@ fn describe_duration(wait: Duration) -> String {
             unit(m, "minute", "minutes")
         ),
     }
+}
+
+/// The DNS name (or IP address) of the public host `host` (`PublicUrl::host`), without its
+/// `:port`.
+#[must_use]
+pub fn certificate_host(host: &str) -> String {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_owned();
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name.to_owned()
+        }
+        _ => host.to_owned(),
+    }
+}
+
+/// What to warn about at start for the public host `host` (`PublicUrl::host`, with any
+/// `:port`) and the directory `directory`: a port other than 443, which the challenge is not
+/// checked on, and an IP address with Let's Encrypt.
+#[must_use]
+pub fn start_warnings(host: &str, directory: &str) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let name = certificate_host(host);
+    let port = match host.strip_prefix('[') {
+        Some(rest) => rest.split_once("]:").map(|(_, port)| port),
+        None => host.rsplit_once(':').map(|(_, port)| port),
+    };
+    if let Some(port) = port
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|&port| port != 443)
+    {
+        warnings.push(format!(
+            "HTTPS: Let's Encrypt checks port 443; SHARECRAFT_PUBLIC_URL uses port {port}, so \
+             port 443 must also reach this server"
+        ));
+    }
+    if name.parse::<IpAddr>().is_ok() && crate::config::is_lets_encrypt(directory) {
+        warnings.push(
+            "HTTPS: Let's Encrypt issues certificates for IP addresses only through its \
+             short-lived profile, which ShareCraft does not request; give SHARECRAFT_PUBLIC_URL \
+             a DNS name"
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
+/// Checks that `<data>/tls` (made if missing) and every file in it can be read by no one but
+/// the service account, administrators and the user running this: they hold the certificate's
+/// private key and the ACME account key. Messages name the folder or file and who else can
+/// read it, never the contents.
+///
+/// # Errors
+/// If others can read the folder or a file in it, or that cannot be found out.
+pub fn check_tls_dir(data_dir: &Path) -> Result<(), String> {
+    let dir = tls_dir(data_dir);
+    let unreadable = |path: &Path, e: std::io::Error| {
+        format!("cannot check who may read {}: {}", path.display(), e.kind())
+    };
+    private_dir(&dir).map_err(|e| unreadable(&dir, e))?;
+    let mut paths = vec![dir.clone()];
+    for entry in std::fs::read_dir(&dir).map_err(|e| unreadable(&dir, e))? {
+        paths.push(entry.map_err(|e| unreadable(&dir, e))?.path());
+    }
+    for path in paths {
+        if let Some(who) =
+            crate::settings_file::other_reader(&path).map_err(|e| unreadable(&path, e))?
+        {
+            return Err(format!(
+                "{} can be read by {who}: it holds the HTTPS private key and the ACME account \
+                 key, so only the service account and administrators may read it",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The host of the directory address `directory` (checked to be `https://<host>/...` by the
@@ -361,8 +493,13 @@ fn private_dir(dir: &Path) -> std::io::Result<()> {
 fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     private_dir(dir)?;
     let temporary = dir.join(format!("{name}.tmp"));
+    // A temporary file left by a crash would keep its old permissions: start afresh.
+    match std::fs::remove_file(&temporary) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -373,6 +510,20 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()?;
     drop(file);
     std::fs::rename(&temporary, dir.join(name))
+}
+
+/// Saves `account` (the JSON of a [`StoredAccount`]) as `account.json` in `dir`, after removing
+/// the cached certificate and key: they came from the old account's authority, and a cache is
+/// only trusted for the authority `account.json` names. Nothing is saved if they cannot be
+/// removed.
+fn save_new_account(dir: &Path, account: &[u8]) -> std::io::Result<()> {
+    for name in [CERT_FILE, KEY_FILE] {
+        match std::fs::remove_file(dir.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    write_private(dir, ACCOUNT_FILE, account)
 }
 
 /// An error and its causes, as one line.
@@ -467,7 +618,7 @@ impl Client {
                 };
                 let saved = serde_json::to_vec(&stored)
                     .map_err(std::io::Error::other)
-                    .and_then(|json| write_private(&self.dir, ACCOUNT_FILE, &json));
+                    .and_then(|json| save_new_account(&self.dir, &json));
                 if let Err(e) = saved {
                     (self.log)(
                         LogLevel::Problem,
@@ -699,8 +850,9 @@ mod tests {
     fn cache(dir: &Path, host: &str, directory: &str, life: Duration) {
         let key = rcgen::KeyPair::generate().unwrap();
         let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
-        params.not_before = OffsetDateTime::now_utc() - time::Duration::days(1);
+        // A 90-day certificate, as Let's Encrypt issues.
         params.not_after = OffsetDateTime::now_utc() + life;
+        params.not_before = params.not_after - time::Duration::days(90);
         let cert = params.self_signed(&key).unwrap();
         write_private(dir, CERT_FILE, cert.pem().as_bytes()).unwrap();
         write_private(dir, KEY_FILE, key.serialize_pem().as_bytes()).unwrap();
@@ -831,10 +983,10 @@ mod tests {
         assert!(load_cached(&tls_dir(data.path()), "share.example.com", "x", now).is_none());
     }
 
-    /// Fails `failures` times, then gives `certificate`, noting the time of each attempt.
+    /// Fails `failures` times, then gives what `issue` makes, noting the time of each attempt.
     struct Scripted {
         failures: usize,
-        certificate: Arc<CertifiedKey>,
+        issue: Box<dyn FnMut() -> Arc<CertifiedKey> + Send>,
         at: Arc<Mutex<Vec<tokio::time::Instant>>>,
     }
 
@@ -842,7 +994,7 @@ mod tests {
         async fn attempt(&mut self) -> Result<Arc<CertifiedKey>, String> {
             self.at.lock().unwrap().push(tokio::time::Instant::now());
             if self.failures == 0 {
-                return Ok(Arc::clone(&self.certificate));
+                return Ok((self.issue)());
             }
             self.failures -= 1;
             Err("connection refused".to_owned())
@@ -861,12 +1013,13 @@ mod tests {
         let task = tokio::spawn(run(
             Scripted {
                 failures: 3,
-                certificate,
+                issue: Box::new(move || Arc::clone(&certificate)),
                 at: Arc::clone(&at),
             },
             Arc::clone(&resolver),
             Arc::clone(&status),
             log,
+            paused_clock(),
             "acme.example".to_owned(),
             "share.example.com".to_owned(),
         ));
@@ -941,6 +1094,185 @@ mod tests {
         // DER OCTET STRING of 32 bytes.
         assert_eq!(&acme.value[..2], &[0x04, 32]);
         assert_eq!(&acme.value[2..], &digest);
+    }
+
+    /// A wall clock that moves with Tokio's (paused) time.
+    fn paused_clock() -> Clock {
+        let wall = OffsetDateTime::now_utc();
+        let start = tokio::time::Instant::now();
+        Arc::new(move || wall + (tokio::time::Instant::now() - start))
+    }
+
+    /// A self-signed certificate for share.example.com valid from `not_before` to `not_after`.
+    fn valid(not_before: OffsetDateTime, not_after: OffsetDateTime) -> Arc<CertifiedKey> {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["share.example.com".to_owned()]).unwrap();
+        params.not_before = not_before;
+        params.not_after = not_after;
+        let cert = params.self_signed(&key).unwrap();
+        tls::from_pem(
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
+            Path::new("cert.pem"),
+            Path::new("key.pem"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn renewal_is_due_a_third_of_the_lifetime_before_expiry_at_most_thirty_days() {
+        let start = day(2027, 1, 1);
+        // Let's Encrypt's 90 days: 30 days before.
+        assert_eq!(renewal_due(start, start + 90 * DAY), start + 60 * DAY);
+        // Six days: two days before.
+        assert_eq!(renewal_due(start, start + 6 * DAY), start + 4 * DAY);
+        // A year: still 30 days before.
+        assert_eq!(renewal_due(start, start + 365 * DAY), start + 335 * DAY);
+        // No lifetime: due at once (the floor after a success keeps it from looping).
+        assert_eq!(renewal_due(start, start), start);
+        assert_eq!(renewal_due(start + DAY, start), start);
+        assert_eq!(renewal_floor(start, start, start), start + 5 * MINUTE);
+        assert_eq!(
+            renewal_floor(start, start, start + 6 * DAY),
+            start + 3 * DAY
+        );
+    }
+
+    /// Runs `run` with a [`Scripted`] that issues what `issue` makes from the paused clock, for
+    /// `span` of Tokio time, and returns the times of the attempts from the start.
+    async fn attempts_over(
+        span: Duration,
+        mut issue: impl FnMut(OffsetDateTime) -> Arc<CertifiedKey> + Send + 'static,
+    ) -> Vec<Duration> {
+        let clock = paused_clock();
+        let at = Arc::new(Mutex::new(Vec::new()));
+        let (log, _lines) = collecting_log();
+        let now = Arc::clone(&clock);
+        let start = tokio::time::Instant::now();
+        let task = tokio::spawn(run(
+            Scripted {
+                failures: 0,
+                issue: Box::new(move || issue(now())),
+                at: Arc::clone(&at),
+            },
+            Arc::new(Resolver::new()),
+            Arc::new(RwLock::new(HttpsStatus::new("acme"))),
+            log,
+            clock,
+            "acme.example".to_owned(),
+            "share.example.com".to_owned(),
+        ));
+        tokio::time::sleep(span).await;
+        task.abort();
+        at.lock().unwrap().iter().map(|t| *t - start).collect()
+    }
+
+    // A six-day certificate is renewed two days before it expires: one order per four days, not
+    // one after another.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_lived_certificate_is_renewed_once_per_period() {
+        let at = attempts_over(13 * DAY, |now| valid(now, now + 6 * DAY)).await;
+        assert_eq!(at.len(), 4, "{at:?}");
+        for pair in at.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!(
+                gap.abs_diff(4 * DAY) <= Duration::from_secs(2),
+                "{gap:?} between orders"
+            );
+        }
+    }
+
+    // A certificate that is already expired when it arrives is not ordered again and again:
+    // at least five minutes pass between orders.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_expired_on_arrival_does_not_loop() {
+        let hour = 60 * MINUTE;
+        let at = attempts_over(hour, move |now| valid(now - DAY, now - hour)).await;
+        assert!(at.len() <= 13, "{} orders in an hour", at.len());
+        for pair in at.windows(2) {
+            assert!(pair[1] - pair[0] >= 5 * MINUTE, "{at:?}");
+        }
+    }
+
+    // Moving to another authority (staging to production) drops the old authority's cached
+    // certificate when the new account is saved, so a later start orders afresh even if the
+    // first order with the new authority failed.
+    #[test]
+    fn a_new_account_drops_the_old_authoritys_certificate() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        let staging = "https://acme-staging-v02.api.letsencrypt.org/directory";
+        let production = crate::config::LETS_ENCRYPT_DIRECTORY;
+        cache(&dir, "share.example.com", staging, 40 * DAY);
+        let now = OffsetDateTime::now_utc();
+        assert!(load_cached(&dir, "share.example.com", staging, now).is_some());
+        let account = serde_json::json!({ "directory": production, "credentials": {} });
+        save_new_account(&dir, account.to_string().as_bytes()).unwrap();
+        assert!(!dir.join(CERT_FILE).exists());
+        assert!(!dir.join(KEY_FILE).exists());
+        assert!(load_cached(&dir, "share.example.com", production, now).is_none());
+        assert!(load_cached(&dir, "share.example.com", staging, now).is_none());
+    }
+
+    #[test]
+    fn start_warnings_for_another_port_and_an_ip_address() {
+        let le = crate::config::LETS_ENCRYPT_DIRECTORY;
+        assert!(start_warnings("share.example.com", le).is_empty());
+        assert!(start_warnings("share.example.com:443", le).is_empty());
+        assert_eq!(
+            start_warnings("share.example.com:8443", le),
+            vec![
+                "HTTPS: Let's Encrypt checks port 443; SHARECRAFT_PUBLIC_URL uses port 8443, so \
+                 port 443 must also reach this server"
+                    .to_owned()
+            ]
+        );
+        let ip = start_warnings("192.0.2.1", le);
+        assert_eq!(ip.len(), 1);
+        assert!(ip[0].contains("IP addresses only through its short-lived profile"));
+        assert_eq!(start_warnings("[2001:db8::1]:8443", le).len(), 2);
+        // Another authority may issue for an IP address.
+        assert!(start_warnings("192.0.2.1", "https://localhost:14000/dir").is_empty());
+    }
+
+    #[test]
+    fn the_certificate_host_has_no_port() {
+        assert_eq!(certificate_host("share.example.com"), "share.example.com");
+        assert_eq!(
+            certificate_host("share.example.com:8443"),
+            "share.example.com"
+        );
+        assert_eq!(certificate_host("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(certificate_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(certificate_host("192.0.2.1:8443"), "192.0.2.1");
+    }
+
+    // A temporary file left by a crash is replaced, not reused with its old permissions.
+    #[test]
+    fn a_stale_temporary_file_is_replaced() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        private_dir(&dir).unwrap();
+        let stale = dir.join(format!("{KEY_FILE}.tmp"));
+        std::fs::write(&stale, b"old and longer").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_private(&dir, KEY_FILE, b"new").unwrap();
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), b"new");
+        assert!(!stale.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(dir.join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     // Saved files replace the old ones whole and leave no temporary file behind.

@@ -274,19 +274,29 @@ fn acme_ca_from(setting: &TlsSetting, value: Option<&str>) -> Result<Option<Path
     let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let host = acme
-        .directory
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split(['/', ':']).next())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if acme.directory == LETS_ENCRYPT_DIRECTORY
-        || host == "letsencrypt.org"
-        || host.ends_with(".letsencrypt.org")
-    {
+    if is_lets_encrypt(&acme.directory) {
         return Err(ConfigError::AcmeCaWithLetsEncrypt);
     }
     Ok(Some(PathBuf::from(value)))
+}
+
+/// The host of the ACME directory address `directory`, in lower case without a final dot:
+/// `None` unless it is an `https://` address with a host and no user name or password.
+fn directory_host(directory: &str) -> Option<String> {
+    let url = reqwest::Url::parse(directory).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the ACME directory `directory` is Let's Encrypt's (production or staging): its host
+/// is `letsencrypt.org` or under it. An address that cannot be read counts as Let's Encrypt's.
+#[must_use]
+pub fn is_lets_encrypt(directory: &str) -> bool {
+    directory_host(directory)
+        .is_none_or(|host| host == "letsencrypt.org" || host.ends_with(".letsencrypt.org"))
 }
 
 /// The HTTPS setting from the values of `SHARECRAFT_TLS` (`off` when unset or empty, `acme` or
@@ -314,10 +324,7 @@ pub fn tls_from(
         "off" => Ok(TlsSetting::Off),
         "acme" => {
             let directory = set(directory).unwrap_or(LETS_ENCRYPT_DIRECTORY);
-            let host = directory
-                .strip_prefix("https://")
-                .and_then(|rest| rest.split('/').next());
-            if host.is_none_or(str::is_empty) {
+            if directory_host(directory).is_none() {
                 return Err(ConfigError::BadAcmeDirectory);
             }
             Ok(TlsSetting::Acme(AcmeSettings {
@@ -1355,7 +1362,14 @@ mod tests {
 
     #[test]
     fn acme_directory_must_be_https() {
-        for bad in ["http://example.com/dir", "https://", "example.com/dir"] {
+        for bad in [
+            "http://example.com/dir",
+            "https://",
+            "example.com/dir",
+            "https://x@example.com/dir",
+            "https://x:y@example.com/dir",
+            "https://x@acme-v02.api.letsencrypt.org/directory",
+        ] {
             let error = tls_from(Some("acme"), None, Some(bad), None, None).unwrap_err();
             assert_eq!(error, ConfigError::BadAcmeDirectory, "{bad}");
             assert!(!error.to_string().contains("example.com/dir"));
@@ -1383,6 +1397,7 @@ mod tests {
             Some(LETS_ENCRYPT_DIRECTORY),
             Some("https://acme-staging-v02.api.letsencrypt.org/directory"),
             Some("https://ACME-V02.API.LETSENCRYPT.ORG:443/directory"),
+            Some("https://acme-v02.api.letsencrypt.org./directory"),
         ] {
             assert_eq!(
                 with(directory, Some("/tmp/pebble.pem")),
@@ -1395,6 +1410,14 @@ mod tests {
         assert_eq!(
             with(Some("https://localhost:14000/dir"), Some("/tmp/pebble.pem")),
             Ok(Some(PathBuf::from("/tmp/pebble.pem")))
+        );
+        // A user name in front of Let's Encrypt's host is no way round: the address is refused.
+        assert_eq!(
+            with(
+                Some("https://x@acme-v02.api.letsencrypt.org/directory"),
+                Some("/tmp/pebble.pem")
+            ),
+            Err(ConfigError::BadAcmeDirectory)
         );
         // Not read in another mode.
         let files = TlsValues {

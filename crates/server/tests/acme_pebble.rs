@@ -355,3 +355,77 @@ async fn failure_is_shown_and_retried() {
     let _ = tokio::time::timeout(Duration::from_secs(15), plain.read_to_end(&mut seen)).await;
     assert!(!seen.starts_with(b"HTTP/"));
 }
+
+/// A data folder only its owner (and, on Windows, the system and administrators) can open, with
+/// what it holds inheriting the same.
+fn private_data() -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(data.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let whoami = std::process::Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let line = String::from_utf8_lossy(&whoami.stdout);
+        let sid = line
+            .trim()
+            .rsplit(',')
+            .next()
+            .unwrap()
+            .trim_matches('"')
+            .to_owned();
+        icacls(
+            data.path(),
+            &[
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "*S-1-5-32-544:(OI)(CI)F",
+                &format!("*{sid}:(OI)(CI)F"),
+            ],
+        );
+    }
+    data
+}
+
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) {
+    let done = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "icacls failed: {done:?}");
+}
+
+// <data>/tls is made private and accepted; a file in it others can read is refused by name.
+#[test]
+fn tls_dir_others_can_read_is_refused() {
+    let data = private_data();
+    acme::check_tls_dir(data.path()).unwrap();
+    let dir = acme::tls_dir(data.path());
+    assert!(dir.is_dir());
+    let key = dir.join("key.pem");
+    std::fs::write(&key, "secret-line").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    acme::check_tls_dir(data.path()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(windows)]
+    icacls(&key, &["/grant", "*S-1-5-32-545:R"]);
+    let message = acme::check_tls_dir(data.path()).unwrap_err();
+    assert!(message.contains(&key.display().to_string()), "{message}");
+    assert!(!message.contains("secret-line"), "{message}");
+}
