@@ -48,7 +48,7 @@ fn entry_kind(ace_type: u8) -> EntryKind {
 /// The identifier of the account of the service `name` (`NT SERVICE\name`), known from the name
 /// alone, so the check works before the service is installed: `S-1-5-80-` and the SHA-1 of the
 /// upper-case name in UTF-16LE, as five numbers.
-fn service_sid(name: &str) -> io::Result<String> {
+pub(crate) fn service_sid(name: &str) -> io::Result<String> {
     let bytes: Vec<u8> = name
         .to_uppercase()
         .encode_utf16()
@@ -72,7 +72,7 @@ fn may_read(sid: &str, service: &str, user: &str) -> bool {
 }
 
 /// Memory Windows allocated, freed when dropped.
-struct Local(*mut c_void);
+pub(crate) struct Local(pub(crate) *mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -214,8 +214,16 @@ fn current_user() -> io::Result<User> {
     result
 }
 
+/// The identifier of the user this process runs as, as text.
+///
+/// # Errors
+/// If the process's token cannot be read.
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    sid_text(current_user()?.sid())
+}
+
 /// The identifier as text (`S-1-5-18`).
-fn sid_text(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = null_mut();
     // SAFETY: `sid` is a valid identifier and `text` is valid for a write.
     if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {

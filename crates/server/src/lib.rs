@@ -1,5 +1,6 @@
 // Denied, not forbidden: only the few modules and calls that say so allow unsafe code (Windows
-// sign-in to a file server, free disk space, the settings file's access list, the service).
+// sign-in to a file server, free disk space, the settings file's access list, the service, the
+// state folder's permissions).
 #![deny(unsafe_code)]
 //! The ShareCraft session server: one room per open document, reached over WebSocket, and a
 //! JSON API for signing in.
@@ -35,6 +36,7 @@ pub mod graph_signin;
 pub mod graph_source;
 pub mod http_server;
 pub mod icap;
+pub mod install_windows;
 pub mod libraries;
 pub mod library_events;
 pub mod limits;

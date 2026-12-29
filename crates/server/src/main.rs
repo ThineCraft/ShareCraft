@@ -25,12 +25,15 @@
 //! `sharecraft-server scanner [--port <port>]` runs the stand-in malware scanner, and
 //! `sharecraft-server scanner-service --port <port>` is its Windows service; see
 //! [`server::standin_scanner`].
+//!
+//! `sharecraft-server install-windows <action>` is the system work the Windows installer calls;
+//! it is left out of the usage line. See [`server::install_windows`].
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use server::{Config, cli, serve, settings_file, setup, standin_scanner};
+use server::{Config, cli, install_windows, serve, settings_file, setup, standin_scanner};
 use tokio::net::TcpListener;
 
 fn main() -> ExitCode {
@@ -45,6 +48,7 @@ fn main() -> ExitCode {
             "service" => return run_service(),
             "scanner" => return finished(standin_scanner::run_scanner(options)),
             "scanner-service" => return run_scanner_service(options),
+            "install-windows" => return finished(install_windows::run(options)),
             _ => {}
         }
     }

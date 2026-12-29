@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-mod acl_windows;
+pub(crate) mod acl_windows;
 
 /// Why a settings file was not used. No variant holds a line or a value of the file.
 #[derive(Debug, thiserror::Error)]

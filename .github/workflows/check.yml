@@ -2,7 +2,8 @@
 # long builds and the test suite do not have to run on a developer's machine.
 #
 # The parts of `cargo xtask check` run as separate jobs side by side: lints, the tests (split
-# into shards with cargo-nextest), the WebAssembly builds and the page scripts. The WebAssembly
+# into shards with cargo-nextest), the WebAssembly builds and the page scripts, and on a Windows
+# runner the Windows installer's actions and their admin tests. The WebAssembly
 # job also builds the pages' packages with `cargo xtask web`, which `cargo xtask check` does
 # not. The final `check` job passes only when every other job passed, so it can stand for the
 # whole check.
@@ -219,10 +220,42 @@ jobs:
       - name: Page script tests
         run: node --test web/*.test.mjs
 
+  # The Windows installer's system work (install-windows) and the stand-in scanner, on Windows.
+  # The admin tests change permissions: GitHub's runner is elevated, and SHARECRAFT_ADMIN_TESTS
+  # lets them run (ruling S1); nowhere else is it set.
+  windows:
+    name: Windows installer actions
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SHARECRAFT_ADMIN_TESTS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      # The admin tests would skip, and pass, if the runner were not elevated: stop instead.
+      - name: Elevated
+        shell: pwsh
+        run: |
+          $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-Error "the runner is not elevated: the admin tests would be skipped"
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+      - name: Unit tests
+        run: cargo test -p server --lib -- install_windows standin_scanner
+      - name: Admin tests
+        run: cargo test -p server --test install_windows -- --nocapture
+
   check:
     name: check
     if: always()
-    needs: [lint, test, wasm, pages]
+    needs: [lint, test, wasm, pages, windows]
     runs-on: ubuntu-latest
     steps:
       - name: Every part passed
@@ -232,3 +265,4 @@ jobs:
           test "${{ needs.test.result }}" = success
           test "${{ needs.wasm.result }}" = success
           test "${{ needs.pages.result }}" = success
+          test "${{ needs.windows.result }}" = success
