@@ -8,6 +8,11 @@
 //!
 //! With `--settings <file>`, as the installers start it, the settings are read from that file
 //! instead of `.env`; see [`server::settings_file`].
+//!
+//! With `SHARECRAFT_TLS=files` it serves HTTPS itself on `SHARECRAFT_ADDR` (`0.0.0.0:443` by
+//! default) with the certificate and key in `SHARECRAFT_TLS_CERT` and `SHARECRAFT_TLS_KEY`, and
+//! redirects plain HTTP on `SHARECRAFT_REDIRECT_ADDR` (`0.0.0.0:80` by default) to the public
+//! address; see [`server::tls`] and [`server::redirect`].
 
 use std::process::ExitCode;
 

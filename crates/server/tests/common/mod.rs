@@ -714,6 +714,27 @@ pub async fn spawn_server_config(edit: impl FnOnce(&mut Config)) -> TestServer {
     }
 }
 
+/// Starts a server like [`spawn_server_config`] on `listener`, which the caller bound first so
+/// that `edit` can use its address (a public address naming its port, for example).
+pub async fn spawn_server_on(
+    listener: tokio::net::TcpListener,
+    edit: impl FnOnce(&mut Config),
+) -> TestServer {
+    let data_dir = tempfile::tempdir().unwrap();
+    let db = TestDb::create().await;
+    let mut config = config_at(data_dir.path(), &db);
+    let addr = listener.local_addr().unwrap();
+    config.addr = addr;
+    edit(&mut config);
+    let state = server::prepare(config).await.unwrap();
+    tokio::spawn(fail_loudly(server::serve_state(state.clone(), listener)));
+    TestServer {
+        site: Site::ready(addr, db.db.clone(), state),
+        data_dir,
+        db,
+    }
+}
+
 /// Starts a server like [`spawn_server_config`] but without the background workers. Tests that
 /// need to own and drop one particular worker start it themselves.
 pub async fn spawn_server_config_without_workers(edit: impl FnOnce(&mut Config)) -> TestServer {
