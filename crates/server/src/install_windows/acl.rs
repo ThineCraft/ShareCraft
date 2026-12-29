@@ -10,12 +10,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
 
-use crate::settings_file::acl_windows::{Local, sid_text};
+use crate::settings_file::acl_windows::{Local, account_name, sid_text};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
@@ -23,6 +24,7 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `path` as a NUL-terminated UTF-16 name.
@@ -34,11 +36,8 @@ fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
     Ok(name)
 }
 
-/// Sets the access list of `path`, and its owner when `sddl` names one, to those of `sddl`. A
-/// protected access list (`D:P`) drops what `path` inherited; any other keeps inheriting from
-/// its folder. Windows passes the change on to what `path` holds.
-pub(super) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
-    let name = wide_path(path)?;
+/// The security descriptor `sddl` describes, as Windows reads it; freed when dropped.
+fn descriptor(sddl: &str) -> io::Result<Local> {
     let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: `text` is NUL-terminated and lives until the call returns; `descriptor` is valid
@@ -54,7 +53,65 @@ pub(super) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
     if made == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(Local(descriptor))
+}
+
+/// Makes the folder `path` (its parent must be there) with the owner and access list of `sddl`
+/// from the start, so it is never open to more. [`apply`] afterwards adds what it inherits.
+pub(super) fn create(path: &Path, sddl: &str) -> io::Result<()> {
+    let name = wide_path(path)?;
+    let descriptor = descriptor(sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `name` is NUL-terminated; `attributes` points to the live descriptor and both live
+    // until the call returns.
+    if unsafe { CreateDirectoryW(name.as_ptr(), &raw const attributes) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The owner of `path`: its identifier as text, and its account's name if Windows knows it.
+/// The caller has checked that `path` is not a link.
+pub(super) fn owner(path: &Path) -> io::Result<(String, Option<String>)> {
+    let name = wide_path(path)?;
+    let mut owner: PSID = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `name` is NUL-terminated and lives until the call returns; the out pointers are
+    // valid for writes, and those not asked for are null.
+    let code = unsafe {
+        GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &raw mut owner,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    // `owner` points into the descriptor, which lives until this function returns.
     let _descriptor = Local(descriptor);
+    if owner.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "no owner"));
+    }
+    Ok((sid_text(owner)?, account_name(owner)))
+}
+
+/// Sets the access list of `path`, and its owner when `sddl` names one, to those of `sddl`. A
+/// protected access list (`D:P`) drops what `path` inherited; any other keeps inheriting from
+/// its folder. Windows passes the change on to what `path` holds.
+pub(super) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
+    let name = wide_path(path)?;
+    let held = descriptor(sddl)?;
+    let descriptor = held.0;
     let (mut present, mut defaulted) = (0, 0);
     let mut dacl: *mut ACL = null_mut();
     // SAFETY: `descriptor` is the live descriptor made above; the out pointers are valid.
@@ -189,4 +246,27 @@ pub(super) fn is_elevated() -> bool {
     // SAFETY: `token` was opened above and is not used again.
     unsafe { CloseHandle(token) };
     done != 0 && elevation.TokenIsElevated != 0
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::install_windows::{StatePart, state_sddl};
+    use crate::settings_file::acl_windows::{current_user_sid, service_sid};
+
+    // Windows reads each part's permissions text; nothing is set.
+    #[test]
+    fn install_windows_sddl_is_accepted_by_windows() {
+        let server = service_sid("ShareCraft").unwrap();
+        let postgres = service_sid("ShareCraftPostgreSQL").unwrap();
+        let me = current_user_sid().unwrap();
+        for part in [StatePart::Root].into_iter().chain(StatePart::INSIDE) {
+            for installer in [None, Some(me.as_str())] {
+                let sddl = state_sddl(part, &server, &postgres, installer);
+                assert!(descriptor(&sddl).is_ok(), "{sddl}");
+            }
+        }
+        assert!(descriptor("D:(A;;XX;;;nonsense)").is_err());
+    }
 }

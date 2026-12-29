@@ -101,14 +101,51 @@ pub fn state_sddl(
              (A;;0x1200a9;;;{postgres})"
         ),
         StatePart::Db => {
-            let mut sddl = format!("D:(A;OICI;FA;;;{postgres})");
+            let mut sddl = format!("O:BAD:(A;OICI;FA;;;{postgres})");
             if let Some(installer) = installer {
                 sddl.push_str(&format!("(A;OICI;FA;;;{installer})"));
             }
             sddl
         }
-        StatePart::Data | StatePart::Logs => format!("D:(A;OICI;0x1301bf;;;{server})"),
+        StatePart::Data | StatePart::Logs => format!("O:BAD:(A;OICI;0x1301bf;;;{server})"),
     }
+}
+
+/// Administrators, SYSTEM and TrustedInstaller: the owners a folder of the state folder may
+/// already have besides the services' accounts.
+const TRUSTED_OWNERS: [&str; 3] = [
+    "S-1-5-32-544",
+    "S-1-5-18",
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+];
+
+/// Whether a state folder or part that is already there may be used with the owner `owner`
+/// (ruling S6): Administrators, SYSTEM, TrustedInstaller or one of the `services`' accounts. Any
+/// other owner (a user who made the folder before the install) could always change its
+/// permissions back, so the folder is refused.
+#[must_use]
+pub fn trusted_owner(owner: &str, services: &[&str]) -> bool {
+    TRUSTED_OWNERS.contains(&owner) || services.contains(&owner)
+}
+
+/// Whether `metadata` (from [`std::fs::symlink_metadata`]) is a reparse point: a junction, a
+/// symbolic link or a mount point, which would lead the permissions somewhere else.
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    metadata.file_attributes() & 0x400 != 0 || metadata.file_type().is_symlink()
+}
+
+/// Whether `metadata` (from [`std::fs::symlink_metadata`]) is a symbolic link.
+#[cfg(not(windows))]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    metadata.file_type().is_symlink()
+}
+
+/// Whether `path` is a real folder, not reached through a reparse point.
+fn plain_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_reparse_point(&meta))
 }
 
 /// The state folder the installer uses: `%ProgramData%\ShareCraft`.
@@ -223,7 +260,8 @@ impl Steps {
                 .push(format!("{}: failed: {message}", self.action));
         }
         let logs = StatePart::Logs.folder(state);
-        if !logs.is_dir() {
+        // A junction is not followed: the log goes only into a real logs folder.
+        if !plain_folder(state) || !plain_folder(&logs) {
             return;
         }
         let now = now();
@@ -254,9 +292,14 @@ impl Steps {
 /// [`state_sddl`]) for the services `names`, with the installing administrator (the user of this
 /// process) given full access to `db` when `installer_access`. Folders and files already there
 /// are kept, and their permissions set again: running it twice gives the same permissions.
+/// A folder still to be made is made with its permissions; every folder is owned by
+/// Administrators.
+///
+/// Before anything changes, a folder already there is refused if it is a junction or link, or
+/// is owned by anyone but Administrators, SYSTEM, TrustedInstaller or the services (ruling S6).
 ///
 /// # Errors
-/// If a folder cannot be made or its permissions set, or this is not Windows.
+/// If a folder is refused, cannot be made or its permissions set, or this is not Windows.
 pub fn prepare(state: &Path, names: &Names, installer_access: bool) -> Result<(), String> {
     let mut steps = Steps::new("prepare");
     let done = prepare_steps(state, names, installer_access, &mut steps);
@@ -277,21 +320,56 @@ fn prepare_steps(
     };
     let server = account(&names.server)?;
     let postgres = account(&names.postgres)?;
+    let scanner = account(&names.scanner)?;
     let installer = if installer_access {
         Some(current_user_sid().map_err(|e| format!("cannot tell who runs this: {e}"))?)
     } else {
         None
     };
-    for part in [StatePart::Root].into_iter().chain(StatePart::INSIDE) {
+    let parts = || [StatePart::Root].into_iter().chain(StatePart::INSIDE);
+    // Before anything changes: every folder already there must be a real folder (not a junction
+    // that would lead the permissions elsewhere) owned by no one but Windows, Administrators or
+    // the services (ruling S6).
+    let mut there = Vec::new();
+    for part in parts() {
         let folder = part.folder(state);
-        if folder.is_dir() {
+        let metadata = match std::fs::symlink_metadata(&folder) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read folder {}: {e}", folder.display())),
+        };
+        if is_reparse_point(&metadata) {
+            return Err(format!(
+                "refusing {}: it is a junction or link, not a folder",
+                folder.display()
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(format!("refusing {}: it is not a folder", folder.display()));
+        }
+        let (owner, owner_name) = acl::owner(&folder)
+            .map_err(|e| format!("cannot read the owner of folder {}: {e}", folder.display()))?;
+        if !trusted_owner(&owner, &[&server, &postgres, &scanner]) {
+            return Err(format!(
+                "refusing {}: it is owned by {}, not by Administrators, SYSTEM or ShareCraft's \
+                 services; remove it or give it to Administrators first",
+                folder.display(),
+                owner_name.unwrap_or(owner)
+            ));
+        }
+        there.push(part);
+    }
+    for part in parts() {
+        let folder = part.folder(state);
+        let sddl = state_sddl(part, &server, &postgres, installer.as_deref());
+        if there.contains(&part) {
             steps.note(&format!("folder {} is there already", folder.display()));
         } else {
-            std::fs::create_dir_all(&folder)
+            // Made with its permissions, never open to more for a moment.
+            acl::create(&folder, &sddl)
                 .map_err(|e| format!("cannot make folder {}: {e}", folder.display()))?;
             steps.note(&format!("made folder {}", folder.display()));
         }
-        let sddl = state_sddl(part, &server, &postgres, installer.as_deref());
         acl::apply(&folder, &sddl).map_err(|e| {
             format!(
                 "cannot set the permissions of folder {}: {e}",
@@ -390,18 +468,55 @@ mod tests {
             for part in [StatePart::Data, StatePart::Logs] {
                 assert_eq!(
                     state_sddl(part, SERVER, POSTGRES, installer),
-                    "D:(A;OICI;0x1301bf;;;S-1-5-80-1)"
+                    "O:BAD:(A;OICI;0x1301bf;;;S-1-5-80-1)"
                 );
             }
         }
+        // Ruling S6: every part is owned by Administrators too.
         assert_eq!(
             state_sddl(StatePart::Db, SERVER, POSTGRES, None),
-            "D:(A;OICI;FA;;;S-1-5-80-2)"
+            "O:BAD:(A;OICI;FA;;;S-1-5-80-2)"
         );
         assert_eq!(
             state_sddl(StatePart::Db, SERVER, POSTGRES, Some(ADMIN)),
-            "D:(A;OICI;FA;;;S-1-5-80-2)(A;OICI;FA;;;S-1-5-21-1-2-3-500)"
+            "O:BAD:(A;OICI;FA;;;S-1-5-80-2)(A;OICI;FA;;;S-1-5-21-1-2-3-500)"
         );
+    }
+
+    #[test]
+    fn install_windows_only_windows_administrators_and_the_services_may_own() {
+        let services = [SERVER, POSTGRES, "S-1-5-80-3"];
+        for owner in [
+            "S-1-5-32-544",
+            "S-1-5-18",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+            SERVER,
+            POSTGRES,
+            "S-1-5-80-3",
+        ] {
+            assert!(trusted_owner(owner, &services), "{owner}");
+        }
+        for owner in [
+            "S-1-5-32-545",
+            "S-1-1-0",
+            "S-1-5-11",
+            ADMIN,
+            "S-1-5-80-4",
+            "S-1-5-32-5440",
+            "",
+        ] {
+            assert!(!trusted_owner(owner, &services), "{owner}");
+        }
+    }
+
+    #[test]
+    fn install_windows_the_log_never_follows_a_link_or_a_missing_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(plain_folder(temp.path()));
+        assert!(!plain_folder(&temp.path().join("missing")));
+        let file = temp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!plain_folder(&file));
     }
 
     fn args(list: &[&str]) -> Vec<String> {

@@ -242,7 +242,7 @@ pub(crate) fn sid_text(sid: PSID) -> io::Result<String> {
 }
 
 /// The account's name (`BUILTIN\Users`), if Windows knows it.
-fn account_name(sid: PSID) -> Option<String> {
+pub(crate) fn account_name(sid: PSID) -> Option<String> {
     let mut name = [0_u16; 257];
     let mut domain = [0_u16; 257];
     let (mut name_length, mut domain_length) = (257_u32, 257_u32);

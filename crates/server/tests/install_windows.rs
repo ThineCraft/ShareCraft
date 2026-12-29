@@ -104,6 +104,82 @@ fn root_file_private() {
     let file = state.join("sharecraft.env");
     std::fs::write(&file, "SHARECRAFT_TEST=1\n").unwrap();
     server::settings_file::check_private(&file).unwrap();
+    // The installing administrator's own account has no entry on the state folder itself.
+    let me = current_user_sid();
+    let root = dacl_entries(&state).unwrap();
+    assert!(root.iter().all(|(sid, ..)| *sid != me), "{root:?}");
+}
+
+/// Runs `program` with `args` and checks it succeeded.
+fn run(program: &str, args: &[&str]) {
+    let done = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{program} {args:?}: {done:?}");
+}
+
+#[test]
+fn junction_at_db_refused() {
+    if !admin("junction_at_db_refused") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("ShareCraft");
+    std::fs::create_dir(&state).unwrap();
+    let target = temp.path().join("elsewhere");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("kept.txt"), "kept").unwrap();
+    let db = state.join("db");
+    run(
+        "cmd.exe",
+        &[
+            "/c",
+            "mklink",
+            "/J",
+            db.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+    );
+    let before = (
+        dacl_entries(&target).unwrap(),
+        dacl_entries(&target.join("kept.txt")).unwrap(),
+        dacl_entries(&state).unwrap(),
+    );
+    let error = prepare(&state, &test_names(), true).unwrap_err();
+    assert!(error.contains(&db.display().to_string()), "{error}");
+    assert!(error.contains("junction"), "{error}");
+    let after = (
+        dacl_entries(&target).unwrap(),
+        dacl_entries(&target.join("kept.txt")).unwrap(),
+        dacl_entries(&state).unwrap(),
+    );
+    assert_eq!(after, before);
+    assert!(!state.join("data").exists() && !state.join("logs").exists());
+    // The junction goes, not what it leads to.
+    std::fs::remove_dir(&db).unwrap();
+}
+
+#[test]
+fn db_owned_by_users_refused() {
+    if !admin("db_owned_by_users_refused") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("ShareCraft");
+    let db = state.join("db");
+    std::fs::create_dir_all(&db).unwrap();
+    run(
+        "icacls.exe",
+        &[db.to_str().unwrap(), "/setowner", "*S-1-5-32-545"],
+    );
+    let before = (dacl_entries(&db).unwrap(), dacl_entries(&state).unwrap());
+    let error = prepare(&state, &test_names(), true).unwrap_err();
+    assert!(error.contains(&db.display().to_string()), "{error}");
+    assert!(error.contains("Users"), "{error}");
+    let after = (dacl_entries(&db).unwrap(), dacl_entries(&state).unwrap());
+    assert_eq!(after, before);
+    assert!(!state.join("data").exists() && !state.join("logs").exists());
 }
 
 #[test]
