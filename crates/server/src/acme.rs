@@ -90,7 +90,8 @@ pub fn tls_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("tls")
 }
 
-/// When a certificate expiring at `expiry` is renewed: [`RENEW_BEFORE`] earlier.
+/// [`RENEW_BEFORE`] before `expiry`: when a certificate of 60 days or more that expires then is
+/// renewed. The renewal itself follows [`renewal_due`], which also handles shorter lifetimes.
 #[must_use]
 pub fn renew_at(expiry: OffsetDateTime) -> OffsetDateTime {
     time::Duration::try_from(RENEW_BEFORE)
@@ -100,9 +101,10 @@ pub fn renew_at(expiry: OffsetDateTime) -> OffsetDateTime {
 }
 
 /// When a certificate valid from `not_before` to `not_after` is renewed: once less than
-/// [`RENEW_BEFORE`] or a third of its lifetime is left, whichever is shorter (so a short-lived
-/// certificate is not renewed the moment it arrives). One whose lifetime is not positive is due
-/// at once; [`run`] still waits at least [`RETRY_FIRST`] after a success.
+/// [`RENEW_BEFORE`] or half its lifetime is left, whichever is shorter. So any certificate of
+/// 60 days or more (Let's Encrypt's 90, or 64) is renewed 30 days before it expires, and a
+/// short-lived one is not renewed the moment it arrives. One whose lifetime is not positive is
+/// due at once; [`run`] still waits at least [`RETRY_FIRST`] after a success.
 #[must_use]
 pub fn renewal_due(not_before: OffsetDateTime, not_after: OffsetDateTime) -> OffsetDateTime {
     let lifetime = not_after - not_before;
@@ -111,7 +113,7 @@ pub fn renewal_due(not_before: OffsetDateTime, not_after: OffsetDateTime) -> Off
     }
     let before = time::Duration::try_from(RENEW_BEFORE)
         .unwrap_or(time::Duration::MAX)
-        .min(lifetime / 3_i32);
+        .min(lifetime / 2_i32);
     not_after.checked_sub(before).unwrap_or(not_before)
 }
 
@@ -212,7 +214,7 @@ pub fn spawn_acme_with_log(
         resolver.cert.set(key);
         write_status(&status).expires = resolver.cert.expiry();
     }
-    let authority = directory_host(&settings.directory).to_owned();
+    let authority = directory_host(&settings.directory);
     let client = Client {
         settings,
         host: host.clone(),
@@ -252,8 +254,15 @@ async fn run<A: Attempt>(
     let mut floor: Option<OffsetDateTime> = None;
     loop {
         let now = clock();
+        // Never sooner than the floor after a success, even for a certificate whose dates
+        // cannot be read.
+        if let Some(floor) = floor.filter(|&floor| now < floor) {
+            let wait = Duration::try_from(floor - now).unwrap_or(Duration::ZERO);
+            tokio::time::sleep(wait.min(RECHECK_EVERY)).await;
+            continue;
+        }
         if let Some((not_before, not_after)) = resolver.cert.get().as_deref().and_then(validity) {
-            let due = renewal_due(not_before, not_after).max(floor.unwrap_or(not_before));
+            let due = renewal_due(not_before, not_after);
             if now < due {
                 let wait = Duration::try_from(due - now).unwrap_or(Duration::ZERO);
                 tokio::time::sleep(wait.min(RECHECK_EVERY)).await;
@@ -414,13 +423,10 @@ pub fn check_tls_dir(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The host of the directory address `directory` (checked to be `https://<host>/...` by the
-/// settings).
-fn directory_host(directory: &str) -> &str {
-    directory
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split('/').next())
-        .unwrap_or(directory)
+/// The host of the directory address `directory` for the log, as the settings read it (the
+/// whole address if it cannot be read, which the settings refuse).
+fn directory_host(directory: &str) -> String {
+    crate::config::directory_host(directory).unwrap_or_else(|| directory.to_owned())
 }
 
 /// What `account.json` holds.
@@ -526,6 +532,20 @@ fn save_new_account(dir: &Path, account: &[u8]) -> std::io::Result<()> {
     write_private(dir, ACCOUNT_FILE, account)
 }
 
+/// Saves the new account `stored` with [`save_new_account`], or says in words which file could
+/// not be changed (never what it holds).
+fn store_account(dir: &Path, stored: &StoredAccount) -> Result<(), String> {
+    let json = serde_json::to_vec(stored)
+        .map_err(|e| format!("cannot save the ACME account: {}", reason(&e)))?;
+    save_new_account(dir, &json).map_err(|e| {
+        format!(
+            "cannot save the ACME account in {}: {}",
+            dir.display(),
+            e.kind()
+        )
+    })
+}
+
 /// An error and its causes, as one line.
 fn reason(error: &(dyn StdError + 'static)) -> String {
     let mut line = error.to_string();
@@ -616,15 +636,9 @@ impl Client {
                     directory: directory.clone(),
                     credentials,
                 };
-                let saved = serde_json::to_vec(&stored)
-                    .map_err(std::io::Error::other)
-                    .and_then(|json| save_new_account(&self.dir, &json));
-                if let Err(e) = saved {
-                    (self.log)(
-                        LogLevel::Problem,
-                        &format!("HTTPS: cannot save {}: {}", path.display(), e.kind()),
-                    );
-                }
+                // Nothing is ordered on an account that is not saved: the new authority's
+                // certificate could otherwise be cached under the old authority's account.
+                store_account(&self.dir, &stored)?;
                 account
             }
         };
@@ -1121,12 +1135,18 @@ mod tests {
     }
 
     #[test]
-    fn renewal_is_due_a_third_of_the_lifetime_before_expiry_at_most_thirty_days() {
+    fn renewal_is_due_half_the_lifetime_before_expiry_at_most_thirty_days() {
         let start = day(2027, 1, 1);
         // Let's Encrypt's 90 days: 30 days before.
         assert_eq!(renewal_due(start, start + 90 * DAY), start + 60 * DAY);
-        // Six days: two days before.
-        assert_eq!(renewal_due(start, start + 6 * DAY), start + 4 * DAY);
+        // Let's Encrypt's 64 days: still 30 days before.
+        let end = start + 64 * DAY;
+        assert_eq!(renewal_due(start, end), end - 30 * DAY);
+        // 45 days: 22.5 days before.
+        let end = start + 45 * DAY;
+        assert_eq!(renewal_due(start, end), end - 22 * DAY - 12 * 60 * MINUTE);
+        // Six days: three days before.
+        assert_eq!(renewal_due(start, start + 6 * DAY), start + 3 * DAY);
         // A year: still 30 days before.
         assert_eq!(renewal_due(start, start + 365 * DAY), start + 335 * DAY);
         // No lifetime: due at once (the floor after a success keeps it from looping).
@@ -1168,19 +1188,67 @@ mod tests {
         at.lock().unwrap().iter().map(|t| *t - start).collect()
     }
 
-    // A six-day certificate is renewed two days before it expires: one order per four days, not
-    // one after another.
+    // A six-day certificate is renewed three days before it expires: one order per three days,
+    // not one after another.
     #[tokio::test(start_paused = true)]
     async fn a_short_lived_certificate_is_renewed_once_per_period() {
-        let at = attempts_over(13 * DAY, |now| valid(now, now + 6 * DAY)).await;
+        let at = attempts_over(10 * DAY, |now| valid(now, now + 6 * DAY)).await;
         assert_eq!(at.len(), 4, "{at:?}");
         for pair in at.windows(2) {
             let gap = pair[1] - pair[0];
             assert!(
-                gap.abs_diff(4 * DAY) <= Duration::from_secs(2),
+                gap.abs_diff(3 * DAY) <= Duration::from_secs(2),
                 "{gap:?} between orders"
             );
         }
+    }
+
+    // A 64-day certificate (Let's Encrypt's coming default) is renewed 30 days before it
+    // expires: 34 days after it is got.
+    #[tokio::test(start_paused = true)]
+    async fn a_64_day_certificate_is_renewed_30_days_before_expiry() {
+        let at = attempts_over(40 * DAY, |now| valid(now, now + 64 * DAY)).await;
+        assert_eq!(at.len(), 2, "{at:?}");
+        let gap = at[1] - at[0];
+        assert!(gap.abs_diff(34 * DAY) <= Duration::from_secs(2), "{gap:?}");
+    }
+
+    // A certificate whose dates cannot be read is not ordered again at once after a success:
+    // the floor after a success holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_with_unreadable_dates_does_not_loop() {
+        let at = attempts_over(60 * MINUTE, |_| {
+            let mut key = (*tls::test_pki::self_signed("share.example.com")).clone();
+            key.cert = vec![rustls::pki_types::CertificateDer::from(vec![0_u8; 4])];
+            Arc::new(key)
+        })
+        .await;
+        assert!(at.len() <= 13, "{} orders in an hour", at.len());
+        for pair in at.windows(2) {
+            assert!(pair[1] - pair[0] >= 5 * MINUTE, "{at:?}");
+        }
+    }
+
+    // When the new account cannot be saved, nothing is written and the attempt fails, so no
+    // certificate is ordered on it. (Here cert.pem is a folder, which cannot be removed as a
+    // file.)
+    #[test]
+    fn an_account_that_cannot_be_saved_stops_the_attempt() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        std::fs::create_dir_all(dir.join(CERT_FILE)).unwrap();
+        let stored = StoredAccount {
+            directory: "https://acme.example/dir".to_owned(),
+            credentials: serde_json::from_value(serde_json::json!({
+                "id": "https://acme.example/acct/1",
+                "key_pkcs8": "AA",
+                "directory": "https://acme.example/dir"
+            }))
+            .unwrap(),
+        };
+        let err = store_account(&dir, &stored).unwrap_err();
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(!dir.join(ACCOUNT_FILE).exists());
     }
 
     // A certificate that is already expired when it arrives is not ordered again and again:

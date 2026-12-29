@@ -282,7 +282,7 @@ fn acme_ca_from(setting: &TlsSetting, value: Option<&str>) -> Result<Option<Path
 
 /// The host of the ACME directory address `directory`, in lower case without a final dot:
 /// `None` unless it is an `https://` address with a host and no user name or password.
-fn directory_host(directory: &str) -> Option<String> {
+pub(crate) fn directory_host(directory: &str) -> Option<String> {
     let url = reqwest::Url::parse(directory).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;

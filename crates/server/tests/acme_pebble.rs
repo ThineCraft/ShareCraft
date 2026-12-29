@@ -328,7 +328,8 @@ async fn failure_is_shown_and_retried() {
         lines[0],
         (
             LogLevel::Info,
-            format!("HTTPS: asking {closed} for a certificate for {HOST}")
+            // The authority is named by its host, as the settings read it.
+            format!("HTTPS: asking {} for a certificate for {HOST}", closed.ip())
         )
     );
     assert_eq!(lines.len(), 2, "{lines:?}");
