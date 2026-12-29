@@ -1010,8 +1010,26 @@ async fn relay<C>(
         sign_in: s.visitor.sign_in,
         at: deadline(s.visitor.expires_at, OffsetDateTime::now_utc()),
     };
+    // A ping now and then, so that a quiet connection (one person reading, or a one-seat editor
+    // between saves) never looks idle to the HTTPS listener or a proxy in front.
+    let every = s
+        .state
+        .config()
+        .ws_ping_every
+        .max(Duration::from_millis(10));
+    let mut ping = tokio::time::interval_at(Instant::now() + every, every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                match tokio::time::timeout(s.limit, s.sink.send(Message::Ping(Default::default())))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Ended::Normally,
+                    Err(_) => return Ended::WriteTimedOut,
+                }
+            }
             out = out_rx.recv() => {
                 // `None`: the room dropped, replaced or removed this connection, after every
                 // frame it queued (such as `Removed`) has been written.

@@ -87,7 +87,7 @@ fn collecting_log() -> (Log, Lines) {
 /// dropped. Stops when the handle is aborted.
 fn serve(tcp: TcpListener, resolver: &Arc<Resolver>) -> JoinHandle<()> {
     let config = tls::server_config(Arc::clone(resolver)).unwrap();
-    let mut listener = TlsListener::new(tcp, config);
+    let mut listener = TlsListener::new(tcp, config, tls::Limits::SERVING);
     tokio::spawn(async move {
         loop {
             let _ = listener.accept().await;

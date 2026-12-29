@@ -25,6 +25,7 @@ use reqwest::StatusCode;
 use reqwest::header::{COOKIE, LOCATION, ORIGIN, SET_COOKIE, STRICT_TRANSPORT_SECURITY};
 use server::config::TlsSetting;
 use server::deployment::{Deployment, PublicUrl};
+use server::limits::Limits;
 use server::tls::HANDSHAKE_TIMEOUT;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -307,7 +308,11 @@ async fn redirect_get_and_head() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let public = PublicUrl::parse("https://share.example.com").unwrap();
-    let serving = tokio::spawn(server::redirect::serve_redirect(listener, public));
+    let serving = tokio::spawn(server::redirect::serve_redirect(
+        listener,
+        public,
+        Limits::SERVING,
+    ));
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
@@ -396,6 +401,269 @@ async fn redirect_on_the_https_port_is_skipped() {
         healthz(&pki, server.addr, Duration::from_secs(5)).await,
         StatusCode::OK
     );
+}
+
+/// Small limits, so the tests can reach them.
+const TEST_LIMITS: Limits = Limits {
+    handshakes: 256,
+    handshakes_per_ip: 2,
+    connections_per_ip: 3,
+    idle: Duration::from_secs(1),
+};
+
+/// A bare HTTPS listener on `127.0.0.1:0` with [`TEST_LIMITS`] and `pki`'s certificate, serving
+/// `GET /ping` (`pong`); its address and the serving task.
+async fn limited_https(pki: &Pki) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
+    let resolver = server::tls::Resolver::new();
+    resolver
+        .cert
+        .set(server::tls::load_files(&pki.cert, &pki.key).unwrap());
+    let config = server::tls::server_config(Arc::new(resolver)).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let listener = server::tls::TlsListener::new(tcp, config, TEST_LIMITS);
+    let app = axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" }));
+    (
+        addr,
+        tokio::spawn(server::http_server::serve_bounded(listener, app)),
+    )
+}
+
+/// `GET /ping` on the kept-alive connection `stream`: whether `pong` came back within 2 s.
+async fn ping<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(stream: &mut S) -> bool {
+    if stream
+        .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .is_err()
+    {
+        return false;
+    }
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 1024];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !seen.ends_with(b"pong") {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => seen.extend_from_slice(&buf[..n]),
+            _ => return false,
+        }
+    }
+    seen.starts_with(b"HTTP/1.1 200")
+}
+
+/// A plain TCP connection to `addr`, given a moment to be accepted.
+async fn stalled(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stream
+}
+
+#[tokio::test]
+async fn third_unfinished_handshake_from_one_address_is_closed() {
+    let pki = make_pki();
+    let (addr, serving) = limited_https(&pki).await;
+    let mut first = stalled(addr).await;
+    let _second = stalled(addr).await;
+    let mut third = stalled(addr).await;
+    let (_, closed) = read_until_closed(&mut third, Duration::from_secs(1)).await;
+    assert!(closed, "the third unfinished handshake was left open");
+    // The first two are still waiting for their handshakes.
+    let (_, closed) = read_until_closed(&mut first, Duration::from_millis(200)).await;
+    assert!(!closed, "a handshake within the limit was closed");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn other_address_still_served() {
+    let pki = make_pki();
+    let (addr, serving) = limited_https(&pki).await;
+    let _first = stalled(addr).await;
+    let _second = stalled(addr).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if socket.bind("127.0.0.2:0".parse().unwrap()).is_err() {
+        eprintln!("skipped: 127.0.0.2 cannot be bound on this machine");
+        serving.abort();
+        return;
+    }
+    let tcp = socket.connect(addr).await.unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(pki.ca_der.clone()).unwrap();
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut tls = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp),
+    )
+    .await
+    .expect("the handshake from 127.0.0.2 was held up")
+    .unwrap();
+    assert!(ping(&mut tls).await, "127.0.0.2 was not served");
+    serving.abort();
+}
+
+#[tokio::test]
+async fn fourth_connection_from_one_address_is_closed() {
+    let pki = make_pki();
+    let (addr, serving) = limited_https(&pki).await;
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        let mut tls = tls_connect(&pki, addr, &[b"http/1.1"]).await.unwrap();
+        assert!(ping(&mut tls).await);
+        open.push(tls);
+    }
+    let mut fourth = stalled(addr).await;
+    let (_, closed) = read_until_closed(&mut fourth, Duration::from_millis(500)).await;
+    assert!(closed, "a fourth connection from one address was left open");
+    // The three within the limit are still served.
+    for tls in &mut open {
+        assert!(ping(tls).await);
+    }
+    serving.abort();
+}
+
+#[tokio::test]
+async fn idle_connection_closed() {
+    let pki = make_pki();
+    let (addr, serving) = limited_https(&pki).await;
+    let mut tls = tls_connect(&pki, addr, &[b"http/1.1"]).await.unwrap();
+    let opened = Instant::now();
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(3), tls.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "a silent connection was left open: {read:?}"
+    );
+    assert!(opened.elapsed() >= Duration::from_millis(800));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn busy_connection_not_closed() {
+    let pki = make_pki();
+    let (addr, serving) = limited_https(&pki).await;
+    let mut tls = tls_connect(&pki, addr, &[b"http/1.1"]).await.unwrap();
+    for n in 0..6 {
+        assert!(ping(&mut tls).await, "request {n} failed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(ping(&mut tls).await);
+    serving.abort();
+}
+
+/// The redirect listener has the same limit on connections from one address, and closes a
+/// connection that stays quiet.
+#[tokio::test]
+async fn redirect_limits_connections_and_idle_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let public = PublicUrl::parse("https://share.example.com").unwrap();
+    let serving = tokio::spawn(server::redirect::serve_redirect(
+        listener,
+        public,
+        TEST_LIMITS,
+    ));
+    let mut open = Vec::new();
+    for _ in 0..3 {
+        open.push(stalled(addr).await);
+    }
+    let mut fourth = stalled(addr).await;
+    let (_, closed) = read_until_closed(&mut fourth, Duration::from_millis(500)).await;
+    assert!(closed, "a fourth connection from one address was left open");
+    for stream in &mut open {
+        let (_, closed) = read_until_closed(stream, Duration::from_secs(3)).await;
+        assert!(closed, "a quiet connection was left open");
+    }
+    // Their places are free again.
+    let mut again = TcpStream::connect(addr).await.unwrap();
+    again
+        .write_all(b"GET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let (seen, _) = read_until_closed(&mut again, Duration::from_secs(3)).await;
+    assert!(seen.starts_with(b"HTTP/1.1 308"), "{seen:?}");
+    serving.abort();
+}
+
+/// An editing WebSocket is pinged by the server, so a quiet one never looks idle.
+#[tokio::test]
+async fn server_pings_an_editing_socket() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let pki = make_pki();
+    let server = tls_server(&pki, |config, _| {
+        config.ws_ping_every = Duration::from_millis(300);
+    })
+    .await;
+    let client = https_client(&pki, server.addr);
+    let (response, id, email) = server
+        .sign_in_through(
+            "Pim",
+            false,
+            &client,
+            &format!("{}/api/session", public_of(server.addr)),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .filter_map(|v| v.split(';').next())
+        .find(|pair| pair.starts_with("__Host-sharecraft_session="))
+        .expect("no session cookie")
+        .to_owned();
+    let user = TestUser {
+        id,
+        email,
+        cookie: cookie.clone(),
+    };
+    let doc = DocId(Uuid::new_v4());
+    server.give_access(doc, &user).await;
+    let tls = tls_connect(&pki, server.addr, &[b"http/1.1"])
+        .await
+        .unwrap();
+    let url = format!("wss://localhost:{}/ws/docs/{}", server.addr.port(), doc.0);
+    let mut request = url.into_client_request().unwrap();
+    request.headers_mut().insert(
+        ORIGIN,
+        HeaderValue::from_str(&public_of(server.addr)).unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert(COOKIE, HeaderValue::from_str(&cookie).unwrap());
+    let (mut socket, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio_tungstenite::client_async(request, tls),
+    )
+    .await
+    .expect("the upgrade timed out")
+    .unwrap();
+    let join = serde_json::to_string(&protocol::ClientMsg::<collab_text::TextOp>::Join {
+        client: collab_core::ids::ClientId(Uuid::new_v4()),
+        resume: None,
+    })
+    .unwrap();
+    socket.send(Message::text(join)).await.unwrap();
+    let pinged = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(frame) = socket.next().await {
+            if matches!(frame, Ok(Message::Ping(_))) {
+                return true;
+            }
+            if frame.is_err() {
+                return false;
+            }
+        }
+        false
+    })
+    .await;
+    assert_eq!(pinged, Ok(true), "no ping from the server");
 }
 
 #[tokio::test]

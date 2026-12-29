@@ -204,7 +204,7 @@ pub(crate) mod tests {
         let config = crate::tls::server_config(std::sync::Arc::new(resolver)).unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let listener = crate::tls::TlsListener::new(tcp, config);
+        let listener = crate::tls::TlsListener::new(tcp, config, crate::limits::Limits::SERVING);
         let serving = tokio::spawn(serve_with_limit(
             listener,
             app(),

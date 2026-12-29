@@ -89,6 +89,9 @@ pub struct Config {
     /// client that stopped reading would otherwise keep its connection task, and its place in
     /// the room, forever.
     pub write_timeout: Duration,
+    /// How often the server pings an editing WebSocket, so that a quiet one is never closed as
+    /// idle by the HTTPS listener (see [`crate::limits::Limits::idle`]) or a proxy in front.
+    pub ws_ping_every: Duration,
     /// Editors whose documents use the live room. Empty by default, so the room is opt-in.
     pub live_editors: Vec<Editor>,
     /// How often a live client sends a heartbeat. Its place expires after three periods.
@@ -800,6 +803,7 @@ impl Config {
             checkpoint_max: Duration::from_secs(30),
             room_grace: Duration::from_secs(60),
             write_timeout: Duration::from_secs(10),
+            ws_ping_every: Duration::from_secs(30),
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
             library_keepalive: Duration::from_secs(25),

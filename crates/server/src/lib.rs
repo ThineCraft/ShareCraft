@@ -37,6 +37,7 @@ pub mod http_server;
 pub mod icap;
 pub mod libraries;
 pub mod library_events;
+pub mod limits;
 mod links;
 pub mod lists;
 mod live_cancel;
@@ -1264,7 +1265,7 @@ async fn start_redirect(
         Ok(listener) => {
             println!("Redirecting plain HTTP on {addr} to {public}");
             Some(lists::worker::AbortOnDrop::new(tokio::spawn(
-                redirect::serve_redirect_until(listener, public, shutdown),
+                redirect::serve_redirect_until(listener, public, limits::Limits::SERVING, shutdown),
             )))
         }
         Err(e) => {
@@ -1359,7 +1360,7 @@ async fn serve_with(
         None => None,
     };
     // Nothing stands in front: every request head is time-limited (see `http_server`).
-    let listener = tls::TlsListener::new(listener, https.tls);
+    let listener = tls::TlsListener::new(listener, https.tls, limits::Limits::SERVING);
     let served = http_server::serve_bounded_until(listener, app, stopped(stopping)).await;
     // The redirect saw the same signal: once it has ended, its port is free too.
     if let Some(mut redirect) = redirect
@@ -1425,7 +1426,7 @@ mod tests {
             "/peer",
             get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
         );
-        let listener = tls::TlsListener::new(tcp, https.tls);
+        let listener = tls::TlsListener::new(tcp, https.tls, limits::Limits::SERVING);
         let serving = tokio::spawn(http_server::serve_bounded(listener, app));
 
         // In clear, nothing is answered.
@@ -1507,7 +1508,7 @@ mod tests {
 
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let listener = tls::TlsListener::new(tcp, https.tls);
+        let listener = tls::TlsListener::new(tcp, https.tls, limits::Limits::SERVING);
         let serving = tokio::spawn(http_server::serve_bounded(listener, Router::new()));
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
         let refused = tls::test_pki::client(None, &[tls::HTTP_1_1])
