@@ -4,7 +4,7 @@
 
 import { api, formatSize, h, messageFor, organisationChrome, requireMe, setupTopbar, showMessage } from './common.js';
 import { countText, mountAdminShell, updateBadges } from './admin-shell.js';
-import { storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
+import { httpsLine, storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
 import { lastChanges } from './settings-history.js';
 
 const $ = (id) => document.getElementById(id);
@@ -37,9 +37,15 @@ if (!me.is_admin) {
 function draw(o) {
   drawAttention(attentionItems(o));
   drawTiles(o);
+  drawHttps(httpsLine(o));
   drawSecurity(o);
   drawSignIns(o.sign_ins ?? []);
   drawStorage(o.sites ?? {});
+}
+
+function drawHttps(line) {
+  $('https').textContent = line ?? '';
+  $('https').hidden = !line;
 }
 
 function drawAttention(items) {
