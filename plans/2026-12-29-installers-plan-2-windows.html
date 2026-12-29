@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft installers, plan 2: the Windows installer</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>ShareCraft installers, plan 2: the Windows installer</h1>
+<p class="sub">Implementation plan, 29 December 2026. Branch <code>installers</code> (Plan 1 merged into main at d474014), worktree <code>H:\Source\repos\ThineCraft\ShareCraft-installers</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Steps are checkboxes (<code>[ ]</code>) for tracking.</p>
+</div>
+
+<div class="scroll"><table>
+<tbody>
+<tr><td><b>Goal</b></td><td><code>ShareCraft-Setup-&lt;version&gt;.exe</code>: an NSIS installer that installs ShareCraft per machine as Windows services (ShareCraft, ShareCraft PostgreSQL, ShareCraft Scanner), with own or existing PostgreSQL, HTTPS choices, firewall rules, upgrade, uninstall that keeps data, and bringing over a zip install; tested on GitHub&rsquo;s Windows machines; then melli moves to it.</td></tr>
+<tr><td><b>Architecture</b></td><td>The NSIS script only asks, copies files, writes the Apps &amp; features entry and calls the server&rsquo;s own commands. All system work (folder permissions, services, event source, firewall, start and stop, bringing over) is a hidden Rust command, <code>sharecraft-server install-windows &lt;action&gt;</code>, so it is tested in Rust and the secret rules live in one place. The database and first administrator are still made by Plan 1&rsquo;s <code>setup</code>. The stand-in scanner moves into <code>sharecraft-server</code> so it can run as a service. <code>cargo xtask installer</code> stages the program folder and runs <code>makensis</code>.</td></tr>
+<tr><td><b>Tech stack</b></td><td>Rust (workspace edition and lints), <code>windows-service</code> 0.8 and <code>windows-sys</code> 0.61 (already dependencies), NSIS 3.08 or later with Modern UI 2, <code>nsDialogs</code> and the built-in <code>System</code> plugin only (no third-party plugins), <code>netsh advfirewall</code>, Pester 5 on GitHub Actions <code>windows-latest</code>.</td></tr>
+<tr><td><b>Spec</b></td><td><code>plans/2026-12-27-installers-design.html</code>, sections 4.1, 4.2, 4.4, 4.5, 4.9 (Windows half), 5 and decisions D562&ndash;D566, D574&ndash;D576, D579, D580, D584&ndash;D586. Plan 1 (<code>plans/2026-12-28-installers-plan-1-server.html</code>) and its rulings P1&ndash;P8 and R1&ndash;R11 are done and binding.</td></tr>
+</tbody></table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never print, log or put on a command line a password, a database URL or the contents of a settings file or <code>.env</code>. The NSIS log and every <code>install-windows</code> log line name files, services and ports, never values from those files.</li>
+<li>Passwords reach <code>setup</code> only on standard input (D564). Silent installs take no passwords (D576).</li>
+<li>Program in <code>C:\Program Files\ShareCraft\</code> (<code>sharecraft-server.exe</code>, <code>web\</code>, <code>editors\</code>, <code>pgsql\</code>); state in <code>C:\ProgramData\ShareCraft\</code> (<code>sharecraft.env</code>, <code>db\</code>, <code>data\</code>, <code>logs\</code>) narrowed to SYSTEM, Administrators and the service accounts (D562).</li>
+<li>Services (D563), each under its virtual account <code>NT SERVICE\&lt;name&gt;</code>: <code>ShareCraft</code>; <code>ShareCraftPostgreSQL</code>, shown as &ldquo;ShareCraft PostgreSQL&rdquo;, own PostgreSQL only, registered with <code>pg_ctl register</code>, <code>127.0.0.1</code> only; <code>ShareCraftScanner</code>, shown as &ldquo;ShareCraft Scanner (stand-in)&rdquo; (D580). ShareCraft starts automatically, restarts after a failure and depends on the other two when installed.</li>
+<li>Firewall rules only for HTTPS by ShareCraft itself (TCP 443 and the redirect port) and for a proxy on another machine (the listening port, open to the proxy addresses only) (D579, D585).</li>
+<li>Uninstall never deletes the database or files unless the administrator says yes to &ldquo;Also delete the database and all ShareCraft files?&rdquo; (default No); a silent uninstall never does (D566). Bringing over copies, never moves, and leaves the old folders (D565).</li>
+<li>An older installer over a newer install refuses. Not code-signed (D574).</li>
+<li>Subagents and scripts: PowerShell only, never the Bash tool or Monitor. Cargo targets and logs on <code>J:</code> (<code>CARGO_TARGET_DIR=J:\cargo-target\sharecraft-installers</code>, <code>CARGO_INCREMENTAL=0</code>, <code>CARGO_PROFILE_DEV_DEBUG=0</code>, <code>CARGO_PROFILE_TEST_DEBUG=0</code>, <code>-j 4</code>), never <code>C:</code>. Tests that need real file permissions use <code>H:\</code> (NTFS), not <code>J:</code> (exFAT).</li>
+<li>Nothing in this plan installs a service, a firewall rule or a program on this PC or on melli; that happens on GitHub&rsquo;s machines. Tasks 12 and 13 do it here and on melli, each only after the owner&rsquo;s yes.</li>
+<li>Commit messages end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Commit on <code>installers</code>; never push or merge.</li>
+<li>The workspace lints hold (no <code>unwrap</code>, <code>expect</code>, <code>panic</code>, indexing). Unsafe code only in a module that says so, as <code>settings_file::acl_windows</code> does. New dependencies must pass <code>cargo xtask licences</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Inputs the design implies but no feature test would meet on its own; each has a test in the task named.</p>
+<ol class="band">
+<li>An administrator runs <code>sharecraft-server setup --live-editors &hellip;</code> again after the install, with the services running: it must work, and the rewritten settings file must still be readable by the ShareCraft service and by no one else (task 5 permissions, task 10 test 4).</li>
+<li>Installing again after an uninstall that kept the data: the installer uses the existing <code>C:\ProgramData\ShareCraft</code>, makes no new database and asks for no administrator (tasks 8, 10 test 9).</li>
+<li>Passwords with spaces, quotes, <code>%</code>, <code>&amp;</code>, non-ASCII letters and emoji reach <code>setup</code> byte for byte through the NSIS pipe (tasks 8, 10 test 1).</li>
+<li>Bringing over when something goes wrong after the old ShareCraft was stopped (different PostgreSQL major version, copy that does not match): the old ShareCraft runs again, its start-at-sign-in is back, and nothing is left in <code>C:\ProgramData\ShareCraft</code> (tasks 7, 10 test 11).</li>
+<li>An upgrade after which ShareCraft does not come back (its port taken): the installer says so, names the log file and exits with code 2; the database and settings are untouched and the services stay registered (tasks 6, 10 test 6).</li>
+</ol>
+
+<h2>Rulings made in this plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Ruling</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>Q1</td><td>System work is a hidden Rust command <code>sharecraft-server install-windows &lt;action&gt;</code>; NSIS calls it.</td><td>NSIS scripts are hard to test; Rust gets unit tests here and admin tests on GitHub. The design&rsquo;s &ldquo;the installers only gather answers&rdquo; (4.2) extends to this.</td></tr>
+<tr><td>Q2</td><td>Passwords go from NSIS to <code>setup</code> through an anonymous pipe made with NSIS&rsquo;s built-in <code>System</code> plugin (macro <code>ExecWithInput</code>), written as UTF-8 lines.</td><td><code>nsExec</code> has no standard input; third-party plugins would be downloads from outside; a temporary file would put a password on disk.</td></tr>
+<tr><td>Q3</td><td>The stand-in scanner runs as <code>sharecraft-server scanner</code> and <code>scanner-service</code>, reusing <code>xtask/src/fake_icap.rs</code> by <code>#[path]</code> as the server&rsquo;s tests already do. <code>xtask.exe</code> is not installed.</td><td>A console program cannot be a Windows service; one program is simpler to install and upgrade.</td></tr>
+<tr><td>Q4</td><td>The scanner&rsquo;s port is <code>SHARECRAFT_SCANNER_PORT</code> in the settings file, read only by <code>setup</code> and <code>install-windows</code>. <code>setup --scanner-port auto|&lt;port&gt;</code> writes it and sets the <code>scanner_url</code> setting; <code>auto</code> takes the first free port of 1344&ndash;1354, as the zip did.</td><td>Upgrades and bringing over need the port again; the settings file already keeps <code>SHARECRAFT_PG_BIN</code> the same way.</td></tr>
+<tr><td>Q5</td><td>While <code>setup</code> runs, the installing administrator&rsquo;s own account gets full access to <code>db\</code>; <code>prepare --final</code> removes it before the services start.</td><td><code>initdb</code> and <code>pg_ctl</code> run by an administrator use a restricted token in which Administrators is deny-only, so the Administrators entry does not let them in (the Plan 1 ledger&rsquo;s open check).</td></tr>
+<tr><td>Q6</td><td>In the installed layout <code>sharecraft-server.exe</code> sits at the program root, so <code>setup</code>&rsquo;s <code>pgsql\bin</code> beside the program works; <code>setup</code> also looks in <code>..\pgsql\bin</code>, for the zip&rsquo;s <code>bin\</code> layout.</td><td>Settles R11 both ways; the zip stays as it is (D575).</td></tr>
+<tr><td>Q7</td><td>A silent install with an existing database needs <code>/SETUP=later</code> (program, state folder and services, nothing started); without it the installer refuses.</td><td>Silent installs carry no passwords (D576), and an existing database needs one.</td></tr>
+<tr><td>Q8</td><td>Program and state folders are fixed (<code>$PROGRAMFILES64\ShareCraft</code>, <code>$COMMONAPPDATA\ShareCraft</code>); no folder page.</td><td>The services, the permissions and the README all name these folders.</td></tr>
+<tr><td>Q9</td><td>Exit codes: 0 done, 2 failed, 3 refused because a newer ShareCraft is installed. Versions compare by <code>VersionNumber</code> (<code>a.b.c.0</code>) in the Apps &amp; features entry; an equal number installs over (upgrade path).</td><td>Development builds (<code>0.1.0-&lt;commit&gt;</code>) share a number, and must still install over each other for testing.</td></tr>
+<tr><td>Q10</td><td>The zip&rsquo;s start-at-sign-in shortcut is moved into the old state folder as <code>ShareCraft-startup.lnk.off</code>, not deleted, and moved back if bringing over fails.</td><td>Reversible, and the old folders are kept anyway (D565).</td></tr>
+<tr><td>Q11</td><td>The ShareCraft service accepts <code>PRESHUTDOWN</code> with a 30-second preshutdown time; failure actions restart after 10 s, 10 s and 60 s, reset after one day, also on non-crash failures (<code>sc failureflag 1</code>).</td><td>Windows gives an ordinary service about 5 s at shutdown, less than the 10 s grace (Plan 1 task 10); a failed start exits with a service-specific code, which counts only with the failure flag.</td></tr>
+<tr><td>Q12</td><td>The event source <code>ShareCraft</code> is registered with <code>EventMessageFile</code> <code>%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll</code>.</td><td>That in-box file shows every event ID as its text, so no message file of our own is needed.</td></tr>
+<tr><td>Q13</td><td>HTTPS listener limits: 256 handshakes in progress in all, 16 from one address, 128 open connections from one address, a connection closed after 300 s with no bytes either way. Over a limit the new connection is closed at once.</td><td>The Plan 1 T5 follow-up, needed before anyone runs HTTPS by ShareCraft itself without a proxy, which this installer offers.</td></tr>
+<tr><td>Q14</td><td>The CI installer is a test build: <code>--without-editors</code>, the runner&rsquo;s own PostgreSQL (<code>PGROOT</code>), and <code>web\pkg</code> from the <code>wasm</code> job&rsquo;s artifact.</td><td>The editors are 831 MB and need no new testing; the installer logic is the same.</td></tr>
+</tbody></table></div>
+
+<h2>Files</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td><code>crates/server/src/standin_scanner.rs</code> (new)</td><td>The stand-in scanner inside the server</td><td>1</td></tr>
+<tr><td><code>crates/server/src/service_windows/scanner.rs</code> (new)</td><td>The scanner&rsquo;s Windows service mode</td><td>1</td></tr>
+<tr><td><code>crates/server/src/main.rs</code></td><td>Commands <code>scanner</code>, <code>scanner-service</code>, <code>install-windows</code></td><td>1, 5</td></tr>
+<tr><td><code>crates/server/src/setup.rs</code></td><td><code>--check-only</code>, <code>--scanner-port</code>, <code>..\pgsql\bin</code></td><td>2</td></tr>
+<tr><td><code>crates/server/src/tls.rs</code>, <code>redirect.rs</code></td><td>Connection limits</td><td>3</td></tr>
+<tr><td><code>crates/server/src/acme.rs</code></td><td>Account kept and replaced</td><td>4</td></tr>
+<tr><td><code>crates/server/src/install_windows.rs</code> (new) and <code>install_windows/acl.rs</code> (new, unsafe allowed), <code>services.rs</code>, <code>firewall.rs</code>, <code>bring_over.rs</code> (new)</td><td>The installer&rsquo;s system work</td><td>5, 6, 7</td></tr>
+<tr><td><code>crates/server/src/service_windows/run.rs</code></td><td><code>PRESHUTDOWN</code></td><td>6</td></tr>
+<tr><td><code>crates/server/tests/install_windows.rs</code> (new)</td><td>Administrator tests, run on GitHub</td><td>5, 6</td></tr>
+<tr><td><code>xtask/src/package.rs</code>, <code>xtask/src/installer.rs</code> (new), <code>xtask/src/main.rs</code></td><td><code>cargo xtask installer</code></td><td>8</td></tr>
+<tr><td><code>packaging/windows-installer/sharecraft.nsi</code>, <code>exec-with-input.nsh</code>, <code>pages.nsh</code> (new)</td><td>The installer</td><td>8, 9</td></tr>
+<tr><td><code>packaging/windows-installer/tests/exec-with-input.nsi</code>, <code>installer.Tests.ps1</code> (new)</td><td>Installer tests</td><td>8, 10</td></tr>
+<tr><td><code>.github/workflows/check.yml</code></td><td><code>windows</code> job</td><td>5, 10</td></tr>
+<tr><td><code>README.md</code>, <code>BUILDING.html</code></td><td>Windows install steps, settings, stale lines</td><td>11</td></tr>
+</tbody></table></div>
+
+<!-- ===================================================================== -->
+<h2>Task 1: the stand-in scanner inside the server (Q3)</h2>
+<p><b>Files:</b> create <code>crates/server/src/standin_scanner.rs</code>, <code>crates/server/src/service_windows/scanner.rs</code>; modify <code>crates/server/src/main.rs</code>, <code>crates/server/src/lib.rs</code> (module), <code>crates/server/src/service_windows.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub const SCANNER_SERVICE_NAME: &amp;str = "ShareCraftScanner";
+pub const SCANNER_PORTS: std::ops::RangeInclusive&lt;u16&gt; = 1344..=1354;
+pub fn scanner_url(port: u16) -&gt; String;                       // "icap://127.0.0.1:{port}/scan"
+pub fn start_scanner(port: u16) -&gt; std::io::Result&lt;FakeIcap&gt;;   // binds 127.0.0.1:port only, behaviour as `cargo xtask fake-icap` with no options
+pub fn first_free_scanner_port() -&gt; Option&lt;u16&gt;;               // first of SCANNER_PORTS free at 127.0.0.1
+// CLI: sharecraft-server scanner [--port &lt;port&gt;]        (default 1344; runs until Ctrl+C)
+//      sharecraft-server scanner-service --port &lt;port&gt;   (Windows only)</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> in <code>standin_scanner.rs</code>:
+<pre>scanner_url(1344) == "icap://127.0.0.1:1344/scan"
+start_scanner(0): addr().ip() is 127.0.0.1; an ICAP "OPTIONS icap://127.0.0.1:&lt;p&gt;/scan ICAP/1.0" request answers a first line starting "ICAP/1.0 200"
+parse_scanner_args(["--port","x"]) is Err containing "--port needs a port number"
+parse_scanner_args([]) == 1344</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib standin_scanner</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> Include the file with <code>#[path = "../../../xtask/src/fake_icap.rs"] mod icap;</code>. <code>scanner-service</code> follows <code>service_windows/run.rs</code>: Running once bound, Stop and Shutdown stop the scanner, a bind failure goes to the event log (source <code>ShareCraft</code>) and ends with <code>ServiceSpecific(1)</code>. The usage text adds both commands.</li>
+<li>[ ] <b>Step 4.</b> Run the tests and <code>cargo clippy -p server --all-targets</code>; expect pass, no warnings.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Run the stand-in scanner from sharecraft-server, also as a Windows service</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 2: setup for the installer pages (Q4, Q6)</h2>
+<p><b>Files:</b> modify <code>crates/server/src/setup.rs</code>, <code>crates/server/tests/setup.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>SetupArgs { check_only: bool, scanner_port: Option&lt;ScannerPort&gt;, .. }
+pub enum ScannerPort { Auto, Port(u16) }
+pub const SCANNER_PORT: &amp;str = "SHARECRAFT_SCANNER_PORT";
+// --check-only: checks what a real setup with the same options would check, then prints "ok" and
+//   exits 0; writes no file, makes no cluster, runs no migration. Standard input is read in the
+//   same order as a real setup: the existing database's password, then the administrator's.
+// --scanner-port auto|&lt;port&gt;: writes SHARECRAFT_SCANNER_PORT and, after the migrations, sets the
+//   scanner_url setting to scanner_url(port) the way PUT /api/settings/scanner does
+//   (recorded as setting.changed, no actor), only when it differs.</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests:</b>
+<pre>parse: "--check-only" sets check_only; "--scanner-port auto" == Auto; "--scanner-port 1350" == Port(1350); "--scanner-port x" is Err
+check_only_existing_writes_nothing: empty test database, password on stdin → Ok, no settings file, no tables in public
+check_only_wrong_password: Err; message names host and database, not the password
+check_only_admin_password_checked: --admin-email a@b.example with a 3-letter password → Err with the add-user password rule message
+check_only_own_names_missing_initdb: --database own --pg-bin &lt;empty folder&gt; → Err naming initdb
+scanner_port_written_and_set: --scanner-port 1350 → file has SHARECRAFT_SCANNER_PORT=1350, settings row scanner_url == "icap://127.0.0.1:1350/scan", one setting.changed row
+scanner_port_rerun_same: second run with 1350 → still one setting.changed row
+scanner_port_auto_skips_taken: hold 127.0.0.1:1344 → written port is not 1344
+pg_bin_fallback: exe in &lt;tmp&gt;\bin, initdb in &lt;tmp&gt;\pgsql\bin → default_pg_bin finds &lt;tmp&gt;\pgsql\bin</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib setup</code> and <code>cargo test -p server --test setup</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> <code>auto</code> uses <code>first_free_scanner_port</code> (task 1); none free is an error &ldquo;no free port for the stand-in scanner between 1344 and 1354&rdquo;. The usage text gains both options.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>setup: check without changing anything, and set the stand-in scanner's port</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 3: limits on the HTTPS listener (Q13)</h2>
+<p><b>Files:</b> modify <code>crates/server/src/tls.rs</code>, <code>crates/server/src/redirect.rs</code>, tests in <code>crates/server/tests/tls_files.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub struct Limits { pub handshakes: usize, pub handshakes_per_ip: usize, pub connections_per_ip: usize, pub idle: Duration }
+impl Limits { pub const SERVING: Limits = Limits { handshakes: 256, handshakes_per_ip: 16, connections_per_ip: 128, idle: Duration::from_secs(300) }; }
+// serve_bounded and the redirect listener take a Limits; the server passes Limits::SERVING.</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> (test limits: handshakes_per_ip 2, connections_per_ip 3, idle 1 s):
+<pre>third_unfinished_handshake_from_one_address_is_closed: two TCP connections from 127.0.0.1 send nothing; a third is closed at once
+other_address_still_served: with 127.0.0.1 at its limit, a full TLS request from 127.0.0.2 succeeds   // skip with a note where 127.0.0.2 cannot be bound
+fourth_connection_from_one_address_is_closed
+idle_connection_closed: a finished handshake then silence → closed within 3 s
+busy_connection_not_closed: a request every 500 ms for 3 s all succeed</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --test tls_files</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> Count per address with a shared map whose entries are removed when the count reaches zero; the idle timer wraps the connection&rsquo;s reads and writes. Log refusals at most once a minute per address: &ldquo;refused N connections from &lt;address&gt;: over the limit&rdquo;. Check that a live-editing WebSocket sends something at least every 60 s; if not, have the server ping every 30 s, with a test.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Limit handshakes, connections and idle time on the HTTPS and redirect listeners</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 4: the Let&rsquo;s Encrypt account kept and replaced</h2>
+<p><b>Files:</b> modify <code>crates/server/src/acme.rs</code>.</p>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests:</b>
+<pre>unsaved_account_reused: account file cannot be written (read-only folder) → second attempt makes no new account (counted by the test directory's new-account calls)
+account_gone_recognised: problem types "urn:ietf:params:acme:error:accountDoesNotExist" and "unauthorized" on the account → true; "rateLimited" → false
+gone_account_replaced: stored account refused as gone → account file renamed account.json.old, a new account made once, the order goes on</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib acme</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> Keep a made account in memory until it is saved; replace a gone account once per attempt, logging &ldquo;the Let&rsquo;s Encrypt account was refused; making a new one&rdquo;. Use the Pebble tests in CI where they can show it; unit tests otherwise.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>ACME: reuse an account that could not be saved, replace one the CA refuses</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 5: the state folder and its permissions (Q1, Q5)</h2>
+<p><b>Files:</b> create <code>crates/server/src/install_windows.rs</code>, <code>crates/server/src/install_windows/acl.rs</code>, <code>crates/server/tests/install_windows.rs</code>; modify <code>crates/server/src/main.rs</code>, <code>crates/server/src/settings_file/acl_windows.rs</code> (make <code>service_sid</code> <code>pub(crate)</code>), <code>.github/workflows/check.yml</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub struct Names { pub server: String, pub postgres: String, pub scanner: String }
+impl Names { pub fn installed() -&gt; Names }   // "ShareCraft", "ShareCraftPostgreSQL", "ShareCraftScanner"; tests make unique names
+pub enum StatePart { Root, Db, Data, Logs }
+pub fn state_sddl(part: StatePart, server: &amp;str, postgres: &amp;str, installer: Option&lt;&amp;str&gt;) -&gt; String;   // SIDs in, SDDL out
+pub fn prepare(state: &amp;Path, names: &amp;Names, installer_access: bool) -&gt; Result&lt;(), String&gt;;
+pub fn default_state() -&gt; PathBuf;           // %ProgramData%\ShareCraft
+pub fn dacl_entries(path: &amp;Path) -&gt; std::io::Result&lt;Vec&lt;(String, u32, u8)&gt;&gt;;   // (SID, mask, ACE flags), for tests
+// CLI: sharecraft-server install-windows prepare [--state &lt;dir&gt;] [--final]
+//   without --final: installer_access = true; --final: false.
+// Every action appends its steps to &lt;state&gt;\logs\install-YYYY-MM-DD.log and prints them; exit 1 with the message last on failure.</pre>
+<p>The exact SDDL (owner Administrators; the root&rsquo;s DACL protected, the parts inherit from it and add):</p>
+<pre>Root  O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;0x1200a9;;;&lt;server&gt;)(A;;0x1200a9;;;&lt;postgres&gt;)
+Db    D:(A;OICI;FA;;;&lt;postgres&gt;)            plus (A;OICI;FA;;;&lt;installer&gt;) while installer_access
+Data  D:(A;OICI;0x1301bf;;;&lt;server&gt;)
+Logs  D:(A;OICI;0x1301bf;;;&lt;server&gt;)</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Unit: <code>state_sddl</code> for each part equals the text above, with and without an installer SID. Admin tests in <code>tests/install_windows.rs</code> (each skips with a printed note when the process is not elevated), on a folder under the test&rsquo;s temporary directory:
+<pre>prepare_makes_parts: root, db, data, logs exist
+root_file_private: a file written in root after prepare passes settings_file::check_private
+server_reads_root_files_not_db: dacl_entries(root) has the server SID with 0x1200a9 and flags OI|NP; db has no server SID
+final_removes_installer: after prepare(.., false) db has no entry for the current user's SID
+prepare_twice_same: running prepare again gives the same dacl_entries for all four</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib install_windows</code>; expect failures. The admin tests run only on GitHub.</li>
+<li>[ ] <b>Step 3. Implement</b> with <code>ConvertStringSecurityDescriptorToSecurityDescriptorW</code> and <code>SetNamedSecurityInfoW</code>; service SIDs from <code>service_sid</code>; the current user&rsquo;s SID from the process token.</li>
+<li>[ ] <b>Step 4.</b> Add a <code>windows</code> job to <code>check.yml</code>: <code>windows-latest</code>, the same toolchain, cache and lean build variables as <code>test</code>; run <code>cargo test -p server --lib install_windows standin_scanner</code> and <code>cargo test -p server --test install_windows</code>. Add it to the <code>check</code> job&rsquo;s <code>needs</code>.</li>
+<li>[ ] <b>Step 5.</b> Run the unit tests locally; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>install-windows prepare: the state folder with permissions for the services only</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 6: services, event source, firewall, start and stop (Q11, Q12)</h2>
+<p><b>Files:</b> create <code>crates/server/src/install_windows/services.rs</code>, <code>install_windows/firewall.rs</code>; modify <code>install_windows.rs</code>, <code>crates/server/src/service_windows/run.rs</code>, <code>tests/install_windows.rs</code>, <code>crates/server/Cargo.toml</code> (<code>windows-sys</code> feature <code>Win32_System_Registry</code> if needed).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub struct ServicePlan { pub name: String, pub display_name: String, pub description: String,
+                         pub command_line: String, pub account: String, pub dependencies: Vec&lt;String&gt; }
+pub fn server_service(names: &amp;Names, program: &amp;Path, settings: &amp;Path, own_postgres: bool) -&gt; ServicePlan;
+    // "\"&lt;program&gt;\sharecraft-server.exe\" --settings \"&lt;settings&gt;\" service"; dependencies [postgres if own, scanner]
+pub fn scanner_service(names: &amp;Names, program: &amp;Path, port: u16) -&gt; ServicePlan;
+    // "\"&lt;program&gt;\sharecraft-server.exe\" scanner-service --port &lt;port&gt;"
+pub fn register(plan: &amp;ServicePlan, preshutdown: bool) -&gt; Result&lt;(), String&gt;;   // create, or update an existing one
+pub fn register_postgres(names: &amp;Names, pg_bin: &amp;Path, db: &amp;Path) -&gt; Result&lt;(), String&gt;;
+pub fn start_all(names: &amp;Names, own_postgres: bool, logs: &amp;Path, timeout: Duration) -&gt; Result&lt;(), String&gt;;
+pub fn stop_all(names: &amp;Names) -&gt; Result&lt;(), String&gt;;
+pub fn unregister_all(names: &amp;Names) -&gt; Result&lt;(), String&gt;;   // stop, delete services, event source, firewall rules
+pub fn firewall_rules(values: &amp;[(String, String)], exe: &amp;Path) -&gt; Vec&lt;Vec&lt;String&gt;&gt;;   // netsh argument lists
+pub fn open_address(values: &amp;[(String, String)]) -&gt; String;
+// CLI: install-windows register [--program &lt;dir&gt;] [--state &lt;dir&gt;] | start | stop | unregister
+//      | firewall [--state &lt;dir&gt;] | open-address [--state &lt;dir&gt;]
+//   --program defaults to this exe's folder, --state to default_state(). register reads the settings
+//   file: SHARECRAFT_PG_BIN present means own PostgreSQL; SHARECRAFT_SCANNER_PORT is required.</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Unit:
+<pre>server_service with program "C:\Program Files\ShareCraft": command line quotes both paths; account "NT SERVICE\ShareCraft"; dependencies ["ShareCraftPostgreSQL","ShareCraftScanner"] (own) / ["ShareCraftScanner"] (existing)
+firewall_rules: SHARECRAFT_TLS off and ADDR 127.0.0.1:8787 → none
+  TLS acme → one rule name="ShareCraft HTTPS" protocol=TCP localport=443,80 program=&lt;exe&gt;
+  TLS files with SHARECRAFT_REDIRECT_ADDR=off → localport=443
+  TLS acme with SHARECRAFT_REDIRECT_ADDR=0.0.0.0:8080 → localport=443,8080
+  ADDR 0.0.0.0:8787, proxies "10.0.0.5, 10.0.0.6" → name="ShareCraft proxy" localport=8787 remoteip=10.0.0.5,10.0.0.6
+  proxies "127.0.0.1,::1" → none
+open_address: PUBLIC_URL set → it; ADDR 127.0.0.1:8787 → "http://127.0.0.1:8787"; ADDR 0.0.0.0:8787 → "http://127.0.0.1:8787"</pre>
+Admin test (GitHub only): register a scanner service under a unique name, <code>start_all</code> brings it to Running, an ICAP <code>OPTIONS</code> answers on its port, the service&rsquo;s account is <code>NT SERVICE\&lt;name&gt;</code>, its failure flag is set, <code>unregister_all</code> removes it.</li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib install_windows</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b> with <code>windows_service::service_manager</code>: automatic start; failure actions restart 10 s, 10 s, 60 s, reset 86400 s; <code>set_failure_actions_on_non_crash_failures(true)</code>; for the server, <code>SERVICE_CONFIG_PRESHUTDOWN_INFO</code> 30000 ms. <code>register_postgres</code>: if the service is missing, <code>pg_ctl register -N &lt;name&gt; -D &lt;db&gt; -S auto -w</code>, then set the account to <code>NT SERVICE\&lt;name&gt;</code>, the display name and the description; if present (upgrade), point it at the new <code>pg_ctl.exe</code> keeping its account. The event source key is <code>HKLM\SYSTEM\CurrentControlSet\Services\EventLog\Application\ShareCraft</code> (Q12). <code>firewall</code> deletes both rule names, then adds what <code>firewall_rules</code> gives. <code>start_all</code> starts PostgreSQL (if own), the scanner, then ShareCraft, waiting up to <code>timeout</code> (the CLI uses 300 s) for Running; if ShareCraft stops instead, the error says so and names the newest file in <code>logs</code>.</li>
+<li>[ ] <b>Step 4.</b> In <code>run.rs</code> accept <code>PRESHUTDOWN</code> and treat it as Stop.</li>
+<li>[ ] <b>Step 5.</b> Run; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>install-windows: register, start and remove the services, the event source and firewall rules</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 7: bringing over a zip install (D565, D584, D586, Q10)</h2>
+<p><b>Files:</b> create <code>crates/server/src/install_windows/bring_over.rs</code>; modify <code>install_windows.rs</code>, <code>crates/server/Cargo.toml</code> (<code>windows-sys</code> registry feature if task 6 did not add it).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub fn parse_settings_cmd(text: &amp;str, local_app_data: &amp;Path) -&gt; Result&lt;Vec&lt;(String, String)&gt;, String&gt;;
+    // lines @set "NAME=value", %LOCALAPPDATA% replaced by local_app_data; error names the line number only
+pub fn carried_settings(old: &amp;[(String, String)], user_vars: &amp;[(String, String)], database_url: &amp;str,
+                        program: &amp;Path, state: &amp;Path) -&gt; Vec&lt;(String, String)&gt;;
+pub fn compare_trees(from: &amp;Path, to: &amp;Path) -&gt; Result&lt;(u64, u64), String&gt;;   // (files, bytes) or which differ
+pub async fn share_libraries_without_login(database_url: &amp;str) -&gt; Result&lt;Vec&lt;String&gt;, String&gt;;   // library names
+pub async fn bring_over(from: &amp;Path, user: Option&lt;&amp;str&gt;, program: &amp;Path, state: &amp;Path, check_only: bool) -&gt; Result&lt;String, String&gt;;
+// CLI: install-windows bring-over --from &lt;folder&gt; [--user &lt;account&gt;] [--check-only] [--program &lt;dir&gt;] [--state &lt;dir&gt;]</pre>
+<p><b>Rules of <code>carried_settings</code>:</b> <code>DATABASE_URL</code> from the old <code>.env</code> as it is; <code>SHARECRAFT_PG_BIN</code> = <code>&lt;program&gt;\pgsql\bin</code>; <code>SHARECRAFT_PG_DATA</code> = <code>&lt;state&gt;\db</code>; <code>SHARECRAFT_DATA</code> = <code>&lt;state&gt;\data</code>; <code>SHARECRAFT_SCANNER_PORT</code> = the old <code>SHARECRAFT_ICAP_PORT</code>; every other <code>SHARECRAFT_*</code> from <code>settings.cmd</code>, then from the user&rsquo;s variables where <code>settings.cmd</code> has none; never <code>SHARECRAFT_WEB</code>, <code>SHARECRAFT_EDITORS_DIR</code>, <code>SHARECRAFT_PG_PORT</code> or <code>SHARECRAFT_ICAP_PORT</code>.</p>
+<p><b>Order of <code>bring_over</code></b> (check-only stops after step 3):</p>
+<ol class="band">
+<li>Refuse unless <code>from</code> holds <code>.env</code>, <code>settings.cmd</code>, <code>db\PG_VERSION</code> and <code>data\</code>, and unless <code>state</code> holds no <code>sharecraft.env</code> and no non-empty <code>db\</code> or <code>data\</code> (&ldquo;C:\ProgramData\ShareCraft already holds an install&rdquo;).</li>
+<li>Refuse a different PostgreSQL major version: <code>db\PG_VERSION</code> against <code>&lt;program&gt;\pgsql\bin\pg_ctl.exe --version</code> (&ldquo;the database was made by PostgreSQL 17; this installer carries 18&rdquo;).</li>
+<li>List file-share libraries without a stored share login (D586); if the old database cannot be reached, say it could not check. Print the list; it never stops the bringing over.</li>
+<li>Stop the old ShareCraft with <code>&lt;LOCALAPPDATA&gt;\Programs\ShareCraft\scripts\stop.ps1</code> (<code>LOCALAPPDATA</code> = the parent of <code>from</code>; confirm the path against <code>packaging/windows/scripts/common.ps1</code>), and wait up to 60 s for <code>db\postmaster.pid</code> to go.</li>
+<li>Copy <code>db\</code> and <code>data\</code> into <code>state</code>; <code>compare_trees</code> both.</li>
+<li>Write the settings file with <code>settings_file::write</code> and check it with <code>Config::from_lookup</code> (R1).</li>
+<li>Move the user&rsquo;s <code>Startup\ShareCraft.lnk</code> to <code>&lt;from&gt;\ShareCraft-startup.lnk.off</code> (Q10).</li>
+<li>Any failure after step 4: remove only what this run copied or wrote in <code>state</code>, move the shortcut back, start the old ShareCraft with its <code>start.ps1</code>, then report.</li>
+</ol>
+<p>The user&rsquo;s variables come from <code>HKU\&lt;SID&gt;\Environment</code> (SID from <code>--user</code>, default the current user). If that hive is not loaded, refuse: &ldquo;sign in once as &lt;account&gt;, or run the installer as &lt;account&gt;&rdquo;. A value holding <code>%</code> is carried as it is, with a warning line naming the variable.</p>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> (unit, all systems where possible):
+<pre>parse_settings_cmd on the text Write-SettingsFile in common.ps1 writes (copy one in) → ADDR, DATA expanded under local_app_data, PG_PORT, ICAP_PORT, PUBLIC_URL
+parse_settings_cmd bad line 3 → Err containing "line 3" and not the line
+carried_settings: settings.cmd ADDR beats a user SHARECRAFT_ADDR; user SHARECRAFT_LIVE_EDITORS carried; WEB, EDITORS_DIR, PG_PORT, ICAP_PORT absent; SCANNER_PORT == old ICAP_PORT; DATABASE_URL verbatim
+compare_trees: equal trees → counts; one file shorter in to → Err naming that file's relative path and both sizes
+refuses_state_with_install; refuses_other_major (PG_VERSION "17" with a fake pg_ctl answering 18)</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib bring_over</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> The whole path runs on GitHub in task 10 test 11.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass. Clippy clean.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>install-windows bring-over: copy a zip install into the service install</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 8: <code>cargo xtask installer</code> and the installer&rsquo;s core (Q2, Q7&ndash;Q9)</h2>
+<p><b>Files:</b> create <code>xtask/src/installer.rs</code>, <code>packaging/windows-installer/sharecraft.nsi</code>, <code>packaging/windows-installer/exec-with-input.nsh</code>, <code>packaging/windows-installer/tests/exec-with-input.nsi</code>; modify <code>xtask/src/package.rs</code> (staging takes a layout), <code>xtask/src/main.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub enum Layout { Zip, Installer { editors: bool } }   // Zip: today's; Installer: exe at the root, no xtask.exe, no packaging\windows
+pub fn version_number(display: &amp;str) -&gt; String;     // "0.2.0" → "0.2.0.0"; "0.1.0-abc1234" → "0.1.0.0"
+pub fn makensis_args(version: &amp;str, number: &amp;str, stage: &amp;Path, out_file: &amp;Path, test_build: bool) -&gt; Vec&lt;String&gt;;
+    // ["/INPUTCHARSET","UTF8","/DVERSION=..","/DVERSION_NUMBER=..","/DSTAGE=..","/DOUTFILE=..",("/DTEST_BUILD"), &lt;nsi&gt;]
+// cargo xtask installer [--out DIR] [--without-editors]   (default out J:\sharecraft-installer)
+//   writes ShareCraft-Setup-&lt;version&gt;.exe (with "-test" before .exe without editors) and &lt;name&gt;.sha256 ("&lt;hex&gt;  &lt;name&gt;")
+//   makensis: SHARECRAFT_MAKENSIS, else PATH, else C:\Program Files (x86)\NSIS\makensis.exe,
+//   else %LOCALAPPDATA%\tauri\NSIS\makensis.exe; refuse below 3.08 (from makensis /VERSION).</pre>
+<p><b>Installer options</b> (also what the pages of task 9 fill in): <code>/DATABASE=own|existing</code> (default own), <code>/ADDRESS=local|proxy|https</code> (default local), <code>/PUBLIC=&lt;url&gt;</code>, <code>/PROXIES=&lt;list&gt;</code> (default <code>127.0.0.1,::1</code>), <code>/TLS=acme|files</code>, <code>/EMAIL=&lt;acme email&gt;</code>, <code>/CERT=&lt;file&gt;</code>, <code>/KEY=&lt;file&gt;</code>, <code>/LIVEEDITORS=&lt;list&gt;</code>, <code>/SETUP=later</code>, <code>/BRINGOVER=&lt;folder&gt;</code>, <code>/BRINGOVERUSER=&lt;account&gt;</code>.</p>
+<p><b>What the installer does</b>, in one function each so task 9 reuses them:</p>
+<ol class="band">
+<li><b>Start:</b> 64-bit Windows only; Administrator rights (<code>RequestExecutionLevel admin</code>, <code>UserInfo</code> check). Apps &amp; features key <code>HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareCraft</code>: if its <code>VersionNumber</code> is higher, refuse (exit 3, message names both versions); if present otherwise, upgrade.</li>
+<li><b>First install:</b> copy the program; <code>install-windows prepare</code>; then one of: bring-over (<code>install-windows bring-over</code>); state already holding <code>sharecraft.env</code> (setup with no options, Review focus 2); <code>/SETUP=later</code> (skip setup); otherwise <code>setup</code> with options from the answers plus <code>--scanner-port auto</code> (and <code>--no-admin</code> when silent), passwords by <code>ExecWithInput</code>. Then <code>prepare --final</code>, <code>register</code>, <code>firewall</code>, <code>start</code> (not with <code>/SETUP=later</code>), and the Apps &amp; features entry (<code>DisplayName</code> ShareCraft, <code>DisplayVersion</code>, <code>VersionNumber</code>, <code>Publisher</code> ThineCraft, <code>InstallLocation</code>, <code>UninstallString</code>, <code>QuietUninstallString</code> with <code>/S</code>, <code>NoModify</code>, <code>NoRepair</code>, <code>EstimatedSize</code>).</li>
+<li><b>Upgrade:</b> no pages; <code>install-windows stop</code>; remove <code>$INSTDIR\web</code>, <code>editors</code>, <code>pgsql</code> and the exe; copy the new program; <code>prepare --final</code>, <code>register</code>, <code>firewall</code>, <code>start</code>; update the entry.</li>
+<li><b>Failure</b> of any step: the message names <code>C:\ProgramData\ShareCraft\logs</code>; exit 2. Nothing is deleted from the state folder.</li>
+<li><b>Uninstall:</b> <code>install-windows unregister</code>; remove the program folder and the entry; unless silent, ask &ldquo;Also delete the database and all ShareCraft files?&rdquo; (<code>MB_DEFBUTTON2</code>, No first) and only on Yes remove <code>$COMMONAPPDATA\ShareCraft</code>.</li>
+<li><code>/S /DATABASE=existing</code> without <code>/SETUP=later</code> refuses (Q7), exit 2.</li>
+</ol>
+<p><b><code>ExecWithInput</code></b> (<code>exec-with-input.nsh</code>): <code>!insertmacro ExecWithInput &lt;command line&gt; &lt;input&gt; &lt;output file&gt;</code>, leaving the exit code on the stack. With <code>System::Call</code>: <code>CreatePipe</code> (inheritable read end, <code>SetHandleInformation</code> clears the write end&rsquo;s inherit flag), the output file opened for append and inheritable for stdout and stderr, <code>CreateProcessW</code> with <code>STARTF_USESTDHANDLES</code> and <code>CREATE_NO_WINDOW</code>, the input converted with <code>WideCharToMultiByte(CP_UTF8)</code> and written, the write end closed, <code>WaitForSingleObject</code>, <code>GetExitCodeProcess</code>, every handle closed. The caller empties its password variables after the call. Lines are joined with <code>\n</code>.</p>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> in <code>installer.rs</code>:
+<pre>version_number("0.2.0") == "0.2.0.0"; version_number("0.1.0-abc1234") == "0.1.0.0"; version_number("0.1.0-abc1234-modified") == "0.1.0.0"
+makensis_args(..., test_build=true) contains "/DTEST_BUILD" and ends with the .nsi path
+stage Installer layout on fake sources: "sharecraft-server.exe" at the root, no "bin", no "xtask.exe", no "Install ShareCraft.cmd"; editors absent with editors=false
+stage Zip layout unchanged (the existing package tests still pass)</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p xtask installer package</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b> the xtask side, then the NSIS script (Modern UI 2, <code>Unicode true</code>, <code>SetCompressor /SOLID lzma</code>, <code>SetShellVarContext all</code>, <code>SetRegView 64</code>, options read with <code>GetOptions</code> from <code>FileFunc.nsh</code>, versions with <code>VersionCompare</code> from <code>WordFunc.nsh</code>; a test build says &ldquo;test build, no editors&rdquo; in its title).</li>
+<li>[ ] <b>Step 4.</b> Compile <code>tests/exec-with-input.nsi</code> locally with the Tauri copy of <code>makensis</code> and run it: it pipes <code>pä ss "q" %x% &amp;y 🙂</code> and a second line to <code>python -c "import sys; open(sys.argv[1],'wb').write(sys.stdin.buffer.read())" &lt;file&gt;</code> and its exit code is 0; the file&rsquo;s bytes equal the UTF-8 of both lines joined by <code>\n</code>. (Installs nothing.)</li>
+<li>[ ] <b>Step 5.</b> Run <code>cargo xtask installer --without-editors</code> locally (output on <code>J:</code>); expect the <code>.exe</code> and <code>.sha256</code>. Do not run the installer.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>cargo xtask installer: the NSIS installer's install, upgrade and uninstall</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 9: the installer&rsquo;s pages (design 4.4 pages, 4.5 step 1)</h2>
+<p><b>Files:</b> create <code>packaging/windows-installer/pages.nsh</code>; modify <code>sharecraft.nsi</code>.</p>
+<p>The pages of design 4.4, made with <code>nsDialogs</code>, each filling the same variables as the options of task 8:</p>
+<ol class="band">
+<li><b>Welcome:</b> ShareCraft &lt;version&gt;. If <code>%LOCALAPPDATA%\ShareCraft\.env</code> of the user running the installer exists: &ldquo;Bring over the ShareCraft you already have (keeps everything)&rdquo;, ticked; also a button &ldquo;Bring over from another folder&hellip;&rdquo; (folder picker) and an account box for <code>BRINGOVERUSER</code>. On leaving with bringing over chosen, run <code>bring-over --check-only</code> (exe extracted to <code>$PLUGINSDIR</code>); a refusal stays on the page with its message; libraries without a share login are listed with &ldquo;They will stop working until each has a stored share login. Continue?&rdquo; (D586).</li>
+<li><b>Database</b>, <b>Existing database</b> (Host, Port 5432, Database, Account, Password, Require TLS; leaving runs <code>setup --check-only --database existing &hellip;</code> with the password by <code>ExecWithInput</code>; failure stays on the page showing setup&rsquo;s message).</li>
+<li><b>Address</b> (the three choices of design 4.4; the HTTPS choice shows email, Let&rsquo;s Encrypt or certificate and key file pickers; leaving checks an address starts with <code>https://</code> and the files exist).</li>
+<li><b>Administrator</b> (email, password, password again; leaving checks they match, then <code>setup --check-only --admin-email &hellip;</code>).</li>
+<li><b>Install</b> (progress), then the finish page with &ldquo;Open ShareCraft&rdquo; ticked, opening <code>install-windows open-address</code>&rsquo;s answer. Bringing over: the finish page names the old folders and says they can be deleted once the new install is checked.</li>
+</ol>
+<p>Database and Administrator are skipped when bringing over, when the state folder already holds <code>sharecraft.env</code> (a line on Welcome says the existing ShareCraft data will be used), and on upgrade (all pages skipped).</p>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> Write the pages; the command lines come from the task 8 functions, so the silent tests of task 10 cover them.</li>
+<li>[ ] <b>Step 2.</b> Compile with <code>makensis</code> (no warnings treated as errors: <code>/WX</code>); expect success.</li>
+<li>[ ] <b>Step 3.</b> Commit: <code>Windows installer pages: database, address, administrator, bringing over</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 10: installer tests on GitHub (Q14)</h2>
+<p><b>Files:</b> create <code>packaging/windows-installer/tests/installer.Tests.ps1</code>; modify <code>.github/workflows/check.yml</code> (<code>wasm</code> uploads <code>web/pkg</code> as an artifact; <code>windows</code> needs <code>wasm</code>, downloads it, uses <code>SHARECRAFT_PG_DIR=$env:PGROOT</code>, finds <code>makensis</code> or runs <code>choco install nsis -y</code>, runs <code>cargo xtask installer --without-editors --out $env:RUNNER_TEMP\installer</code>, then Pester 5 on the test file).</p>
+<p>One ordered <code>Describe</code>; each test assumes the ones before it passed. Sign-in checks use the API the web sign-in page uses.</p>
+<ol class="band">
+<li>Compiled <code>exec-with-input.nsi</code> passes the task 8 text byte for byte (Review focus 3).</li>
+<li><code>/S</code>: exit 0; ShareCraft, ShareCraftPostgreSQL and ShareCraftScanner Running under <code>NT SERVICE\&hellip;</code>; <code>http://127.0.0.1:8787/</code> answers below 500; <code>icacls</code> on <code>sharecraft.env</code> shows no Users, Authenticated Users or Everyone; the Apps &amp; features entry exists; the install log holds no line containing <code>postgres://</code>.</li>
+<li><code>sharecraft-server add-user --email admin@example.test --name Admin --admin</code> with a test password on standard input; signing in works.</li>
+<li>Review focus 1: <code>setup --live-editors gridcraft</code> as administrator with the services running exits 0; restarting ShareCraft brings it back to Running.</li>
+<li>Upgrade: the same installer <code>/S</code> again: exit 0, Running, the administrator still signs in.</li>
+<li>Review focus 5: stop ShareCraft, hold <code>127.0.0.1:8787</code>, upgrade <code>/S</code>: exit 2, the output names the logs folder; release the port; ShareCraft starts.</li>
+<li>Older over newer: <code>VersionNumber</code> set to <code>99.0.0.0</code>: exit 3, program files unchanged; restore it.</li>
+<li>Uninstall <code>/S</code>: services, firewall rules, program folder and entry gone; <code>C:\ProgramData\ShareCraft\db</code> and <code>data</code> remain.</li>
+<li>Review focus 2: install <code>/S</code> again: exit 0; <code>db\PG_VERSION</code>&rsquo;s time unchanged; the administrator still signs in.</li>
+<li>HTTPS with own files: uninstall, remove the state folder (made by these tests), install <code>/S /ADDRESS=https /PUBLIC=https://localhost /TLS=files /CERT=&hellip; /KEY=&hellip;</code> with a self-signed certificate made by the test: rule &ldquo;ShareCraft HTTPS&rdquo; on 443 and 80; <code>https://127.0.0.1/</code> answers (certificate check off); uninstall removes the rule.</li>
+<li>Bringing over (Review focus 4): uninstall, remove the state folder; make a zip-style install under a test <code>LOCALAPPDATA</code> folder (cluster made with the runner&rsquo;s <code>initdb</code>, <code>.env</code>, <code>settings.cmd</code> written as <code>common.ps1</code> writes it, the zip&rsquo;s <code>scripts\</code>, a file in <code>data\</code>, an administrator made with <code>add-user</code>, the cluster running, a <code>ShareCraft.lnk</code> in Startup, <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code> in <code>HKCU\Environment</code>). First a copy with <code>PG_VERSION</code> changed to another major: <code>/S /BRINGOVER=</code> exits 2, the old cluster runs, the shortcut is in Startup, the state folder holds no <code>db</code>. Then the real one: exit 0, Running, the administrator signs in, the settings file has <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code> and the old address, the shortcut is <code>ShareCraft-startup.lnk.off</code>, the old folders&rsquo; file counts are unchanged.</li>
+<li>Clean up what the tests made.</li>
+</ol>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> Write the workflow changes and the tests.</li>
+<li>[ ] <b>Step 2.</b> Check locally only what installs nothing: the Pester file parses (<code>[System.Management.Automation.Language.Parser]::ParseFile</code>) and the workflow is valid YAML. The run itself happens when the owner pushes.</li>
+<li>[ ] <b>Step 3.</b> Commit: <code>CI: build the Windows installer and test install, upgrade, uninstall and bringing over</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 11: README and BUILDING (design 4.9, D582)</h2>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> README &ldquo;Install&rdquo; section, Windows part: download <code>ShareCraft-Setup-&lt;version&gt;.exe</code> from Releases; SmartScreen &ldquo;More info&rdquo; then &ldquo;Run anyway&rdquo;, and checking the SHA-256 with <code>Get-FileHash</code>; the questions; HTTPS choices (Let&rsquo;s Encrypt needs ports 443 and 80 reachable and the name pointing at the server; the Azure network security group is the administrator&rsquo;s job); where things are kept; upgrading; removing; silent install with its options, <code>/SETUP=later</code> and <code>add-user</code>; bringing over a zip install; file-share libraries need a stored share login under the service (D586). Leave a placeholder heading for Linux (plan 3).</li>
+<li>[ ] <b>Step 2.</b> <code>BUILDING.html</code>: the installer section (<code>cargo xtask installer</code>, <code>install-windows</code> actions, the services and their accounts, <code>SHARECRAFT_SCANNER_PORT</code>, <code>setup --check-only</code> and <code>--scanner-port</code>, the listener limits); fix the stale lines the Plan 1 review parked: &sect;32 &ldquo;production stays off&rdquo;, &sect;42 and &sect;47 &ldquo;not merged&rdquo;, &sect;48 should say an existing <code>SHARECRAFT_DATA</code> wins; and the upgrade note that <code>sslmode</code> now negotiates TLS (<code>sslmode=disable</code> to avoid it).</li>
+<li>[ ] <b>Step 3.</b> Commit: <code>Document the Windows installer</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 12: by hand on this PC (owner&rsquo;s yes first)</h2>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> After CI is green, ask the owner before installing anything here. With a yes: build the full installer with editors (<code>cargo xtask installer</code>, output <code>J:\sharecraft-installer</code>) and start it through WMI so its window shows on the owner&rsquo;s desktop; the owner clicks through own PostgreSQL, &ldquo;Only on this computer&rdquo;, an administrator.</li>
+<li>[ ] <b>Step 2.</b> Check together: the site at <code>http://127.0.0.1:8787</code>, a document in each editor, the Admin centre&rsquo;s HTTPS line (Plan 1 T7, never checked in a browser), Apps &amp; features, the three services, the event log after a stop.</li>
+<li>[ ] <b>Step 3.</b> Uninstall; ask the owner whether to delete the data at the prompt.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 13: melli (owner&rsquo;s yes first; design 4.5)</h2>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> With the owner&rsquo;s yes: back up melli with the <code>melli-backup-*.ps1</code> routine; copy the installer over SSH; run <code>bring-over --check-only</code> and show the owner any file-share library without a share login (D586) before going on.</li>
+<li>[ ] <b>Step 2.</b> Run the installer <code>/S /BRINGOVER=&lt;melli&rsquo;s ShareCraft folder&gt;</code> through WMI over SSH. Check the site through Cloudflare, sign-in, and live editing in GridCraft, WordCraft and PdfCraft.</li>
+<li>[ ] <b>Step 3.</b> Leave the old folders and the backup until the owner says to delete them. Update the memory note on melli.</li>
+</ul>
+
+<h2>After the tasks</h2>
+<ul class="band">
+<li>Tasks 1&ndash;11 run first; then ask the owner to push <code>installers</code> so the <code>windows</code> job runs. Tasks 12 and 13 come after a green run and each needs its own yes; merging into main needs a yes too.</li>
+<li>Left for later, not this plan: a new PostgreSQL major version (pg_upgrade and the superuser it needs) &mdash; the installer refuses a different major version until then; the release workflow and publishing (plan 3); Linux (plan 3).</li>
+</ul>
+</main>
+</body>
+</html>
