@@ -279,12 +279,10 @@ async fn websocket_upgrade_over_tls() {
     let doc = DocId(Uuid::new_v4());
     server.give_access(doc, &user).await;
 
-    let tls = tls_connect(&pki, server.addr, &[b"http/1.1"]).await.unwrap();
-    let url = format!(
-        "wss://localhost:{}/ws/docs/{}",
-        server.addr.port(),
-        doc.0
-    );
+    let tls = tls_connect(&pki, server.addr, &[b"http/1.1"])
+        .await
+        .unwrap();
+    let url = format!("wss://localhost:{}/ws/docs/{}", server.addr.port(), doc.0);
     let mut request = url.into_client_request().unwrap();
     request.headers_mut().insert(
         ORIGIN,
@@ -318,7 +316,11 @@ async fn redirect_get_and_head() {
     let url = format!("http://{addr}/s/abc?x=1");
     for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
         let response = client.request(method.clone(), &url).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT, "{method}");
+        assert_eq!(
+            response.status(),
+            StatusCode::PERMANENT_REDIRECT,
+            "{method}"
+        );
         assert_eq!(
             response.headers().get(LOCATION).unwrap(),
             "https://share.example.com/s/abc?x=1"
@@ -361,7 +363,11 @@ async fn serve_starts_the_redirect() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     let response = loop {
-        match client.get(format!("http://{redirect}/l/x?y=2")).send().await {
+        match client
+            .get(format!("http://{redirect}/l/x?y=2"))
+            .send()
+            .await
+        {
             Ok(response) => break response,
             Err(e) if Instant::now() < deadline => {
                 let _ = e;

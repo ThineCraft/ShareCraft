@@ -6,19 +6,29 @@ use axum::Router;
 use axum::http::header::LOCATION;
 use axum::http::{HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
+use std::time::Duration;
+
 use tokio::net::TcpListener;
 
 use crate::deployment::PublicUrl;
 
 /// Answers every connection on `listener` with a redirect to `public` until the task is
-/// stopped. A failure of the listener itself is printed; it never stops the HTTPS server.
+/// stopped, with each request head limited to [`HEADER_READ_TIMEOUT`]. A failure of the
+/// listener itself is printed; it never stops the HTTPS server.
+///
+/// [`HEADER_READ_TIMEOUT`]: crate::http_server::HEADER_READ_TIMEOUT
 pub async fn serve_redirect(listener: TcpListener, public: PublicUrl) {
+    serve_redirect_with_limit(listener, public, crate::http_server::HEADER_READ_TIMEOUT).await;
+}
+
+/// [`serve_redirect`] with the header-read limit `limit` (shorter in tests).
+async fn serve_redirect_with_limit(listener: TcpListener, public: PublicUrl, limit: Duration) {
     let origin = public.origin().to_owned();
     let app = Router::new().fallback(move |method: Method, uri: Uri| {
         let answer = redirect_answer(&origin, &method, &uri);
         async move { answer }
     });
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = crate::http_server::serve_with_limit(listener, app, limit).await {
         eprintln!("sharecraft-server: the HTTPS redirect stopped: {e}");
     }
 }
@@ -78,6 +88,19 @@ mod tests {
             location(Method::GET, "//evil.example/x").1.unwrap(),
             "https://share.example.com//evil.example/x"
         );
+    }
+
+    // Half a request line, then nothing: the redirect closes the connection at the limit.
+    #[tokio::test]
+    async fn a_stalled_request_head_is_cut_off() {
+        use crate::http_server::tests::{LIMIT, half_request_is_cut_off};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let public = PublicUrl::parse("https://share.example.com").unwrap();
+        let serving = tokio::spawn(serve_redirect_with_limit(listener, public, LIMIT));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        half_request_is_cut_off(&mut stream).await;
+        serving.abort();
     }
 
     #[test]

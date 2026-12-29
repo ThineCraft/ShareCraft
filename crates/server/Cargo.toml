@@ -42,6 +42,10 @@ getrandom = "0.4.3"
 gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 # Webhook signatures (HMAC-SHA256, checked in constant time).
 hmac = "0.13.0"
+# HTTP/1.1 with a timer for the listeners that face the internet directly (own HTTPS and the
+# redirect), so every request head is time-limited; axum::serve sets no timer.
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 protocol = { path = "../protocol" }
 records = { path = "../records" }
@@ -68,6 +72,7 @@ time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
+tower-service = "0.3.3"
 uuid = { version = "1.29.2", features = ["v4"] }
 # The expiry date of a certificate.
 x509-parser = "0.18.1"

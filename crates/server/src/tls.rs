@@ -35,7 +35,7 @@ pub const HTTP_1_1: &[u8] = b"http/1.1";
 pub const ACME_TLS_1: &[u8] = b"acme-tls/1";
 /// How many finished handshakes may wait for `axum::serve` to take them.
 const QUEUE: usize = 64;
-/// Failed handshakes are reported at most this often, as one count.
+/// Handshakes that did not complete are reported at most this often, as one count.
 const FAILURE_REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// Why a certificate could not be loaded or TLS set up. Messages name files, never their
@@ -156,7 +156,10 @@ impl ChallengeSlot {
     /// The challenge certificate, while one is set.
     #[must_use]
     pub fn get(&self) -> Option<Arc<CertifiedKey>> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -258,7 +261,7 @@ fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
     })
 }
 
-/// The count of failed handshakes, reported at most once every [`FAILURE_REPORT_EVERY`].
+/// The count of handshakes that did not complete (failed, timed out or closed), reported at most once every [`FAILURE_REPORT_EVERY`].
 #[derive(Default)]
 struct HandshakeFailures(Mutex<FailureCount>);
 
@@ -383,7 +386,7 @@ fn is_connection_error(e: &std::io::Error) -> bool {
 }
 
 /// Runs the handshake of `stream` from `peer` under [`HANDSHAKE_TIMEOUT`] and queues the
-/// connection for `axum::serve`. A failed or slow handshake closes the connection and is
+/// connection for the HTTP server. A failed, closed or slow handshake closes the connection and is
 /// counted; an `acme-tls/1` connection is closed once the handshake is done.
 async fn handshake(
     stream: TcpStream,
@@ -404,8 +407,8 @@ async fn handshake(
         Ok(Err(_)) | Err(_) => {
             if let Some(count) = failures.note(Instant::now()) {
                 eprintln!(
-                    "sharecraft-server: {count} HTTPS connection(s) failed or timed out in the \
-                     TLS handshake since the last report (reported at most once a minute)"
+                    "sharecraft-server: {count} HTTPS connection(s) did not complete the TLS \
+                     handshake since the last report (reported at most once a minute)"
                 );
             }
         }

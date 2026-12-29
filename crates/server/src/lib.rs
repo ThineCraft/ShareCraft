@@ -32,6 +32,7 @@ pub mod graph_auth;
 pub mod graph_directory;
 pub mod graph_signin;
 pub mod graph_source;
+pub mod http_server;
 pub mod icap;
 pub mod libraries;
 pub mod library_events;
@@ -49,8 +50,8 @@ mod pdf_probe;
 pub mod photos;
 pub mod previews;
 mod projection;
-pub mod redirect;
 pub mod quickxor;
+pub mod redirect;
 mod room;
 pub mod s3;
 pub mod s3_sign;
@@ -101,7 +102,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::serve::ListenerExt as _;
 use collab_core::ids::{DocId, NodeId};
 use records::Db;
 use revisions::{BlobStore, RevisionStore};
@@ -1117,12 +1117,24 @@ fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
 }
 
 /// Binds the redirect listener at `addr` and serves it until the returned guard is dropped; if
-/// the address cannot be bound, says so and returns `None`.
+/// the address cannot be bound, or would share the HTTPS listener's port at `https_addr`, says
+/// so and returns `None`.
 async fn start_redirect(
     addr: SocketAddr,
+    https_addr: SocketAddr,
     public: deployment::PublicUrl,
 ) -> Option<lists::worker::AbortOnDrop> {
-    match TcpListener::bind(addr).await {
+    let bound = if clashes(addr, https_addr) {
+        // Windows lets a specific address bind a port a wildcard listener holds: never rely on
+        // the bind failing.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("the HTTPS listener uses {https_addr}"),
+        ))
+    } else {
+        TcpListener::bind(addr).await
+    };
+    match bound {
         Ok(listener) => {
             println!("Redirecting plain HTTP on {addr} to {public}");
             Some(lists::worker::AbortOnDrop::new(tokio::spawn(
@@ -1137,6 +1149,12 @@ async fn start_redirect(
             None
         }
     }
+}
+
+/// Whether listening at `a` and `b` would share a port: the same port, on the same address or
+/// with either on every address.
+fn clashes(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
 }
 
 /// [`serve_state`] once the HTTPS settings are checked.
@@ -1158,18 +1176,22 @@ async fn serve_with(
     let _holder = sharepoint_hold::start_holder(state.clone());
     // Watched SharePoint libraries are peeked at every few seconds.
     let _fast_checks = fast_check::spawn_fast_checks(state.clone());
-    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let app = router(state);
     let Some(https) = https else {
-        return axum::serve(listener, app).await;
+        return axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
     };
+    let https_addr = listener.local_addr()?;
     let _redirect = match https.redirect {
-        Some((addr, public)) => start_redirect(addr, public).await,
+        Some((addr, public)) => start_redirect(addr, https_addr, public).await,
         None => None,
     };
-    // `ConnectInfo<SocketAddr>` is implemented for a tapped listener whose address is a
-    // `SocketAddr`; the tap itself does nothing.
-    let listener = tls::TlsListener::new(listener, https.tls).tap_io(|_| {});
-    axum::serve(listener, app).await
+    // Nothing stands in front: every request head is time-limited (see `http_server`).
+    let listener = tls::TlsListener::new(listener, https.tls);
+    http_server::serve_bounded(listener, app).await
 }
 
 /// In development mode the server only ever listens on a loopback address. In production mode
@@ -1223,16 +1245,12 @@ mod tests {
         config.redirect_addr = None;
         let https = own_https(&config).unwrap().unwrap();
         assert!(https.redirect.is_none());
-        let app = Router::new()
-            .route(
-                "/peer",
-                get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
-                    peer.to_string()
-                }),
-            )
-            .into_make_service_with_connect_info::<SocketAddr>();
-        let listener = tls::TlsListener::new(tcp, https.tls).tap_io(|_| {});
-        let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+        let app = Router::new().route(
+            "/peer",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+        );
+        let listener = tls::TlsListener::new(tcp, https.tls);
+        let serving = tokio::spawn(http_server::serve_bounded(listener, app));
 
         // In clear, nothing is answered.
         let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1333,6 +1351,35 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let err = serve(config, listener).await.unwrap_err();
         assert!(err.to_string().contains("SHARECRAFT_PUBLIC_URL"));
+    }
+
+    // Windows would let 127.0.0.1:443 bind beside 0.0.0.0:443, so the clash is worked out
+    // before binding.
+    #[test]
+    fn a_redirect_on_the_https_port_clashes() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(clashes(at("0.0.0.0:443"), at("0.0.0.0:443")));
+        assert!(clashes(at("127.0.0.1:443"), at("0.0.0.0:443")));
+        assert!(clashes(at("0.0.0.0:443"), at("10.0.0.2:443")));
+        assert!(clashes(at("[::]:443"), at("127.0.0.1:443")));
+        assert!(clashes(at("10.0.0.2:80"), at("10.0.0.2:80")));
+        assert!(!clashes(at("0.0.0.0:80"), at("0.0.0.0:443")));
+        assert!(!clashes(at("127.0.0.1:443"), at("10.0.0.2:443")));
+    }
+
+    // A clash is reported and skipped without binding; serving goes on.
+    #[tokio::test]
+    async fn a_clashing_redirect_is_skipped_before_binding() {
+        // Free a moment ago; with no clash check this specific address could be bound.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let wildcard = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), free.port());
+        let public = deployment::PublicUrl::parse("https://share.example.com").unwrap();
+        assert!(start_redirect(free, wildcard, public).await.is_none());
+        // Nothing was bound: the port is still free.
+        assert!(std::net::TcpListener::bind(free).is_ok());
     }
 
     // `serve` applies this to the listener's address. A real non-loopback listener is not
