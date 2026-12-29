@@ -54,7 +54,7 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <li>Uninstall never deletes the database or files unless the administrator says yes to &ldquo;Also delete the database and all ShareCraft files?&rdquo; (default No); a silent uninstall never does (D566). Bringing over copies, never moves, and leaves the old folders (D565).</li>
 <li>An older installer over a newer install refuses. Not code-signed (D574).</li>
 <li>Subagents and scripts: PowerShell only, never the Bash tool or Monitor. Cargo targets and logs on <code>J:</code> (<code>CARGO_TARGET_DIR=J:\cargo-target\sharecraft-installers</code>, <code>CARGO_INCREMENTAL=0</code>, <code>CARGO_PROFILE_DEV_DEBUG=0</code>, <code>CARGO_PROFILE_TEST_DEBUG=0</code>, <code>-j 4</code>), never <code>C:</code>. Tests that need real file permissions use <code>H:\</code> (NTFS), not <code>J:</code> (exFAT).</li>
-<li>Nothing in this plan installs a service, a firewall rule or a program on this PC or on melli; that happens on GitHub&rsquo;s machines. Tasks 12 and 13 do it here and on melli, each only after the owner&rsquo;s yes.</li>
+<li>Nothing in this plan installs a service, a firewall rule or a program on this PC or on melli; that happens on GitHub&rsquo;s machines. Tasks 13 and 14 do it here and on melli, each only after the owner&rsquo;s yes.</li>
 <li>Commit messages end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Commit on <code>installers</code>; never push or merge.</li>
 <li>The workspace lints hold (no <code>unwrap</code>, <code>expect</code>, <code>panic</code>, indexing). Unsafe code only in a module that says so, as <code>settings_file::acl_windows</code> does. New dependencies must pass <code>cargo xtask licences</code>.</li>
 </ul>
@@ -62,11 +62,12 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <h2>Review focus</h2>
 <p>Inputs the design implies but no feature test would meet on its own; each has a test in the task named.</p>
 <ol class="band">
-<li>An administrator runs <code>sharecraft-server setup --live-editors &hellip;</code> again after the install, with the services running: it must work, and the rewritten settings file must still be readable by the ShareCraft service and by no one else (task 5 permissions, task 10 test 4).</li>
-<li>Installing again after an uninstall that kept the data: the installer uses the existing <code>C:\ProgramData\ShareCraft</code>, makes no new database and asks for no administrator (tasks 8, 10 test 9).</li>
-<li>Passwords with spaces, quotes, <code>%</code>, <code>&amp;</code>, non-ASCII letters and emoji reach <code>setup</code> byte for byte through the NSIS pipe (tasks 8, 10 test 1).</li>
-<li>Bringing over when something goes wrong after the old ShareCraft was stopped (different PostgreSQL major version, copy that does not match): the old ShareCraft runs again, its start-at-sign-in is back, and nothing is left in <code>C:\ProgramData\ShareCraft</code> (tasks 7, 10 test 11).</li>
-<li>An upgrade after which ShareCraft does not come back (its port taken): the installer says so, names the log file and exits with code 2; the database and settings are untouched and the services stay registered (tasks 6, 10 test 6).</li>
+<li>An administrator runs <code>sharecraft-server setup --live-editors &hellip;</code> again after the install, with the services running: it must work, and the rewritten settings file must still be readable by the ShareCraft service and by no one else (task 5 permissions, task 11 test 4).</li>
+<li>Installing again after an uninstall that kept the data: the installer uses the existing <code>C:\ProgramData\ShareCraft</code>, makes no new database and asks for no administrator (tasks 8, 11 test 9).</li>
+<li>Passwords with spaces, quotes, <code>%</code>, <code>&amp;</code>, non-ASCII letters and emoji reach <code>setup</code> byte for byte through the NSIS pipe (tasks 8, 11 test 1).</li>
+<li>Bringing over when something goes wrong after the old ShareCraft was stopped (different PostgreSQL major version, copy that does not match): the old ShareCraft runs again, its start-at-sign-in is back, and nothing is left in <code>C:\ProgramData\ShareCraft</code> (tasks 7, 11 test 11).</li>
+<li>An upgrade after which ShareCraft does not come back (its port taken): the installer says so, names the log file and exits with code 2; the database and settings are untouched and the services stay registered (tasks 6, 11 test 6).</li>
+<li>Uninstalling something only half there (a failed install, <code>/SETUP=later</code>, a second uninstall) must finish without error, and an uninstall must never delete files it did not install or the data unless the administrator said Yes (tasks 9, 11 tests 8, 12&ndash;14).</li>
 </ol>
 
 <h2>Rulings made in this plan</h2>
@@ -99,14 +100,14 @@ pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;f
 <tr><td><code>crates/server/src/setup.rs</code></td><td><code>--check-only</code>, <code>--scanner-port</code>, <code>..\pgsql\bin</code></td><td>2</td></tr>
 <tr><td><code>crates/server/src/tls.rs</code>, <code>redirect.rs</code></td><td>Connection limits</td><td>3</td></tr>
 <tr><td><code>crates/server/src/acme.rs</code></td><td>Account kept and replaced</td><td>4</td></tr>
-<tr><td><code>crates/server/src/install_windows.rs</code> (new) and <code>install_windows/acl.rs</code> (new, unsafe allowed), <code>services.rs</code>, <code>firewall.rs</code>, <code>bring_over.rs</code> (new)</td><td>The installer&rsquo;s system work</td><td>5, 6, 7</td></tr>
+<tr><td><code>crates/server/src/install_windows.rs</code> (new) and <code>install_windows/acl.rs</code> (new, unsafe allowed), <code>services.rs</code>, <code>firewall.rs</code>, <code>bring_over.rs</code> (new)</td><td>The installer&rsquo;s system work</td><td>5, 6, 7, 9</td></tr>
 <tr><td><code>crates/server/src/service_windows/run.rs</code></td><td><code>PRESHUTDOWN</code></td><td>6</td></tr>
-<tr><td><code>crates/server/tests/install_windows.rs</code> (new)</td><td>Administrator tests, run on GitHub</td><td>5, 6</td></tr>
+<tr><td><code>crates/server/tests/install_windows.rs</code> (new)</td><td>Administrator tests, run on GitHub</td><td>5, 6, 9</td></tr>
 <tr><td><code>xtask/src/package.rs</code>, <code>xtask/src/installer.rs</code> (new), <code>xtask/src/main.rs</code></td><td><code>cargo xtask installer</code></td><td>8</td></tr>
-<tr><td><code>packaging/windows-installer/sharecraft.nsi</code>, <code>exec-with-input.nsh</code>, <code>pages.nsh</code> (new)</td><td>The installer</td><td>8, 9</td></tr>
-<tr><td><code>packaging/windows-installer/tests/exec-with-input.nsi</code>, <code>installer.Tests.ps1</code> (new)</td><td>Installer tests</td><td>8, 10</td></tr>
-<tr><td><code>.github/workflows/check.yml</code></td><td><code>windows</code> job</td><td>5, 10</td></tr>
-<tr><td><code>README.md</code>, <code>BUILDING.html</code></td><td>Windows install steps, settings, stale lines</td><td>11</td></tr>
+<tr><td><code>packaging/windows-installer/sharecraft.nsi</code>, <code>exec-with-input.nsh</code>, <code>pages.nsh</code> (new)</td><td>The installer</td><td>8, 9, 10</td></tr>
+<tr><td><code>packaging/windows-installer/tests/exec-with-input.nsi</code>, <code>installer.Tests.ps1</code> (new)</td><td>Installer tests</td><td>8, 11</td></tr>
+<tr><td><code>.github/workflows/check.yml</code></td><td><code>windows</code> job</td><td>5, 11</td></tr>
+<tr><td><code>README.md</code>, <code>BUILDING.html</code></td><td>Windows install steps, settings, stale lines</td><td>12</td></tr>
 </tbody></table></div>
 
 <!-- ===================================================================== -->
@@ -301,7 +302,7 @@ carried_settings: settings.cmd ADDR beats a user SHARECRAFT_ADDR; user SHARECRAF
 compare_trees: equal trees → counts; one file shorter in to → Err naming that file's relative path and both sizes
 refuses_state_with_install; refuses_other_major (PG_VERSION "17" with a fake pg_ctl answering 18)</pre></li>
 <li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib bring_over</code>; expect failures.</li>
-<li>[ ] <b>Step 3. Implement.</b> The whole path runs on GitHub in task 10 test 11.</li>
+<li>[ ] <b>Step 3. Implement.</b> The whole path runs on GitHub in task 11 test 11.</li>
 <li>[ ] <b>Step 4.</b> Run; expect pass. Clippy clean.</li>
 <li>[ ] <b>Step 5.</b> Commit: <code>install-windows bring-over: copy a zip install into the service install</code>.</li>
 </ul>
@@ -318,14 +319,14 @@ pub fn makensis_args(version: &amp;str, number: &amp;str, stage: &amp;Path, out_
 //   writes ShareCraft-Setup-&lt;version&gt;.exe (with "-test" before .exe without editors) and &lt;name&gt;.sha256 ("&lt;hex&gt;  &lt;name&gt;")
 //   makensis: SHARECRAFT_MAKENSIS, else PATH, else C:\Program Files (x86)\NSIS\makensis.exe,
 //   else %LOCALAPPDATA%\tauri\NSIS\makensis.exe; refuse below 3.08 (from makensis /VERSION).</pre>
-<p><b>Installer options</b> (also what the pages of task 9 fill in): <code>/DATABASE=own|existing</code> (default own), <code>/ADDRESS=local|proxy|https</code> (default local), <code>/PUBLIC=&lt;url&gt;</code>, <code>/PROXIES=&lt;list&gt;</code> (default <code>127.0.0.1,::1</code>), <code>/TLS=acme|files</code>, <code>/EMAIL=&lt;acme email&gt;</code>, <code>/CERT=&lt;file&gt;</code>, <code>/KEY=&lt;file&gt;</code>, <code>/LIVEEDITORS=&lt;list&gt;</code>, <code>/SETUP=later</code>, <code>/BRINGOVER=&lt;folder&gt;</code>, <code>/BRINGOVERUSER=&lt;account&gt;</code>.</p>
-<p><b>What the installer does</b>, in one function each so task 9 reuses them:</p>
+<p><b>Installer options</b> (also what the pages of task 10 fill in): <code>/DATABASE=own|existing</code> (default own), <code>/ADDRESS=local|proxy|https</code> (default local), <code>/PUBLIC=&lt;url&gt;</code>, <code>/PROXIES=&lt;list&gt;</code> (default <code>127.0.0.1,::1</code>), <code>/TLS=acme|files</code>, <code>/EMAIL=&lt;acme email&gt;</code>, <code>/CERT=&lt;file&gt;</code>, <code>/KEY=&lt;file&gt;</code>, <code>/LIVEEDITORS=&lt;list&gt;</code>, <code>/SETUP=later</code>, <code>/BRINGOVER=&lt;folder&gt;</code>, <code>/BRINGOVERUSER=&lt;account&gt;</code>.</p>
+<p><b>What the installer does</b>, in one function each so task 10 reuses them:</p>
 <ol class="band">
 <li><b>Start:</b> 64-bit Windows only; Administrator rights (<code>RequestExecutionLevel admin</code>, <code>UserInfo</code> check). Apps &amp; features key <code>HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareCraft</code>: if its <code>VersionNumber</code> is higher, refuse (exit 3, message names both versions); if present otherwise, upgrade.</li>
 <li><b>First install:</b> copy the program; <code>install-windows prepare</code>; then one of: bring-over (<code>install-windows bring-over</code>); state already holding <code>sharecraft.env</code> (setup with no options, Review focus 2); <code>/SETUP=later</code> (skip setup); otherwise <code>setup</code> with options from the answers plus <code>--scanner-port auto</code> (and <code>--no-admin</code> when silent), passwords by <code>ExecWithInput</code>. Then <code>prepare --final</code>, <code>register</code>, <code>firewall</code>, <code>start</code> (not with <code>/SETUP=later</code>), and the Apps &amp; features entry (<code>DisplayName</code> ShareCraft, <code>DisplayVersion</code>, <code>VersionNumber</code>, <code>Publisher</code> ThineCraft, <code>InstallLocation</code>, <code>UninstallString</code>, <code>QuietUninstallString</code> with <code>/S</code>, <code>NoModify</code>, <code>NoRepair</code>, <code>EstimatedSize</code>).</li>
 <li><b>Upgrade:</b> no pages; <code>install-windows stop</code>; remove <code>$INSTDIR\web</code>, <code>editors</code>, <code>pgsql</code> and the exe; copy the new program; <code>prepare --final</code>, <code>register</code>, <code>firewall</code>, <code>start</code>; update the entry.</li>
 <li><b>Failure</b> of any step: the message names <code>C:\ProgramData\ShareCraft\logs</code>; exit 2. Nothing is deleted from the state folder.</li>
-<li><b>Uninstall:</b> <code>install-windows unregister</code>; remove the program folder and the entry; unless silent, ask &ldquo;Also delete the database and all ShareCraft files?&rdquo; (<code>MB_DEFBUTTON2</code>, No first) and only on Yes remove <code>$COMMONAPPDATA\ShareCraft</code>.</li>
+<li><b>Uninstall:</b> task 9. This task only writes <code>uninstall.exe</code> (<code>WriteUninstaller</code>) and points the entry at it.</li>
 <li><code>/S /DATABASE=existing</code> without <code>/SETUP=later</code> refuses (Q7), exit 2.</li>
 </ol>
 <p><b><code>ExecWithInput</code></b> (<code>exec-with-input.nsh</code>): <code>!insertmacro ExecWithInput &lt;command line&gt; &lt;input&gt; &lt;output file&gt;</code>, leaving the exit code on the stack. With <code>System::Call</code>: <code>CreatePipe</code> (inheritable read end, <code>SetHandleInformation</code> clears the write end&rsquo;s inherit flag), the output file opened for append and inheritable for stdout and stderr, <code>CreateProcessW</code> with <code>STARTF_USESTDHANDLES</code> and <code>CREATE_NO_WINDOW</code>, the input converted with <code>WideCharToMultiByte(CP_UTF8)</code> and written, the write end closed, <code>WaitForSingleObject</code>, <code>GetExitCodeProcess</code>, every handle closed. The caller empties its password variables after the call. Lines are joined with <code>\n</code>.</p>
@@ -339,11 +340,36 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 <li>[ ] <b>Step 3. Implement</b> the xtask side, then the NSIS script (Modern UI 2, <code>Unicode true</code>, <code>SetCompressor /SOLID lzma</code>, <code>SetShellVarContext all</code>, <code>SetRegView 64</code>, options read with <code>GetOptions</code> from <code>FileFunc.nsh</code>, versions with <code>VersionCompare</code> from <code>WordFunc.nsh</code>; a test build says &ldquo;test build, no editors&rdquo; in its title).</li>
 <li>[ ] <b>Step 4.</b> Compile <code>tests/exec-with-input.nsi</code> locally with the Tauri copy of <code>makensis</code> and run it: it pipes <code>pä ss "q" %x% &amp;y 🙂</code> and a second line to <code>python -c "import sys; open(sys.argv[1],'wb').write(sys.stdin.buffer.read())" &lt;file&gt;</code> and its exit code is 0; the file&rsquo;s bytes equal the UTF-8 of both lines joined by <code>\n</code>. (Installs nothing.)</li>
 <li>[ ] <b>Step 5.</b> Run <code>cargo xtask installer --without-editors</code> locally (output on <code>J:</code>); expect the <code>.exe</code> and <code>.sha256</code>. Do not run the installer.</li>
-<li>[ ] <b>Step 6.</b> Commit: <code>cargo xtask installer: the NSIS installer's install, upgrade and uninstall</code>.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>cargo xtask installer: the NSIS installer's install and upgrade</code>.</li>
 </ul>
 
 <!-- ===================================================================== -->
-<h2>Task 9: the installer&rsquo;s pages (design 4.4 pages, 4.5 step 1)</h2>
+<h2>Task 9: uninstall (D566)</h2>
+<p><b>Files:</b> modify <code>packaging/windows-installer/sharecraft.nsi</code> (the <code>Uninstall</code> section), <code>crates/server/src/install_windows/services.rs</code>, <code>crates/server/tests/install_windows.rs</code>.</p>
+<p><b>What uninstall does</b>, from Apps &amp; features or <code>uninstall.exe [/S]</code>:</p>
+<ol class="band">
+<li>Needs Administrator rights and 64-bit Windows, as the installer does.</li>
+<li><code>install-windows unregister</code>, run from <code>$INSTDIR</code> before anything is removed: stop ShareCraft, the scanner, then PostgreSQL, waiting up to 60 s for each; delete the three services (PostgreSQL&rsquo;s with <code>pg_ctl unregister -N</code> when <code>pg_ctl.exe</code> is there, otherwise through the service manager); remove the event source and both firewall rules. A piece already missing is not an error, so uninstalling after a failed install, an install with <code>/SETUP=later</code> or a second uninstall works.</li>
+<li>If a service cannot be stopped, stop the uninstall before removing anything: the message names the service; exit 2.</li>
+<li>Remove only what the installer put in <code>$INSTDIR</code> (<code>sharecraft-server.exe</code>, <code>web\</code>, <code>editors\</code>, <code>pgsql\</code>, <code>LICENCES.html</code>, <code>VERSION</code>, <code>uninstall.exe</code>), then <code>RMDir $INSTDIR</code> without <code>/r</code>: anything else someone put there stays, and the closing message says the folder was kept and why.</li>
+<li>Remove the Apps &amp; features entry.</li>
+<li>Unless silent, ask: &ldquo;Also delete the database and all ShareCraft files? This removes C:\ProgramData\ShareCraft (the database, documents, settings and logs) and cannot be undone.&rdquo; with <code>MB_YESNO|MB_DEFBUTTON2</code> (No first). Only on Yes, <code>RMDir /r $COMMONAPPDATA\ShareCraft</code>, naming anything that could not be removed. A silent uninstall never deletes them (D566). A test build only (<code>!ifdef TEST_BUILD</code>) also takes <code>/DELETEDATA=yes</code>, so CI can test the Yes path; a release build ignores it.</li>
+<li>When the data is kept, the closing message (and the log) names <code>C:\ProgramData\ShareCraft</code> and says installing again will use it.</li>
+<li>The folders of a brought-over zip install are not touched.</li>
+</ol>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> (admin tests, GitHub only):
+<pre>unregister_all_nothing_registered: unique names never registered → Ok
+unregister_all_running_service: a running test scanner service → stopped and deleted, its port free afterwards
+unregister_all_twice: second call → Ok</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib install_windows</code> locally; the admin tests run on GitHub.</li>
+<li>[ ] <b>Step 3. Implement</b> the changes to <code>unregister_all</code> and the <code>Uninstall</code> section.</li>
+<li>[ ] <b>Step 4.</b> Compile with <code>makensis /WX</code>, as a test build and a release build; expect success.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Windows installer: uninstall that keeps the data unless asked</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 10: the installer&rsquo;s pages (design 4.4 pages, 4.5 step 1)</h2>
 <p><b>Files:</b> create <code>packaging/windows-installer/pages.nsh</code>; modify <code>sharecraft.nsi</code>.</p>
 <p>The pages of design 4.4, made with <code>nsDialogs</code>, each filling the same variables as the options of task 8:</p>
 <ol class="band">
@@ -355,13 +381,13 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 </ol>
 <p>Database and Administrator are skipped when bringing over, when the state folder already holds <code>sharecraft.env</code> (a line on Welcome says the existing ShareCraft data will be used), and on upgrade (all pages skipped).</p>
 <ul class="band">
-<li>[ ] <b>Step 1.</b> Write the pages; the command lines come from the task 8 functions, so the silent tests of task 10 cover them.</li>
+<li>[ ] <b>Step 1.</b> Write the pages; the command lines come from the task 8 functions, so the silent tests of task 11 cover them.</li>
 <li>[ ] <b>Step 2.</b> Compile with <code>makensis</code> (no warnings treated as errors: <code>/WX</code>); expect success.</li>
 <li>[ ] <b>Step 3.</b> Commit: <code>Windows installer pages: database, address, administrator, bringing over</code>.</li>
 </ul>
 
 <!-- ===================================================================== -->
-<h2>Task 10: installer tests on GitHub (Q14)</h2>
+<h2>Task 11: installer tests on GitHub (Q14)</h2>
 <p><b>Files:</b> create <code>packaging/windows-installer/tests/installer.Tests.ps1</code>; modify <code>.github/workflows/check.yml</code> (<code>wasm</code> uploads <code>web/pkg</code> as an artifact; <code>windows</code> needs <code>wasm</code>, downloads it, uses <code>SHARECRAFT_PG_DIR=$env:PGROOT</code>, finds <code>makensis</code> or runs <code>choco install nsis -y</code>, runs <code>cargo xtask installer --without-editors --out $env:RUNNER_TEMP\installer</code>, then Pester 5 on the test file).</p>
 <p>One ordered <code>Describe</code>; each test assumes the ones before it passed. Sign-in checks use the API the web sign-in page uses.</p>
 <ol class="band">
@@ -372,10 +398,13 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 <li>Upgrade: the same installer <code>/S</code> again: exit 0, Running, the administrator still signs in.</li>
 <li>Review focus 5: stop ShareCraft, hold <code>127.0.0.1:8787</code>, upgrade <code>/S</code>: exit 2, the output names the logs folder; release the port; ShareCraft starts.</li>
 <li>Older over newer: <code>VersionNumber</code> set to <code>99.0.0.0</code>: exit 3, program files unchanged; restore it.</li>
-<li>Uninstall <code>/S</code>: services, firewall rules, program folder and entry gone; <code>C:\ProgramData\ShareCraft\db</code> and <code>data</code> remain.</li>
+<li>Uninstall <code>/S</code> with the services running and a file <code>note.txt</code> the test put in the program folder: exit 0; the three services, the firewall rules, the event source key, <code>uninstall.exe</code> and the Apps &amp; features entry are gone; the program folder holds only <code>note.txt</code>; <code>C:\ProgramData\ShareCraft\db</code>, <code>data</code> and <code>sharecraft.env</code> remain unchanged (file count and sizes). Running the uninstaller a second time (a copy kept by the test) exits 0.</li>
 <li>Review focus 2: install <code>/S</code> again: exit 0; <code>db\PG_VERSION</code>&rsquo;s time unchanged; the administrator still signs in.</li>
 <li>HTTPS with own files: uninstall, remove the state folder (made by these tests), install <code>/S /ADDRESS=https /PUBLIC=https://localhost /TLS=files /CERT=&hellip; /KEY=&hellip;</code> with a self-signed certificate made by the test: rule &ldquo;ShareCraft HTTPS&rdquo; on 443 and 80; <code>https://127.0.0.1/</code> answers (certificate check off); uninstall removes the rule.</li>
 <li>Bringing over (Review focus 4): uninstall, remove the state folder; make a zip-style install under a test <code>LOCALAPPDATA</code> folder (cluster made with the runner&rsquo;s <code>initdb</code>, <code>.env</code>, <code>settings.cmd</code> written as <code>common.ps1</code> writes it, the zip&rsquo;s <code>scripts\</code>, a file in <code>data\</code>, an administrator made with <code>add-user</code>, the cluster running, a <code>ShareCraft.lnk</code> in Startup, <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code> in <code>HKCU\Environment</code>). First a copy with <code>PG_VERSION</code> changed to another major: <code>/S /BRINGOVER=</code> exits 2, the old cluster runs, the shortcut is in Startup, the state folder holds no <code>db</code>. Then the real one: exit 0, Running, the administrator signs in, the settings file has <code>SHARECRAFT_LIVE_EDITORS=gridcraft</code> and the old address, the shortcut is <code>ShareCraft-startup.lnk.off</code>, the old folders&rsquo; file counts are unchanged.</li>
+<li>Uninstall with deletion: uninstall the brought-over install with <code>/S /DELETEDATA=yes</code> (test build): exit 0; <code>C:\ProgramData\ShareCraft</code> is gone; the old zip folders and <code>ShareCraft-startup.lnk.off</code> are untouched.</li>
+<li>Uninstall after <code>/S /DATABASE=existing /SETUP=later</code> (services registered, never started, no database): exit 0, services gone, the state folder kept.</li>
+<li>Uninstall after a failed install: install <code>/S</code> with <code>127.0.0.1:8787</code> held so the start fails (exit 2); uninstall <code>/S</code> exits 0 and leaves no service or firewall rule.</li>
 <li>Clean up what the tests made.</li>
 </ol>
 <ul class="band">
@@ -385,7 +414,7 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 </ul>
 
 <!-- ===================================================================== -->
-<h2>Task 11: README and BUILDING (design 4.9, D582)</h2>
+<h2>Task 12: README and BUILDING (design 4.9, D582)</h2>
 <ul class="band">
 <li>[ ] <b>Step 1.</b> README &ldquo;Install&rdquo; section, Windows part: download <code>ShareCraft-Setup-&lt;version&gt;.exe</code> from Releases; SmartScreen &ldquo;More info&rdquo; then &ldquo;Run anyway&rdquo;, and checking the SHA-256 with <code>Get-FileHash</code>; the questions; HTTPS choices (Let&rsquo;s Encrypt needs ports 443 and 80 reachable and the name pointing at the server; the Azure network security group is the administrator&rsquo;s job); where things are kept; upgrading; removing; silent install with its options, <code>/SETUP=later</code> and <code>add-user</code>; bringing over a zip install; file-share libraries need a stored share login under the service (D586). Leave a placeholder heading for Linux (plan 3).</li>
 <li>[ ] <b>Step 2.</b> <code>BUILDING.html</code>: the installer section (<code>cargo xtask installer</code>, <code>install-windows</code> actions, the services and their accounts, <code>SHARECRAFT_SCANNER_PORT</code>, <code>setup --check-only</code> and <code>--scanner-port</code>, the listener limits); fix the stale lines the Plan 1 review parked: &sect;32 &ldquo;production stays off&rdquo;, &sect;42 and &sect;47 &ldquo;not merged&rdquo;, &sect;48 should say an existing <code>SHARECRAFT_DATA</code> wins; and the upgrade note that <code>sslmode</code> now negotiates TLS (<code>sslmode=disable</code> to avoid it).</li>
@@ -393,7 +422,7 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 </ul>
 
 <!-- ===================================================================== -->
-<h2>Task 12: by hand on this PC (owner&rsquo;s yes first)</h2>
+<h2>Task 13: by hand on this PC (owner&rsquo;s yes first)</h2>
 <ul class="band">
 <li>[ ] <b>Step 1.</b> After CI is green, ask the owner before installing anything here. With a yes: build the full installer with editors (<code>cargo xtask installer</code>, output <code>J:\sharecraft-installer</code>) and start it through WMI so its window shows on the owner&rsquo;s desktop; the owner clicks through own PostgreSQL, &ldquo;Only on this computer&rdquo;, an administrator.</li>
 <li>[ ] <b>Step 2.</b> Check together: the site at <code>http://127.0.0.1:8787</code>, a document in each editor, the Admin centre&rsquo;s HTTPS line (Plan 1 T7, never checked in a browser), Apps &amp; features, the three services, the event log after a stop.</li>
@@ -401,7 +430,7 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 </ul>
 
 <!-- ===================================================================== -->
-<h2>Task 13: melli (owner&rsquo;s yes first; design 4.5)</h2>
+<h2>Task 14: melli (owner&rsquo;s yes first; design 4.5)</h2>
 <ul class="band">
 <li>[ ] <b>Step 1.</b> With the owner&rsquo;s yes: back up melli with the <code>melli-backup-*.ps1</code> routine; copy the installer over SSH; run <code>bring-over --check-only</code> and show the owner any file-share library without a share login (D586) before going on.</li>
 <li>[ ] <b>Step 2.</b> Run the installer <code>/S /BRINGOVER=&lt;melli&rsquo;s ShareCraft folder&gt;</code> through WMI over SSH. Check the site through Cloudflare, sign-in, and live editing in GridCraft, WordCraft and PdfCraft.</li>
@@ -410,7 +439,7 @@ stage Zip layout unchanged (the existing package tests still pass)</pre></li>
 
 <h2>After the tasks</h2>
 <ul class="band">
-<li>Tasks 1&ndash;11 run first; then ask the owner to push <code>installers</code> so the <code>windows</code> job runs. Tasks 12 and 13 come after a green run and each needs its own yes; merging into main needs a yes too.</li>
+<li>Tasks 1&ndash;12 run first; then ask the owner to push <code>installers</code> so the <code>windows</code> job runs. Tasks 13 and 14 come after a green run and each needs its own yes; merging into main needs a yes too.</li>
 <li>Left for later, not this plan: a new PostgreSQL major version (pg_upgrade and the superuser it needs) &mdash; the installer refuses a different major version until then; the release workflow and publishing (plan 3); Linux (plan 3).</li>
 </ul>
 </main>
