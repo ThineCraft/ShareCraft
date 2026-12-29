@@ -1,5 +1,6 @@
 //! How the server is reached: development mode, on this computer only, or production mode, at a
-//! public HTTPS address behind trusted reverse proxies or a tunnel.
+//! public HTTPS address, behind trusted reverse proxies or a tunnel, or with ShareCraft's own
+//! HTTPS ([`Front`]).
 //!
 //! In development mode nothing here changes what the server did before production mode
 //! existed: loopback names only, `http://` origins, the `sharecraft_session` cookie.
@@ -10,6 +11,9 @@
 //! - only requests the proxy says arrived over HTTPS are served;
 //! - the origin check compares with the configured public address;
 //! - the session cookie is `__Host-sharecraft_session`, `Secure`, and HSTS is sent.
+//!
+//! With ShareCraft's own HTTPS there is no proxy: every request arrived over HTTPS from the
+//! connecting address, and forwarded headers are never read. The other rules hold.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -37,8 +41,17 @@ pub enum Deployment {
     /// On this computer only, over plain HTTP at a loopback address.
     #[default]
     Development,
-    /// At a public HTTPS address, behind trusted proxies.
+    /// At a public HTTPS address.
     Production(Production),
+}
+
+/// What stands between people and the server in production mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Front {
+    /// Reverse proxies or a tunnel, whose forwarded headers are believed.
+    Proxies(TrustedProxies),
+    /// Nothing: ShareCraft serves HTTPS itself.
+    OwnTls,
 }
 
 /// The settings of production mode.
@@ -46,8 +59,8 @@ pub enum Deployment {
 pub struct Production {
     /// The one public address, for example `https://share.example.com`.
     pub public: PublicUrl,
-    /// The addresses whose forwarded headers are believed.
-    pub proxies: TrustedProxies,
+    /// How requests reach the server.
+    pub front: Front,
     /// The HSTS `max-age`, in seconds; 0 withdraws it.
     pub hsts_seconds: u64,
 }
@@ -55,24 +68,34 @@ pub struct Production {
 impl Deployment {
     /// Production mode from the raw settings, or development mode when `public_url` is unset.
     ///
+    /// `own_tls` says ShareCraft serves HTTPS itself, with no proxy in front.
+    ///
     /// # Errors
-    /// `PublicUrlNotHttps`, `BadPublicUrl`, `BadTrustedProxies`, `BadHstsSeconds`, or
-    /// `ProxiesWithoutPublicUrl` when proxies are named without a public address.
+    /// `PublicUrlNotHttps`, `BadPublicUrl`, `BadTrustedProxies`, `BadHstsSeconds`,
+    /// `ProxiesWithoutPublicUrl` when proxies are named without a public address,
+    /// `TlsWithoutPublicUrl` or `TlsWithProxies`.
     pub fn from_values(
         public_url: Option<&str>,
         trusted_proxies: Option<&str>,
         hsts_seconds: Option<&str>,
+        own_tls: bool,
     ) -> Result<Self, ConfigError> {
+        let trusted_proxies = trusted_proxies.map(str::trim).filter(|s| !s.is_empty());
         let Some(public_url) = public_url.map(str::trim).filter(|s| !s.is_empty()) else {
-            if trusted_proxies.is_some_and(|p| !p.trim().is_empty()) {
+            if own_tls {
+                return Err(ConfigError::TlsWithoutPublicUrl);
+            }
+            if trusted_proxies.is_some() {
                 return Err(ConfigError::ProxiesWithoutPublicUrl);
             }
             return Ok(Deployment::Development);
         };
         let public = PublicUrl::parse(public_url)?;
-        let proxies = match trusted_proxies.map(str::trim).filter(|s| !s.is_empty()) {
-            None => TrustedProxies::local(),
-            Some(list) => TrustedProxies::parse(list)?,
+        let front = match (own_tls, trusted_proxies) {
+            (true, None) => Front::OwnTls,
+            (true, Some(_)) => return Err(ConfigError::TlsWithProxies),
+            (false, None) => Front::Proxies(TrustedProxies::local()),
+            (false, Some(list)) => Front::Proxies(TrustedProxies::parse(list)?),
         };
         let hsts_seconds = match hsts_seconds.map(str::trim) {
             None | Some("") => DEFAULT_HSTS_SECONDS,
@@ -82,7 +105,7 @@ impl Deployment {
         };
         Ok(Deployment::Production(Production {
             public,
-            proxies,
+            front,
             hsts_seconds,
         }))
     }
@@ -93,7 +116,7 @@ impl Deployment {
     /// As [`Deployment::from_values`].
     #[doc(hidden)]
     pub fn production_for_tests(public: &str, proxies: &str) -> Result<Self, ConfigError> {
-        Deployment::from_values(Some(public), Some(proxies), None)
+        Deployment::from_values(Some(public), Some(proxies), None, false)
     }
 
     /// The production settings, if this is production mode.
@@ -159,14 +182,19 @@ impl Deployment {
     /// Whether the request comes from a page this server served, at an address it answers to.
     ///
     /// Development: the `Host` is a loopback name and `Origin`, when present, is
-    /// `http://<Host>`. Production: the request came through a trusted proxy over HTTPS, its
-    /// host is the public address's, and `Origin`, when present, is the public origin.
+    /// `http://<Host>`. Production: the request arrived over HTTPS (through a trusted proxy,
+    /// unless ShareCraft serves HTTPS itself), its host is the public address's, and `Origin`,
+    /// when present, is the public origin.
     #[must_use]
     pub fn same_origin(&self, headers: &HeaderMap, source: &Source) -> bool {
         match self {
             Deployment::Development => development_same_origin(headers),
             Deployment::Production(p) => {
-                if !source.via_proxy || !source.https {
+                let through_front = match p.front {
+                    Front::Proxies(_) => source.via_proxy,
+                    Front::OwnTls => true,
+                };
+                if !through_front || !source.https {
                     return false;
                 }
                 if !source.host.as_deref().is_some_and(|h| p.public.is_host(h)) {
@@ -186,8 +214,9 @@ impl Deployment {
     /// did not come over a connection, as in tests that call the router directly).
     ///
     /// # Errors
-    /// In production mode, [`Refusal::Untrusted`] for a request that did not come from a
-    /// trusted proxy, except `GET /healthz` from loopback.
+    /// In production mode behind proxies, [`Refusal::Untrusted`] for a request that did not
+    /// come from a trusted proxy, except `GET /healthz` from loopback. With ShareCraft's own
+    /// HTTPS, only for a request with no `peer`.
     pub fn source_of(
         &self,
         peer: Option<SocketAddr>,
@@ -208,7 +237,18 @@ impl Deployment {
                 let Some(peer) = peer.map(|p| canonical(p.ip())) else {
                     return Err(Refusal::Untrusted);
                 };
-                if !p.proxies.contains(peer) {
+                let proxies = match &p.front {
+                    Front::Proxies(proxies) => proxies,
+                    Front::OwnTls => {
+                        return Ok(Source {
+                            client_ip: peer,
+                            https: true,
+                            via_proxy: false,
+                            host: header_text(headers, &HOST).map(str::to_owned),
+                        });
+                    }
+                };
+                if !proxies.contains(peer) {
                     if health_check && peer.is_loopback() {
                         return Ok(Source {
                             client_ip: peer,
@@ -219,7 +259,7 @@ impl Deployment {
                     }
                     return Err(Refusal::Untrusted);
                 }
-                let client_ip = client_ip(headers, peer, &p.proxies);
+                let client_ip = client_ip(headers, peer, proxies);
                 let https = last_value(headers, &X_FORWARDED_PROTO)
                     .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
                 let host = last_value(headers, &X_FORWARDED_HOST)
@@ -239,9 +279,11 @@ impl Deployment {
 /// Where a request came from, worked out once by the `source` middleware.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
-    /// The client's address: the peer in development, from `X-Forwarded-For` behind proxies.
+    /// The client's address: the peer in development and with ShareCraft's own HTTPS, from
+    /// `X-Forwarded-For` behind proxies.
     pub client_ip: IpAddr,
-    /// Whether the request arrived at the proxy over HTTPS. Always false in development.
+    /// Whether the request arrived at the proxy, or at ShareCraft's own HTTPS, over HTTPS.
+    /// Always false in development.
     pub https: bool,
     /// Whether it came through a trusted proxy.
     pub via_proxy: bool,
@@ -775,31 +817,38 @@ mod tests {
     #[test]
     fn deployment_from_values() {
         assert_eq!(
-            Deployment::from_values(None, None, None),
+            Deployment::from_values(None, None, None, false),
             Ok(Deployment::Development)
         );
         assert_eq!(
-            Deployment::from_values(Some("  "), Some(""), None),
+            Deployment::from_values(Some("  "), Some(""), None, false),
             Ok(Deployment::Development)
         );
         assert_eq!(
-            Deployment::from_values(None, Some("127.0.0.1"), None),
+            Deployment::from_values(None, Some("127.0.0.1"), None, false),
             Err(ConfigError::ProxiesWithoutPublicUrl)
         );
-        let prod = Deployment::from_values(Some("https://share.example.com"), None, None).unwrap();
+        let prod =
+            Deployment::from_values(Some("https://share.example.com"), None, None, false).unwrap();
         let p = prod.production().unwrap();
-        assert_eq!(p.proxies, TrustedProxies::local());
+        assert_eq!(p.front, Front::Proxies(TrustedProxies::local()));
         assert_eq!(p.hsts_seconds, DEFAULT_HSTS_SECONDS);
         assert_eq!(prod.hsts_value().as_deref(), Some("max-age=31536000"));
-        let short = Deployment::from_values(Some("https://share.example.com"), None, Some(" 300 "))
-            .unwrap();
+        let short = Deployment::from_values(
+            Some("https://share.example.com"),
+            None,
+            Some(" 300 "),
+            false,
+        )
+        .unwrap();
         assert_eq!(short.hsts_value().as_deref(), Some("max-age=300"));
         let off =
-            Deployment::from_values(Some("https://share.example.com"), None, Some("0")).unwrap();
+            Deployment::from_values(Some("https://share.example.com"), None, Some("0"), false)
+                .unwrap();
         assert_eq!(off.hsts_value().as_deref(), Some("max-age=0"));
         for bad in ["-1", "soon", "1.5"] {
             assert_eq!(
-                Deployment::from_values(Some("https://share.example.com"), None, Some(bad)),
+                Deployment::from_values(Some("https://share.example.com"), None, Some(bad), false),
                 Err(ConfigError::BadHstsSeconds(bad.to_owned()))
             );
         }
@@ -1012,5 +1061,80 @@ mod tests {
             production().named_cookie("sharecraft_ms"),
             "__Host-sharecraft_ms"
         );
+    }
+
+    fn own_tls() -> Deployment {
+        Deployment::from_values(Some("https://share.example.com"), None, None, true).unwrap()
+    }
+
+    #[test]
+    fn own_tls_from_values() {
+        assert_eq!(own_tls().production().unwrap().front, Front::OwnTls);
+        assert_eq!(
+            Deployment::from_values(None, None, None, true),
+            Err(ConfigError::TlsWithoutPublicUrl)
+        );
+        assert_eq!(
+            Deployment::from_values(
+                Some("https://share.example.com"),
+                Some("127.0.0.1"),
+                None,
+                true
+            ),
+            Err(ConfigError::TlsWithProxies)
+        );
+    }
+
+    #[test]
+    fn own_tls_source_is_the_peer() {
+        let sent = headers(&[
+            ("host", "share.example.com"),
+            ("x-forwarded-for", "1.2.3.4"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-host", "evil.example"),
+        ]);
+        for health_check in [false, true] {
+            assert_eq!(
+                own_tls().source_of(peer("203.0.113.9"), &sent, health_check),
+                Ok(Source {
+                    client_ip: "203.0.113.9".parse().unwrap(),
+                    https: true,
+                    via_proxy: false,
+                    host: Some("share.example.com".into()),
+                })
+            );
+        }
+        assert_eq!(
+            own_tls()
+                .source_of(peer("::ffff:203.0.113.9"), &sent, false)
+                .unwrap()
+                .client_ip,
+            "203.0.113.9".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            own_tls().source_of(None, &sent, false),
+            Err(Refusal::Untrusted)
+        );
+    }
+
+    #[test]
+    fn own_tls_same_origin() {
+        let d = own_tls();
+        let check = |pairs: &[(&str, &str)]| {
+            let h = headers(pairs);
+            let source = d.source_of(peer("203.0.113.9"), &h, false).unwrap();
+            d.same_origin(&h, &source)
+        };
+        let host = ("host", "share.example.com");
+        assert!(check(&[host]));
+        assert!(check(&[host, ("origin", "https://share.example.com")]));
+        assert!(!check(&[("host", "evil.example")]));
+        assert!(!check(&[host, ("origin", "https://evil.example")]));
+        assert!(!check(&[
+            ("host", "evil.example"),
+            ("x-forwarded-host", "share.example.com")
+        ]));
+        assert!(!d.same_origin(&headers(&[host]), &Source::unknown()));
+        assert_eq!(d.cookie_name(), "__Host-sharecraft_session");
     }
 }

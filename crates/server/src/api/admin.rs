@@ -17,6 +17,7 @@ use super::{
     to_completion,
 };
 use crate::AppState;
+use crate::acme::HttpsStatus;
 use crate::auth::Signed;
 use crate::tree;
 
@@ -568,8 +569,8 @@ const OVERVIEW_TOP_SITES: usize = 5;
 /// `sharing` (`anyone_links`, `anyone_link_max_days`), `scanner` (whether one is set) and
 /// `sign_ins`: one row per day for the last fourteen days, oldest first, as `{day, sign_ins,
 /// failed, locked}`, `microsoft_signin_secret` (`{expires}` while that secret has run out or
-/// does within 30 days, else null), and `sources`: `{total, failing, waiting}` for the connected libraries in live
-/// sites. Administrators only.
+/// does within 30 days, else null), `sources`: `{total, failing, waiting}` for the connected libraries in live
+/// sites, and `https` (ShareCraft's own HTTPS, see [`https_figures`]). Administrators only.
 pub(crate) async fn overview(
     State(state): State<AppState>,
     signed: Signed,
@@ -711,7 +712,23 @@ pub(crate) async fn overview(
         "secrets": secrets,
         "microsoft_signin_secret": microsoft_signin_secret,
         "microsoft365_connections": tenants.len(),
+        "https": https_figures(&state.https_status()),
     })))
+}
+
+/// The overview's `https`: `{mode, expires, last_error}`, and `last_attempt` once a certificate
+/// has been asked for. Dates are `YYYY-MM-DD`; `last_error` is the logged reason.
+fn https_figures(status: &HttpsStatus) -> Value {
+    let day = |at: time::OffsetDateTime| at.date().to_string();
+    let mut figures = json!({
+        "mode": status.mode,
+        "expires": status.expires.map(day),
+        "last_error": status.last_error,
+    });
+    if let (Some(at), Some(object)) = (status.last_attempt, figures.as_object_mut()) {
+        object.insert("last_attempt".to_owned(), day(at).into());
+    }
+    figures
 }
 
 /// `POST /api/admin/sites/{id}/restore`: restores the deleted site as it was (see
@@ -836,4 +853,29 @@ pub(crate) async fn source_changes(
         })
         .collect();
     Ok(Json(json!({ "changes": changes })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_figures_give_dates_as_days() {
+        let at = |seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok();
+        let status = HttpsStatus {
+            mode: "acme",
+            expires: at(1_799_107_200),
+            last_error: Some("timeout".to_owned()),
+            last_attempt: at(1_798_502_399),
+        };
+        assert_eq!(
+            https_figures(&status),
+            json!({
+                "mode": "acme",
+                "expires": "2027-01-05",
+                "last_error": "timeout",
+                "last_attempt": "2026-12-28",
+            })
+        );
+    }
 }

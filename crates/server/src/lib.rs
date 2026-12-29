@@ -1,5 +1,5 @@
-// Denied, not forbidden: only share_login's Windows sign-in module and disk's one free-space
-// call allow unsafe code.
+// Denied, not forbidden: only the few modules and calls that say so allow unsafe code (Windows
+// sign-in to a file server, free disk space, the settings file's access list, the service).
 #![deny(unsafe_code)]
 //! The ShareCraft session server: one room per open document, reached over WebSocket, and a
 //! JSON API for signing in.
@@ -8,6 +8,7 @@
 //! sends every committed change to everyone in the room. Accounts and sessions live in
 //! PostgreSQL (see the `records` crate).
 
+pub mod acme;
 mod api;
 mod auth;
 mod blobs;
@@ -32,6 +33,7 @@ pub mod graph_auth;
 pub mod graph_directory;
 pub mod graph_signin;
 pub mod graph_source;
+pub mod http_server;
 pub mod icap;
 pub mod libraries;
 pub mod library_events;
@@ -50,6 +52,7 @@ pub mod photos;
 pub mod previews;
 mod projection;
 pub mod quickxor;
+pub mod redirect;
 mod room;
 pub mod s3;
 pub mod s3_sign;
@@ -60,6 +63,9 @@ mod scan;
 pub mod secret_provider;
 pub mod secret_store;
 pub mod secrets;
+pub mod service_windows;
+pub mod settings_file;
+pub mod setup;
 pub mod share;
 pub mod share_login;
 mod share_queue;
@@ -78,6 +84,7 @@ pub mod source_write;
 mod sync;
 mod sync_runs;
 pub mod templates;
+pub mod tls;
 pub mod tree;
 mod webhooks;
 pub mod write_queue;
@@ -86,6 +93,7 @@ mod ws;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -102,10 +110,12 @@ use collab_core::ids::{DocId, NodeId};
 use records::Db;
 use revisions::{BlobStore, RevisionStore};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tower_http::services::ServeDir;
 use uuid::Uuid;
 
-use deployment::{Deployment, Production, Refusal, SameOrigin};
+use config::TlsSetting;
+use deployment::{Deployment, Front, Production, Refusal, SameOrigin};
 
 /// This build's version: what `cargo xtask package` names it (`0.1.0-6a18271`, from
 /// `SHARECRAFT_BUILD` at compile time), or the crate's version marked `-dev` for any other build.
@@ -218,6 +228,11 @@ struct Shared {
     /// What the free-disk check is told the data folder's disk has, instead of asking it. For
     /// tests.
     free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
+    /// The progress of getting a certificate with `SHARECRAFT_TLS=acme`, which the ACME task
+    /// writes.
+    acme_status: Arc<std::sync::RwLock<acme::HttpsStatus>>,
+    /// The certificate served with ShareCraft's own HTTPS, once the listener is up.
+    https_cert: std::sync::OnceLock<tls::CertSlot>,
 }
 
 impl AppState {
@@ -251,6 +266,9 @@ impl AppState {
             secret_store = secret_store.with_provider(provider);
         }
         let library_events = library_events::LibraryEvents::default();
+        let acme_status = Arc::new(std::sync::RwLock::new(acme::HttpsStatus::new(https_mode(
+            &config.tls,
+        ))));
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
@@ -291,8 +309,24 @@ impl AppState {
                 live_aligns: tokio::sync::Mutex::new(()),
                 library_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
                 free_bytes_for_tests: std::sync::Mutex::new(None),
+                acme_status,
+                https_cert: std::sync::OnceLock::new(),
             }),
         })
+    }
+
+    /// What the Admin centre shows about ShareCraft's own HTTPS: the mode, and with a certificate
+    /// served its expiry; with `SHARECRAFT_TLS=acme` also the last attempt to get one and why it
+    /// failed.
+    #[must_use]
+    pub fn https_status(&self) -> acme::HttpsStatus {
+        let acme = self
+            .shared
+            .acme_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        https_status_of(&self.shared.config.tls, &acme, self.shared.https_cert.get())
     }
 
     /// The sync worker of connected libraries: [`source_sync::Sources::wake`] asks it to sync a
@@ -707,7 +741,8 @@ async fn connect_device_page(State(state): State<AppState>) -> Response {
 /// In production mode it answers itself, before any route, for a request that did not come
 /// from a trusted proxy (`403`, except `GET /healthz` from loopback) and for one the proxy
 /// received over plain HTTP: a page `GET` or `HEAD` is redirected (`308`) to the public
-/// address, anything else is `403 https_required`.
+/// address, anything else is `403 https_required`. With ShareCraft's own HTTPS there is no
+/// proxy: every connection is accepted and counts as HTTPS, from the connecting address.
 async fn source(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let deployment = state.deployment();
     let peer = request
@@ -876,16 +911,58 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
     }
 }
 
+/// How long requests in progress have to finish once a shutdown is asked for; serving ends after
+/// this whether or not they have.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+
 /// Serves `config` on `listener` until the process ends: in development mode checks that the
 /// listener is on a loopback address, makes the server's state with [`prepare`], prints the
 /// address it listens on and its mode, then accepts connections.
 ///
+/// With ShareCraft's own HTTPS (`SHARECRAFT_TLS`) the certificate files are read before the
+/// database is touched, so a bad file stops start-up at once; the listener then speaks only
+/// TLS, and the redirect listener is started beside it (see [`serve_state`]).
+///
 /// # Errors
-/// Returns an error if, in development mode, the listener is not on a loopback address, if
-/// [`prepare`] fails, or if accepting connections fails.
+/// Returns an error if, in development mode, the listener is not on a loopback address, if the
+/// HTTPS settings cannot be used (see [`serve_state`]), if [`prepare`] fails, or if accepting
+/// connections fails.
 pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()> {
+    serve_until(config, listener, std::future::pending()).await
+}
+
+/// [`serve`] until `shutdown` resolves: no more connections are then accepted, on the listener
+/// or the HTTPS redirect, requests in progress get [`SHUTDOWN_GRACE`] to finish, and the
+/// background workers stop as serving ends.
+///
+/// `shutdown` is watched once the server accepts connections; if it has resolved by then,
+/// serving ends at once.
+///
+/// # Errors
+/// As [`serve`].
+pub async fn serve_until(
+    config: Config,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    serve_announced(config, listener, || {}, shutdown).await
+}
+
+/// [`serve_until`], calling `ready` once the server is prepared and about to accept connections.
+pub(crate) async fn serve_announced(
+    config: Config,
+    listener: TcpListener,
+    ready: impl FnOnce(),
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     require_loopback(&config.deployment, addr)?;
+    let https = own_https_checked(&config)?;
+    let https_by = match config.tls {
+        TlsSetting::Off => "",
+        TlsSetting::Acme(_) => " (acme)",
+        TlsSetting::Files { .. } => " (files)",
+    };
     let state = prepare(config).await?;
     match state.deployment().production() {
         None => {
@@ -894,13 +971,20 @@ pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()>
         }
         Some(production) => {
             println!("ShareCraft {VERSION} listening on {addr}");
-            println!(
-                "Production mode: public address {}, trusted proxies {}",
-                production.public, production.proxies
-            );
+            match &production.front {
+                Front::Proxies(proxies) => println!(
+                    "Production mode: public address {}, trusted proxies {proxies}",
+                    production.public
+                ),
+                Front::OwnTls => println!(
+                    "Production mode: public address {}, HTTPS by ShareCraft{https_by}",
+                    production.public
+                ),
+            }
         }
     }
-    serve_state(state, listener).await
+    ready();
+    serve_with(state, listener, https, shutdown).await
 }
 
 /// The state of a server about to accept connections, storing documents in the library
@@ -1031,11 +1115,187 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
 /// (see [`scan_once`]), and the sync worker of connected libraries (see [`source_tick_once`])
 /// meanwhile; they stop when serving does.
 ///
+/// With `SHARECRAFT_TLS=files` the listener speaks only TLS with the configured certificate
+/// (see [`tls::TlsListener`]), and when a redirect address is set a plain-HTTP listener there
+/// redirects to the public address (see [`redirect::serve_redirect`]); if that address cannot be
+/// bound, that is printed and serving carries on without it. With `SHARECRAFT_TLS=acme` the
+/// listener starts with the cached certificate, or none, and the certificate is got and renewed
+/// from the ACME authority meanwhile (see [`acme::spawn_acme`]); without one, only the
+/// authority's challenge is answered.
+///
 /// # Errors
-/// Returns an error if, in development mode, the listener is not on a loopback address, or if
-/// accepting connections fails.
+/// Returns an error if the HTTPS settings cannot be used (a certificate or key file that cannot
+/// be read or used, named in the message;
+/// HTTPS without production mode's own-HTTPS front, or that front without HTTPS), if, in
+/// development mode, the listener is not on a loopback address, or if accepting connections
+/// fails.
 pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Result<()> {
-    require_loopback(state.deployment(), listener.local_addr()?)?;
+    let https = own_https_checked(state.config())?;
+    serve_with(state, listener, https, std::future::pending()).await
+}
+
+/// ShareCraft's own HTTPS, ready to wrap the listener.
+struct OwnHttps {
+    /// The TLS settings, choosing certificates with `resolver`.
+    tls: Arc<rustls::ServerConfig>,
+    /// The certificate served, and the ACME challenge certificate while an order is open. With
+    /// files it holds their certificate; with ACME it starts empty.
+    resolver: Arc<tls::Resolver>,
+    /// Where the plain-HTTP redirect listens, and the public address it sends people to.
+    redirect: Option<(SocketAddr, deployment::PublicUrl)>,
+    /// With `SHARECRAFT_TLS=acme`: the authority, and the host to get a certificate for.
+    acme: Option<(config::AcmeSettings, String)>,
+}
+
+/// `SHARECRAFT_TLS`'s mode as the Admin centre names it.
+fn https_mode(tls: &TlsSetting) -> &'static str {
+    match tls {
+        TlsSetting::Off => "off",
+        TlsSetting::Acme(_) => "acme",
+        TlsSetting::Files { .. } => "files",
+    }
+}
+
+/// The HTTPS status for `tls`: the mode only when off; the mode and the served certificate's
+/// expiry for files; and for ACME also `acme`'s last attempt and error.
+fn https_status_of(
+    tls: &TlsSetting,
+    acme: &acme::HttpsStatus,
+    cert: Option<&tls::CertSlot>,
+) -> acme::HttpsStatus {
+    let mode = https_mode(tls);
+    let mut status = match tls {
+        TlsSetting::Off => return acme::HttpsStatus::new(mode),
+        TlsSetting::Files { .. } => acme::HttpsStatus::new(mode),
+        TlsSetting::Acme(_) => acme.clone(),
+    };
+    status.mode = mode;
+    status.expires = cert.and_then(tls::CertSlot::expiry);
+    status
+}
+
+/// [`own_https`], and with `SHARECRAFT_TLS=acme` the check that no one else can read
+/// `<data>/tls` or the files in it (see [`acme::check_tls_dir`]): start-up stops if they can.
+fn own_https_checked(config: &Config) -> std::io::Result<Option<OwnHttps>> {
+    let https = own_https(config)?;
+    if https.as_ref().is_some_and(|https| https.acme.is_some()) {
+        acme::check_tls_dir(&config.data_dir).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cannot use SHARECRAFT_TLS=acme: {e}"),
+            )
+        })?;
+    }
+    Ok(https)
+}
+
+/// The HTTPS `config` asks for: `None` without `SHARECRAFT_TLS`. Never lets a listener serve
+/// plain HTTP while requests count as HTTPS, nor TLS without the own-HTTPS front.
+fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
+    let invalid = |message: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+    let front = config
+        .deployment
+        .production()
+        .filter(|p| p.front == Front::OwnTls);
+    let resolver = Arc::new(tls::Resolver::new());
+    let (production, acme) = match (&config.tls, front) {
+        (TlsSetting::Off, None) => return Ok(None),
+        (TlsSetting::Off, Some(_)) => {
+            return Err(invalid(
+                "production mode with ShareCraft's own HTTPS needs SHARECRAFT_TLS".to_owned(),
+            ));
+        }
+        (_, None) => {
+            return Err(invalid(
+                "SHARECRAFT_TLS needs SHARECRAFT_PUBLIC_URL and no SHARECRAFT_TRUSTED_PROXIES"
+                    .to_owned(),
+            ));
+        }
+        // The listener starts with no certificate: until the first one arrives it answers only
+        // the authority's challenge, and never plain HTTP.
+        (TlsSetting::Acme(settings), Some(production)) => (
+            production,
+            Some((
+                settings.clone(),
+                acme::certificate_host(production.public.host()),
+            )),
+        ),
+        (TlsSetting::Files { cert, key }, Some(production)) => {
+            resolver.cert.set(
+                tls::load_files(cert, key)
+                    .map_err(|e| invalid(format!("cannot use the HTTPS certificate: {e}")))?,
+            );
+            (production, None)
+        }
+    };
+    let tls = tls::server_config(Arc::clone(&resolver)).map_err(|e| invalid(e.to_string()))?;
+    let redirect = config
+        .redirect_addr
+        .map(|addr| (addr, production.public.clone()));
+    Ok(Some(OwnHttps {
+        tls,
+        resolver,
+        redirect,
+        acme,
+    }))
+}
+
+/// Binds the redirect listener at `addr` and serves it until `shutdown` resolves or the returned
+/// guard is dropped; if the address cannot be bound, or would share the HTTPS listener's port at
+/// `https_addr`, says so and returns `None`.
+async fn start_redirect(
+    addr: SocketAddr,
+    https_addr: SocketAddr,
+    public: deployment::PublicUrl,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Option<lists::worker::AbortOnDrop> {
+    let bound = if clashes(addr, https_addr) {
+        // Windows lets a specific address bind a port a wildcard listener holds: never rely on
+        // the bind failing.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("the HTTPS listener uses {https_addr}"),
+        ))
+    } else {
+        TcpListener::bind(addr).await
+    };
+    match bound {
+        Ok(listener) => {
+            println!("Redirecting plain HTTP on {addr} to {public}");
+            Some(lists::worker::AbortOnDrop::new(tokio::spawn(
+                redirect::serve_redirect_until(listener, public, shutdown),
+            )))
+        }
+        Err(e) => {
+            eprintln!(
+                "sharecraft-server: cannot listen on {addr} for the HTTPS redirect: {e}; \
+                 carrying on without it"
+            );
+            None
+        }
+    }
+}
+
+/// Whether listening at `a` and `b` would share a port: the same port, on the same address or
+/// with either on every address.
+fn clashes(a: SocketAddr, b: SocketAddr) -> bool {
+    a.port() == b.port() && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+}
+
+/// Resolves once `stop` holds `true`, or nothing can set it any more.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// [`serve_state`] once the HTTPS settings are checked, ending when `shutdown` resolves.
+async fn serve_with(
+    state: AppState,
+    listener: TcpListener,
+    https: Option<OwnHttps>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    let listening = listener.local_addr()?;
+    require_loopback(state.deployment(), listening)?;
     let _sweeper = links::start_sweeper(state.clone());
     let _live_sweeper = live_room::start_sweeper(state.clone());
     let _lists_worker = lists::worker::AbortOnDrop::new(lists::worker::spawn(state.clone()));
@@ -1048,15 +1308,70 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
     let _holder = sharepoint_hold::start_holder(state.clone());
     // Watched SharePoint libraries are peeked at every few seconds.
     let _fast_checks = fast_check::spawn_fast_checks(state.clone());
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
+    // With ACME the certificate is got (or read from the cache) and renewed meanwhile.
+    let _acme = https.as_ref().and_then(|https| {
+        // Set once: a second serve of the same state shows the first listener's certificate.
+        let _ = state.shared.https_cert.set(https.resolver.cert.clone());
+        let (settings, host) = https.acme.clone()?;
+        if let Some(production) = state.deployment().production() {
+            let host_shown = production.public.host();
+            for warning in acme::start_warnings(host_shown, &settings.directory, listening.port()) {
+                eprintln!("sharecraft-server: {warning}");
+            }
+        }
+        Some(lists::worker::AbortOnDrop::new(acme::spawn_acme(
+            settings,
+            host,
+            state.config().data_dir.clone(),
+            Arc::clone(&https.resolver),
+            Arc::clone(&state.shared.acme_status),
+            state.config().acme_ca.clone(),
+        )))
+    });
+    let app = router(state);
+    // One signal for both listeners.
+    let (stop, stopping) = watch::channel(false);
+    let _signal = lists::worker::AbortOnDrop::new(tokio::spawn(async move {
+        shutdown.await;
+        stop.send_replace(true);
+    }));
+    let Some(https) = https else {
+        let serving = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(stopped(stopping.clone()));
+        // axum waits for every request in progress, however long it takes: this is the limit.
+        return tokio::select! {
+            served = std::future::IntoFuture::into_future(serving) => served,
+            () = async {
+                stopped(stopping).await;
+                tokio::time::sleep(SHUTDOWN_GRACE).await;
+            } => Ok(()),
+        };
+    };
+    let https_addr = listener.local_addr()?;
+    let redirect = match https.redirect {
+        Some((addr, public)) => {
+            start_redirect(addr, https_addr, public, stopped(stopping.clone())).await
+        }
+        None => None,
+    };
+    // Nothing stands in front: every request head is time-limited (see `http_server`).
+    let listener = tls::TlsListener::new(listener, https.tls);
+    let served = http_server::serve_bounded_until(listener, app, stopped(stopping)).await;
+    // The redirect saw the same signal: once it has ended, its port is free too.
+    if let Some(mut redirect) = redirect
+        && served.is_ok()
+    {
+        let _ = redirect.join().await;
+    }
+    served
 }
 
 /// In development mode the server only ever listens on a loopback address. In production mode
-/// any address is allowed: [`source`] refuses every peer that is not a trusted proxy.
+/// any address is allowed: behind proxies [`source`] refuses every peer that is not a trusted
+/// proxy, and ShareCraft's own HTTPS is meant to be reached from anywhere.
 fn require_loopback(deployment: &Deployment, addr: SocketAddr) -> std::io::Result<()> {
     if deployment.is_production() || addr.ip().is_loopback() {
         return Ok(());
@@ -1076,6 +1391,289 @@ fn require_loopback(deployment: &Deployment, addr: SocketAddr) -> std::io::Resul
 )]
 mod tests {
     use super::*;
+
+    /// Settings for a server with ShareCraft's own HTTPS by `tls`, at `public`. Its database is
+    /// never reached in these tests.
+    fn own_https_config(tls: TlsSetting, public: &str) -> Config {
+        let mut config =
+            Config::from_values(None, None, None, Some("postgres://local"), None, None).unwrap();
+        config.deployment = Deployment::from_values(Some(public), None, None, true).unwrap();
+        config.tls = tls;
+        config
+    }
+
+    // A files setting gives a listener that speaks only TLS, with the certificate from the files,
+    // over which the router's answers arrive; the peer still reaches `ConnectInfo`.
+    #[tokio::test]
+    async fn files_setting_is_served_over_tls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pki = tls::test_pki::make("localhost");
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let mut config = own_https_config(
+            TlsSetting::Files {
+                cert: pki.cert.clone(),
+                key: pki.key.clone(),
+            },
+            &format!("https://localhost:{}", addr.port()),
+        );
+        config.redirect_addr = None;
+        let https = own_https(&config).unwrap().unwrap();
+        assert!(https.redirect.is_none());
+        let app = Router::new().route(
+            "/peer",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+        );
+        let listener = tls::TlsListener::new(tcp, https.tls);
+        let serving = tokio::spawn(http_server::serve_bounded(listener, app));
+
+        // In clear, nothing is answered.
+        let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            plain.read_to_end(&mut seen),
+        )
+        .await
+        .unwrap();
+        assert!(!seen.starts_with(b"HTTP/"));
+
+        // Over TLS, the answer names the client's own address.
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let me = tcp.local_addr().unwrap();
+        let mut stream = tls::test_pki::client(Some(&pki.ca), &[tls::HTTP_1_1])
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.ends_with(&me.to_string()), "{answer}");
+        serving.abort();
+    }
+
+    // With a redirect address, the public address goes with it.
+    #[test]
+    fn files_setting_carries_the_redirect() {
+        let pki = tls::test_pki::make("localhost");
+        let mut config = own_https_config(
+            TlsSetting::Files {
+                cert: pki.cert.clone(),
+                key: pki.key.clone(),
+            },
+            "https://share.example.com",
+        );
+        config.redirect_addr = Some("0.0.0.0:80".parse().unwrap());
+        let (addr, public) = own_https(&config).unwrap().unwrap().redirect.unwrap();
+        assert_eq!(addr, "0.0.0.0:80".parse::<SocketAddr>().unwrap());
+        assert_eq!(public.origin(), "https://share.example.com");
+    }
+
+    // Let's Encrypt is no longer refused: the listener starts with no certificate, for the host
+    // of the public address, and with the redirect. Before a certificate arrives it refuses
+    // ordinary handshakes and never answers plain HTTP. No authority is asked here.
+    #[tokio::test]
+    async fn acme_setting_starts_tls_with_no_certificate_and_never_plain_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let settings = config::AcmeSettings {
+            email: None,
+            directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+        };
+        let mut config = own_https_config(
+            TlsSetting::Acme(settings.clone()),
+            "https://share.example.com:8443",
+        );
+        config.redirect_addr = Some("0.0.0.0:80".parse().unwrap());
+        let https = own_https(&config).unwrap().unwrap();
+        assert_eq!(https.acme, Some((settings, "share.example.com".to_owned())));
+        assert!(https.resolver.cert.get().is_none());
+        assert_eq!(
+            https.redirect.as_ref().map(|(_, public)| public.origin()),
+            Some("https://share.example.com:8443")
+        );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = tls::TlsListener::new(tcp, https.tls);
+        let serving = tokio::spawn(http_server::serve_bounded(listener, Router::new()));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let refused = tls::test_pki::client(None, &[tls::HTTP_1_1])
+            .connect(
+                rustls_pki_types::ServerName::try_from("share.example.com").unwrap(),
+                tcp,
+            )
+            .await;
+        assert!(refused.is_err());
+        let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: share.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            plain.read_to_end(&mut seen),
+        )
+        .await;
+        assert!(!seen.starts_with(b"HTTP/"));
+        serving.abort();
+    }
+
+    // A key file in <data>/tls that others can read stops start-up before the database is
+    // touched, naming the file and never its contents.
+    #[tokio::test]
+    async fn acme_refuses_a_tls_folder_others_can_read() {
+        let data = tempfile::tempdir().unwrap();
+        let tls_dir = acme::tls_dir(data.path());
+        std::fs::create_dir_all(&tls_dir).unwrap();
+        let key = tls_dir.join("key.pem");
+        std::fs::write(&key, "secret-line").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let done = std::process::Command::new("icacls")
+                .arg(&key)
+                .args(["/grant", "*S-1-1-0:R"])
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{done:?}");
+        }
+        let mut config = own_https_config(
+            TlsSetting::Acme(config::AcmeSettings {
+                email: None,
+                directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+            }),
+            "https://share.example.com",
+        );
+        config.data_dir = data.path().to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(config, listener).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let message = err.to_string();
+        // The file, or the folder if a temporary folder lets others in already.
+        assert!(
+            message.contains(&tls_dir.display().to_string()),
+            "{message}"
+        );
+        assert!(!message.contains("secret-line"), "{message}");
+    }
+
+    // Off shows the mode only; files the mode and expiry; ACME also its attempts and error.
+    #[test]
+    fn https_status_per_mode() {
+        let pki = tls::test_pki::make("localhost");
+        let slot = tls::CertSlot::new();
+        slot.set(tls::load_files(&pki.cert, &pki.key).unwrap());
+        let now = time::OffsetDateTime::now_utc();
+        let acme = acme::HttpsStatus {
+            mode: "acme",
+            expires: None,
+            last_error: Some("connection refused".to_owned()),
+            last_attempt: Some(now),
+        };
+        let off = https_status_of(&TlsSetting::Off, &acme, Some(&slot));
+        assert_eq!(off, acme::HttpsStatus::new("off"));
+        let files = TlsSetting::Files {
+            cert: pki.cert.clone(),
+            key: pki.key.clone(),
+        };
+        let shown = https_status_of(&files, &acme, Some(&slot));
+        assert_eq!(shown.mode, "files");
+        assert_eq!(shown.expires, slot.expiry());
+        assert!(shown.expires.is_some());
+        assert_eq!((shown.last_error, shown.last_attempt), (None, None));
+        let acme_setting = TlsSetting::Acme(config::AcmeSettings {
+            email: None,
+            directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+        });
+        let shown = https_status_of(&acme_setting, &acme, None);
+        assert_eq!(
+            shown,
+            acme::HttpsStatus {
+                mode: "acme",
+                ..acme.clone()
+            }
+        );
+        let shown = https_status_of(&acme_setting, &acme, Some(&slot));
+        assert_eq!(shown.expires, slot.expiry());
+        assert_eq!(shown.last_error.as_deref(), Some("connection refused"));
+    }
+
+    // The own-HTTPS front without TLS would answer in clear while marking every request as
+    // HTTPS; TLS without that front would not be production mode's own HTTPS. Both are refused.
+    #[tokio::test]
+    async fn https_front_and_tls_setting_must_agree() {
+        let mut config = own_https_config(TlsSetting::Off, "https://share.example.com");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(config.clone(), listener).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        config.deployment =
+            Deployment::production_for_tests("https://share.example.com", "10.0.0.1").unwrap();
+        config.tls = TlsSetting::Files {
+            cert: "cert.pem".into(),
+            key: "key.pem".into(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(config.clone(), listener).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("SHARECRAFT_TRUSTED_PROXIES"));
+
+        config.deployment = Deployment::Development;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(config, listener).await.unwrap_err();
+        assert!(err.to_string().contains("SHARECRAFT_PUBLIC_URL"));
+    }
+
+    // Windows would let 127.0.0.1:443 bind beside 0.0.0.0:443, so the clash is worked out
+    // before binding.
+    #[test]
+    fn a_redirect_on_the_https_port_clashes() {
+        let at = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(clashes(at("0.0.0.0:443"), at("0.0.0.0:443")));
+        assert!(clashes(at("127.0.0.1:443"), at("0.0.0.0:443")));
+        assert!(clashes(at("0.0.0.0:443"), at("10.0.0.2:443")));
+        assert!(clashes(at("[::]:443"), at("127.0.0.1:443")));
+        assert!(clashes(at("10.0.0.2:80"), at("10.0.0.2:80")));
+        assert!(!clashes(at("0.0.0.0:80"), at("0.0.0.0:443")));
+        assert!(!clashes(at("127.0.0.1:443"), at("10.0.0.2:443")));
+    }
+
+    // A clash is reported and skipped without binding; serving goes on.
+    #[tokio::test]
+    async fn a_clashing_redirect_is_skipped_before_binding() {
+        // Free a moment ago; with no clash check this specific address could be bound.
+        let free = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let wildcard = SocketAddr::new(std::net::Ipv4Addr::UNSPECIFIED.into(), free.port());
+        let public = deployment::PublicUrl::parse("https://share.example.com").unwrap();
+        let never = std::future::pending();
+        assert!(
+            start_redirect(free, wildcard, public, never)
+                .await
+                .is_none()
+        );
+        // Nothing was bound: the port is still free.
+        assert!(std::net::TcpListener::bind(free).is_ok());
+    }
 
     // `serve` applies this to the listener's address. A real non-loopback listener is not
     // bound in tests: on Windows that raises a firewall prompt.

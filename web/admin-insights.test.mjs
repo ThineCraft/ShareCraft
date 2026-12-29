@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
+import { httpsLine, storageTile, attentionItems, barGeometry, dayLabel, greeting, securityChecks, securityScore, setupSteps, weekCompare } from './admin-insights.js';
 
 const calm = {
   people: { total: 4, admins: 2, disabled: 0, never_signed_in: 0 },
@@ -158,4 +158,50 @@ test('attentionItems: the Microsoft sign-in secret running out is named with its
   assert.equal(`${item.title} ${item.text}`, 'The Microsoft sign-in secret runs out on 2027-01-31. Make a new one in Entra and enter it on the Microsoft sign-in settings.');
   assert.equal(item.href, '/sharing.html#microsoft-signin');
   assert.equal(attentionItems({ scanner: true, microsoft_signin_secret: null }).some((entry) => entry.key === 'microsoft-signin-secret'), false);
+});
+
+const today = new Date('2026-12-28T12:00:00Z');
+const httpsKeys = (https) => attentionItems({ scanner: true, https }, today).map((item) => item.key).filter((key) => key.startsWith('https'));
+
+test('attentionItems: an HTTPS certificate with under 14 days left is named with its date', () => {
+  const [item] = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2027-01-05', last_error: null } }, today);
+  assert.equal(item.key, 'https-expiry');
+  assert.equal(item.title, 'The HTTPS certificate runs out on 2027-01-05.');
+  assert.deepEqual(httpsKeys({ mode: 'files', expires: '2027-01-10', last_error: null }), ['https-expiry']);
+  assert.deepEqual(httpsKeys({ mode: 'acme', expires: '2027-01-11', last_error: null }), []);
+  assert.deepEqual(httpsKeys({ mode: 'acme', expires: '2026-12-01', last_error: null }), ['https-expiry']);
+});
+
+test('attentionItems: a failed HTTPS renewal gives its reason and when it was tried', () => {
+  const items = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2027-03-01', last_error: 'timeout', last_attempt: '2026-12-27' } }, today);
+  assert.deepEqual(items.map((item) => item.key), ['https-renewal']);
+  assert.equal(items[0].title, 'ShareCraft could not renew its HTTPS certificate: timeout.');
+  assert.match(items[0].text, /2026-12-27/);
+  const [stopped] = attentionItems({ scanner: true, https: { mode: 'acme', expires: null, last_error: 'refused.' } }, today);
+  assert.equal(stopped.title, 'ShareCraft could not get its HTTPS certificate: refused.');
+});
+
+test('attentionItems: a certificate that has run out is urgent', () => {
+  const [item] = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2026-12-27', last_error: null } }, today);
+  assert.equal(item.title, 'The HTTPS certificate ran out on 2026-12-27.');
+  assert.equal(item.tone, 'stop');
+  const [lastDay] = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2026-12-28', last_error: null } }, today);
+  assert.equal(lastDay.title, 'The HTTPS certificate runs out on 2026-12-28.');
+  assert.equal(lastDay.tone, 'warn');
+});
+
+test('httpsLine: says how HTTPS is served and until when; nothing when off', () => {
+  const line = (https) => httpsLine({ https }, today);
+  assert.equal(line({ mode: 'acme', expires: '2027-03-01' }), 'HTTPS: Let’s Encrypt, certificate valid until 2027-03-01.');
+  assert.equal(line({ mode: 'files', expires: '2027-03-01' }), 'HTTPS: your own certificate files, valid until 2027-03-01.');
+  assert.equal(line({ mode: 'acme', expires: null }), 'HTTPS: Let’s Encrypt, the certificate has not been issued yet.');
+  assert.equal(line({ mode: 'files', expires: null }), 'HTTPS: your own certificate files, expiry date unknown.');
+  assert.equal(line({ mode: 'acme', expires: '2026-12-01' }), 'HTTPS: Let’s Encrypt, certificate ran out on 2026-12-01.');
+  assert.equal(line({ mode: 'off', expires: null }), null);
+  assert.equal(line(undefined), null);
+});
+
+test('attentionItems: nothing about HTTPS when it is off', () => {
+  assert.deepEqual(httpsKeys({ mode: 'off', expires: null, last_error: null }), []);
+  assert.deepEqual(httpsKeys(undefined), []);
 });

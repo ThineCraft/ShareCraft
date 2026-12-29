@@ -42,17 +42,32 @@ getrandom = "0.4.3"
 gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 # Webhook signatures (HMAC-SHA256, checked in constant time).
 hmac = "0.13.0"
+# HTTP/1.1 with a timer for the listeners that face the internet directly (own HTTPS and the
+# redirect), so every request head is time-limited; axum::serve sets no timer.
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Let's Encrypt (SHARECRAFT_TLS=acme): the ACME protocol, with ring (ruling P1, P4). Its own HTTP
+# client (hyper-rustls) is left out: requests go through reqwest and the system's TLS.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 protocol = { path = "../protocol" }
 records = { path = "../records" }
 # HTTPS to GitHub through the operating system: Schannel on Windows, Security.framework on
 # macOS, and the system OpenSSL library on Linux.
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
 revisions = { path = "../revisions" }
+# The TLS-ALPN-01 challenge certificate and the certificate request of SHARECRAFT_TLS=acme;
+# also test certificates.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 rpassword = "7.5.4"
 # Checking the RS256 signature of Microsoft's ID tokens (verification only; no ring, no rustls).
 # RUSTSEC-2023-0071 does not apply: see the note in BUILDING.html, section 31 (#rsa-note).
 rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
+# ShareCraft's own HTTPS (SHARECRAFT_TLS). The ring provider (ruling P4): aws-lc-rs would need
+# CMake and NASM on Windows build machines.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+# PEM parsing of the certificate and key files.
+rustls-pki-types = "1.16.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
@@ -61,13 +76,22 @@ tar = "0.4.46"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "fs", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
+tower-service = "0.3.3"
 uuid = { version = "1.29.2", features = ["v4"] }
+# The expiry date of a certificate.
+x509-parser = "0.18.1"
 
 # Signing in to a file server with a stored login (WNetAddConnection2W), and the free space of
-# the data folder's disk (GetDiskFreeSpaceExW).
+# the data folder's disk (GetDiskFreeSpaceExW), and who may read the settings file
+# (GetNamedSecurityInfoW). The service: pointing its output at the log file (SetStdHandle) and
+# reporting a failed start to the event log.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Storage_FileSystem"] }
+# The date in the name of the service's daily log file is the local one.
+time = { version = "0.3.55", features = ["local-offset"] }
+windows-service = "0.8.1"
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_EventLog", "Win32_System_Threading"] }
 
 [dev-dependencies]
 flate2 = "1.1.11"
@@ -79,7 +103,7 @@ revisions = { path = "../revisions", features = ["test-support"] }
 rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15", "encoding"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "query", "stream"] }
 sha2 = "0.11.1"
-sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["postgres", "runtime-tokio", "tls-native-tls"] }
 tar = "0.4.46"
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["test-util"] }

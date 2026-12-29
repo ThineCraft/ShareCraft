@@ -8,13 +8,21 @@ use std::time::Duration;
 
 use records::Editor;
 
-use crate::deployment::Deployment;
+use crate::deployment::{Deployment, Front};
 use crate::graph::GraphBases;
 use crate::lists::migrate::{COPY_BATCH, CopyPause, RETRY_WINDOW};
 use crate::secret_provider::SecretProviderSettings;
 
 /// Address used when `SHARECRAFT_ADDR` is not set.
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8787";
+/// Address used when `SHARECRAFT_ADDR` is not set and `SHARECRAFT_TLS` is on.
+pub const DEFAULT_TLS_ADDR: &str = "0.0.0.0:443";
+/// Where plain HTTP is redirected from when `SHARECRAFT_REDIRECT_ADDR` is not set and
+/// `SHARECRAFT_TLS` is on.
+pub const DEFAULT_REDIRECT_ADDR: &str = "0.0.0.0:80";
+/// The ACME directory used when `SHARECRAFT_ACME_DIRECTORY` is not set: Let's Encrypt
+/// production.
+pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 /// Data directory used when `SHARECRAFT_DATA` is not set.
 pub const DEFAULT_DATA: &str = "./data";
 /// Static file directory used when `SHARECRAFT_WEB` is not set.
@@ -53,8 +61,18 @@ pub const fn normalize_source_create_batch_size(value: usize) -> usize {
 pub struct Config {
     /// Address to listen on: a loopback address in development mode, any in production mode.
     pub addr: SocketAddr,
-    /// Development mode, or production mode at a public address behind trusted proxies.
+    /// Development mode, or production mode at a public address, behind trusted proxies or
+    /// with ShareCraft's own HTTPS.
     pub deployment: Deployment,
+    /// Where ShareCraft's own HTTPS gets its certificate, from `SHARECRAFT_TLS`.
+    pub tls: TlsSetting,
+    /// Where plain HTTP is redirected to HTTPS from; `None` when `SHARECRAFT_TLS` is off or
+    /// `SHARECRAFT_REDIRECT_ADDR` is.
+    pub redirect_addr: Option<SocketAddr>,
+    /// A PEM file of authorities trusted, besides the system's, for the ACME directory's HTTPS:
+    /// `SHARECRAFT_ACME_CA`, for tests with a test authority only (refused with Let's Encrypt).
+    /// `None` unless `SHARECRAFT_TLS=acme`.
+    pub acme_ca: Option<PathBuf>,
     /// Where documents are stored: the library repositories, and the content store in
     /// `blobs`.
     pub data_dir: PathBuf,
@@ -203,6 +221,144 @@ impl PartialEq for ListMigrationSettings {
 
 impl Eq for ListMigrationSettings {}
 
+/// Whether ShareCraft serves HTTPS itself, and with which certificate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum TlsSetting {
+    /// HTTPS, if any, is handled by a reverse proxy or tunnel.
+    #[default]
+    Off,
+    /// A certificate got and renewed from an ACME authority.
+    Acme(AcmeSettings),
+    /// A certificate chain and its key, in PEM files.
+    Files { cert: PathBuf, key: PathBuf },
+}
+
+/// The settings of `SHARECRAFT_TLS=acme`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcmeSettings {
+    /// Given to the authority for expiry warnings.
+    pub email: Option<String>,
+    /// The authority's `https://` directory address.
+    pub directory: String,
+}
+
+/// The raw HTTPS settings, as read from the environment.
+#[derive(Clone, Copy, Debug, Default)]
+struct TlsValues<'a> {
+    /// `SHARECRAFT_TLS`.
+    mode: Option<&'a str>,
+    /// `SHARECRAFT_ACME_EMAIL`.
+    email: Option<&'a str>,
+    /// `SHARECRAFT_ACME_DIRECTORY`.
+    directory: Option<&'a str>,
+    /// `SHARECRAFT_TLS_CERT`.
+    cert: Option<&'a str>,
+    /// `SHARECRAFT_TLS_KEY`.
+    key: Option<&'a str>,
+    /// `SHARECRAFT_REDIRECT_ADDR`.
+    redirect_addr: Option<&'a str>,
+    /// `SHARECRAFT_ACME_CA`.
+    acme_ca: Option<&'a str>,
+}
+
+/// The extra authority file from `SHARECRAFT_ACME_CA`'s value, for `setting`: `None` when unset
+/// or empty, or when the mode is not `acme` (then it is not read).
+///
+/// # Errors
+/// `AcmeCaWithLetsEncrypt` when it is set and the ACME directory is Let's Encrypt's: the
+/// variable is only for a test authority.
+fn acme_ca_from(setting: &TlsSetting, value: Option<&str>) -> Result<Option<PathBuf>, ConfigError> {
+    let TlsSetting::Acme(acme) = setting else {
+        return Ok(None);
+    };
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if is_lets_encrypt(&acme.directory) {
+        return Err(ConfigError::AcmeCaWithLetsEncrypt);
+    }
+    Ok(Some(PathBuf::from(value)))
+}
+
+/// The host of the ACME directory address `directory`, in lower case without a final dot:
+/// `None` unless it is an `https://` address with a host and no user name or password.
+pub(crate) fn directory_host(directory: &str) -> Option<String> {
+    let url = reqwest::Url::parse(directory).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Whether the ACME directory `directory` is Let's Encrypt's (production or staging): its host
+/// is `letsencrypt.org` or under it. An address that cannot be read counts as Let's Encrypt's.
+#[must_use]
+pub fn is_lets_encrypt(directory: &str) -> bool {
+    directory_host(directory)
+        .is_none_or(|host| host == "letsencrypt.org" || host.ends_with(".letsencrypt.org"))
+}
+
+/// The HTTPS setting from the values of `SHARECRAFT_TLS` (`off` when unset or empty, `acme` or
+/// `files`), `SHARECRAFT_ACME_EMAIL`, `SHARECRAFT_ACME_DIRECTORY`, `SHARECRAFT_TLS_CERT` and
+/// `SHARECRAFT_TLS_KEY`. Values the mode does not use are not checked.
+///
+/// # Errors
+/// `BadTls` for another mode, `TlsFilesMissing` for `files` without both paths,
+/// `BadAcmeDirectory` for an ACME directory that is not an `https://` address (the value is not
+/// repeated).
+pub fn tls_from(
+    mode: Option<&str>,
+    email: Option<&str>,
+    directory: Option<&str>,
+    cert: Option<&str>,
+    key: Option<&str>,
+) -> Result<TlsSetting, ConfigError> {
+    fn set(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|v| !v.is_empty())
+    }
+    let Some(mode) = set(mode) else {
+        return Ok(TlsSetting::Off);
+    };
+    match mode {
+        "off" => Ok(TlsSetting::Off),
+        "acme" => {
+            let directory = set(directory).unwrap_or(LETS_ENCRYPT_DIRECTORY);
+            if directory_host(directory).is_none() {
+                return Err(ConfigError::BadAcmeDirectory);
+            }
+            Ok(TlsSetting::Acme(AcmeSettings {
+                email: set(email).map(str::to_owned),
+                directory: directory.to_owned(),
+            }))
+        }
+        "files" => match (set(cert), set(key)) {
+            (Some(cert), Some(key)) => Ok(TlsSetting::Files {
+                cert: PathBuf::from(cert),
+                key: PathBuf::from(key),
+            }),
+            _ => Err(ConfigError::TlsFilesMissing),
+        },
+        other => Err(ConfigError::BadTls(other.to_owned())),
+    }
+}
+
+/// The redirect address from `SHARECRAFT_REDIRECT_ADDR`'s value, for HTTPS on:
+/// [`DEFAULT_REDIRECT_ADDR`] when unset or empty, `None` for `off`.
+fn redirect_addr_from(value: Option<&str>) -> Result<Option<SocketAddr>, ConfigError> {
+    let value = value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_REDIRECT_ADDR);
+    if value == "off" {
+        return Ok(None);
+    }
+    value
+        .parse()
+        .map(Some)
+        .map_err(|_| ConfigError::BadRedirectAddr(value.to_owned()))
+}
+
 /// What the environment says about the setup client (D103).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetupClientSetting {
@@ -258,8 +414,7 @@ pub enum ConfigError {
     BadMaxFileBytes(String),
     /// The public address is not an `https://` address.
     #[error(
-        "SHARECRAFT_PUBLIC_URL {0:?} does not start with https://; production mode is HTTPS only, \
-         with HTTPS handled by the reverse proxy or tunnel"
+        "SHARECRAFT_PUBLIC_URL {0:?} does not start with https://; production mode is HTTPS only"
     )]
     PublicUrlNotHttps(String),
     /// The public address is not a plain `https://host[:port]`.
@@ -326,6 +481,39 @@ pub enum ConfigError {
     /// The secret provider settings cannot be used; the sentence says why.
     #[error("{0}")]
     SecretProvider(String),
+    /// `SHARECRAFT_TLS` is on without a public address.
+    #[error(
+        "SHARECRAFT_TLS is on but SHARECRAFT_PUBLIC_URL is not set; set the address people will \
+         use, for example https://share.example.com"
+    )]
+    TlsWithoutPublicUrl,
+    /// `SHARECRAFT_TLS` is on and trusted proxies are named.
+    #[error(
+        "SHARECRAFT_TLS and SHARECRAFT_TRUSTED_PROXIES are both set; ShareCraft either serves \
+         HTTPS itself or sits behind a proxy. Unset one of them"
+    )]
+    TlsWithProxies,
+    /// `SHARECRAFT_TLS` is not a known mode.
+    #[error("SHARECRAFT_TLS {0:?} is not off, acme or files")]
+    BadTls(String),
+    /// `SHARECRAFT_TLS=files` without both file paths.
+    #[error("SHARECRAFT_TLS=files needs both SHARECRAFT_TLS_CERT and SHARECRAFT_TLS_KEY")]
+    TlsFilesMissing,
+    /// The redirect address could not be parsed.
+    #[error(
+        "SHARECRAFT_REDIRECT_ADDR {0:?} is not off or an IP address and port, for example \
+         0.0.0.0:80"
+    )]
+    BadRedirectAddr(String),
+    /// The ACME directory is not an `https://` address. The value is not repeated.
+    #[error("SHARECRAFT_ACME_DIRECTORY is not an https:// address")]
+    BadAcmeDirectory,
+    /// `SHARECRAFT_ACME_CA` is set while the ACME directory is Let's Encrypt's.
+    #[error(
+        "SHARECRAFT_ACME_CA is only for tests with a test ACME authority and is not accepted \
+         with Let's Encrypt. Unset it, or set SHARECRAFT_ACME_DIRECTORY to the test authority"
+    )]
+    AcmeCaWithLetsEncrypt,
 }
 
 /// Work editing together still needs before production mode may switch it on, in plain words.
@@ -370,6 +558,8 @@ pub struct DeploymentValues<'a> {
     pub trusted_proxies: Option<&'a str>,
     /// `SHARECRAFT_HSTS_SECONDS`.
     pub hsts_seconds: Option<&'a str>,
+    /// Whether `SHARECRAFT_TLS` is on: ShareCraft serves HTTPS itself.
+    pub own_tls: bool,
 }
 
 fn live_editors_from(value: Option<&str>) -> Result<Vec<Editor>, ConfigError> {
@@ -403,13 +593,32 @@ impl Config {
 
     /// Reads `SHARECRAFT_ADDR`, `SHARECRAFT_DATA`, `SHARECRAFT_WEB`, `SHARECRAFT_EDITORS_DIR` and
     /// `SHARECRAFT_MAX_FILE_BYTES` and `SHARECRAFT_GITHUB_API`, using the defaults for any that
-    /// are unset, and `DATABASE_URL`, which is required.
+    /// are unset, and `DATABASE_URL`, which is required. Also reads the production-mode and
+    /// HTTPS settings.
     ///
     /// # Errors
     /// `BadAddr` or `NotLoopback` for an unusable address, `BadMaxFileBytes` for an unusable
     /// limit, `BadGithubApi` for an unusable GitHub address, `NotUnicode` for an unreadable
-    /// variable, `NoDatabase` when `DATABASE_URL` is unset or empty.
+    /// variable, `NoDatabase` when `DATABASE_URL` is unset or empty, the errors of [`tls_from`],
+    /// `BadRedirectAddr`, and the production-mode errors of [`Deployment::from_values`].
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_reader(&read_var)
+    }
+
+    /// Like [`Config::from_env`], with each variable's value from `lookup` instead of the
+    /// process environment (`None` for one that is not set): for checking a settings file
+    /// before it is written (ruling R1).
+    ///
+    /// # Errors
+    /// As [`Config::from_env`].
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::from_reader(&|name| Ok(lookup(name)))
+    }
+
+    /// Builds the settings, reading each variable through `read_var`.
+    fn from_reader(
+        read_var: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+    ) -> Result<Self, ConfigError> {
         let addr = read_var("SHARECRAFT_ADDR")?;
         let data = read_var("SHARECRAFT_DATA")?;
         let web = read_var("SHARECRAFT_WEB")?;
@@ -425,11 +634,28 @@ impl Config {
             read_var("SHARECRAFT_GRAPH_BASE")?.as_deref(),
             read_var("SHARECRAFT_GRAPH_LOGIN")?.as_deref(),
         )?;
-        let mut config = Self::from_values_in(
+        let tls_mode = read_var("SHARECRAFT_TLS")?;
+        let acme_email = read_var("SHARECRAFT_ACME_EMAIL")?;
+        let acme_directory = read_var("SHARECRAFT_ACME_DIRECTORY")?;
+        let tls_cert = read_var("SHARECRAFT_TLS_CERT")?;
+        let tls_key = read_var("SHARECRAFT_TLS_KEY")?;
+        let redirect_addr = read_var("SHARECRAFT_REDIRECT_ADDR")?;
+        let acme_ca = read_var("SHARECRAFT_ACME_CA")?;
+        let mut config = Self::from_values_tls(
             DeploymentValues {
                 public_url: public_url.as_deref(),
                 trusted_proxies: trusted_proxies.as_deref(),
                 hsts_seconds: hsts_seconds.as_deref(),
+                own_tls: false,
+            },
+            TlsValues {
+                mode: tls_mode.as_deref(),
+                email: acme_email.as_deref(),
+                directory: acme_directory.as_deref(),
+                cert: tls_cert.as_deref(),
+                key: tls_key.as_deref(),
+                redirect_addr: redirect_addr.as_deref(),
+                acme_ca: acme_ca.as_deref(),
             },
             addr.as_deref(),
             data.as_deref(),
@@ -452,8 +678,45 @@ impl Config {
         config.graph_test_bases = graph_test_bases;
         config.graph_setup_client =
             graph_setup_client_from(read_var("SHARECRAFT_GRAPH_SETUP_CLIENT_ID")?.as_deref())?;
-        config.secret_provider =
-            SecretProviderSettings::from_env().map_err(ConfigError::SecretProvider)?;
+        config.secret_provider = SecretProviderSettings::from_values(
+            read_var(crate::secret_provider::URL_VARIABLE)?.as_deref(),
+            read_var(crate::secret_provider::TOKEN_FILE_VARIABLE)?.as_deref(),
+        )
+        .map_err(ConfigError::SecretProvider)?;
+        Ok(config)
+    }
+
+    /// [`Config::from_values_in`] with the HTTPS settings, which decide `own_tls`.
+    #[allow(clippy::too_many_arguments)]
+    fn from_values_tls(
+        deployment: DeploymentValues<'_>,
+        tls: TlsValues<'_>,
+        addr: Option<&str>,
+        data_dir: Option<&str>,
+        web_dir: Option<&str>,
+        database_url: Option<&str>,
+        editors_dir: Option<&str>,
+        max_file_bytes: Option<&str>,
+    ) -> Result<Self, ConfigError> {
+        let setting = tls_from(tls.mode, tls.email, tls.directory, tls.cert, tls.key)?;
+        let own_tls = setting != TlsSetting::Off;
+        let mut config = Self::from_values_in(
+            DeploymentValues {
+                own_tls,
+                ..deployment
+            },
+            addr,
+            data_dir,
+            web_dir,
+            database_url,
+            editors_dir,
+            max_file_bytes,
+        )?;
+        if own_tls {
+            config.redirect_addr = redirect_addr_from(tls.redirect_addr)?;
+        }
+        config.acme_ca = acme_ca_from(&setting, tls.acme_ca)?;
+        config.tls = setting;
         Ok(config)
     }
 
@@ -476,7 +739,11 @@ impl Config {
             deployment.public_url,
             deployment.trusted_proxies,
             deployment.hsts_seconds,
+            deployment.own_tls,
         )?;
+        let own_tls = deployment
+            .production()
+            .is_some_and(|p| p.front == Front::OwnTls);
         let production = deployment.is_production();
         let mut config = Self::from_values(
             if production { None } else { addr },
@@ -487,7 +754,12 @@ impl Config {
             max_file_bytes,
         )?;
         if production {
-            config.addr = parse_any_addr(addr.unwrap_or(DEFAULT_ADDR))?;
+            let default = if own_tls {
+                DEFAULT_TLS_ADDR
+            } else {
+                DEFAULT_ADDR
+            };
+            config.addr = parse_any_addr(addr.unwrap_or(default))?;
         }
         config.deployment = deployment;
         Ok(config)
@@ -519,6 +791,9 @@ impl Config {
         Ok(Self {
             addr,
             deployment: Deployment::Development,
+            tls: TlsSetting::Off,
+            redirect_addr: None,
+            acme_ca: None,
             data_dir: PathBuf::from(data_dir.unwrap_or(DEFAULT_DATA)),
             web_dir: PathBuf::from(web_dir.unwrap_or(DEFAULT_WEB)),
             checkpoint_idle: Duration::from_secs(2),
@@ -936,6 +1211,7 @@ mod tests {
             public_url: public,
             trusted_proxies: proxies,
             hsts_seconds: None,
+            own_tls: false,
         }
     }
 
@@ -953,6 +1229,224 @@ mod tests {
             None,
             None,
         )
+    }
+
+    fn https(
+        public: Option<&str>,
+        proxies: Option<&str>,
+        tls: TlsValues<'_>,
+    ) -> Result<Config, ConfigError> {
+        Config::from_values_tls(
+            values(public, proxies),
+            tls,
+            None,
+            None,
+            None,
+            Some("postgres://local"),
+            None,
+            None,
+        )
+    }
+
+    fn mode(mode: &str) -> TlsValues<'_> {
+        TlsValues {
+            mode: Some(mode),
+            ..TlsValues::default()
+        }
+    }
+
+    const PUBLIC: Option<&str> = Some("https://share.example.com");
+
+    #[test]
+    fn tls_unset_is_off_and_nothing_changes() {
+        for public in [None, PUBLIC] {
+            let today = config_in(public, None, None).unwrap();
+            for tls in [TlsValues::default(), mode("off"), mode(" ")] {
+                let c = https(public, None, tls).unwrap();
+                assert_eq!(c, today);
+                assert_eq!(c.tls, TlsSetting::Off);
+                assert_eq!(c.redirect_addr, None);
+            }
+        }
+        // With HTTPS off the other HTTPS settings are not read.
+        let ignored = TlsValues {
+            directory: Some("http://example.com/dir"),
+            redirect_addr: Some("nowhere"),
+            ..TlsValues::default()
+        };
+        assert_eq!(
+            https(None, None, ignored).unwrap(),
+            config_in(None, None, None).unwrap()
+        );
+    }
+
+    #[test]
+    fn tls_files_needs_both_paths() {
+        for (cert, key) in [
+            (Some("cert.pem"), None),
+            (None, Some("key.pem")),
+            (Some("cert.pem"), Some("  ")),
+            (None, None),
+        ] {
+            assert_eq!(
+                tls_from(Some("files"), None, None, cert, key),
+                Err(ConfigError::TlsFilesMissing),
+                "{cert:?} {key:?}"
+            );
+        }
+        assert_eq!(
+            tls_from(Some("files"), None, None, Some("cert.pem"), Some("key.pem")),
+            Ok(TlsSetting::Files {
+                cert: PathBuf::from("cert.pem"),
+                key: PathBuf::from("key.pem"),
+            })
+        );
+    }
+
+    #[test]
+    fn tls_mode_unknown() {
+        assert_eq!(
+            https(PUBLIC, None, mode("yes")),
+            Err(ConfigError::BadTls("yes".into()))
+        );
+    }
+
+    #[test]
+    fn tls_without_public_url() {
+        assert_eq!(
+            https(None, None, mode("acme")),
+            Err(ConfigError::TlsWithoutPublicUrl)
+        );
+    }
+
+    #[test]
+    fn tls_with_proxies() {
+        assert_eq!(
+            https(PUBLIC, Some("127.0.0.1"), mode("acme")),
+            Err(ConfigError::TlsWithProxies)
+        );
+        // Empty is unset, as without HTTPS.
+        assert!(https(PUBLIC, Some("  "), mode("acme")).is_ok());
+    }
+
+    #[test]
+    fn tls_defaults() {
+        let c = https(PUBLIC, None, mode("acme")).unwrap();
+        assert_eq!(c.addr, "0.0.0.0:443".parse().unwrap());
+        assert_eq!(c.redirect_addr, Some("0.0.0.0:80".parse().unwrap()));
+        assert_eq!(
+            c.tls,
+            TlsSetting::Acme(AcmeSettings {
+                email: None,
+                directory: LETS_ENCRYPT_DIRECTORY.to_owned(),
+            })
+        );
+        assert_eq!(
+            c.deployment.production().map(|p| &p.front),
+            Some(&Front::OwnTls)
+        );
+        assert_eq!(
+            tls_from(
+                Some("acme"),
+                Some(" admin@example.com "),
+                Some("https://acme.example.com/dir"),
+                None,
+                None
+            ),
+            Ok(TlsSetting::Acme(AcmeSettings {
+                email: Some("admin@example.com".into()),
+                directory: "https://acme.example.com/dir".into(),
+            }))
+        );
+    }
+
+    #[test]
+    fn redirect_off() {
+        let redirect = |value| {
+            let tls = TlsValues {
+                redirect_addr: Some(value),
+                ..mode("acme")
+            };
+            https(PUBLIC, None, tls).map(|c| c.redirect_addr)
+        };
+        assert_eq!(redirect("off"), Ok(None));
+        assert_eq!(
+            redirect("127.0.0.1:8080"),
+            Ok(Some("127.0.0.1:8080".parse().unwrap()))
+        );
+        assert_eq!(
+            redirect("nowhere"),
+            Err(ConfigError::BadRedirectAddr("nowhere".into()))
+        );
+    }
+
+    #[test]
+    fn acme_directory_must_be_https() {
+        for bad in [
+            "http://example.com/dir",
+            "https://",
+            "example.com/dir",
+            "https://x@example.com/dir",
+            "https://x:y@example.com/dir",
+            "https://x@acme-v02.api.letsencrypt.org/directory",
+        ] {
+            let error = tls_from(Some("acme"), None, Some(bad), None, None).unwrap_err();
+            assert_eq!(error, ConfigError::BadAcmeDirectory, "{bad}");
+            assert!(!error.to_string().contains("example.com/dir"));
+        }
+    }
+
+    // SHARECRAFT_ACME_CA trusts a test authority: refused with Let's Encrypt (production or
+    // staging), read only with acme mode.
+    #[test]
+    fn acme_ca_only_with_a_test_authority() {
+        let with = |directory: Option<&'static str>, ca: Option<&'static str>| {
+            https(
+                PUBLIC,
+                None,
+                TlsValues {
+                    directory,
+                    acme_ca: ca,
+                    ..mode("acme")
+                },
+            )
+            .map(|c| c.acme_ca)
+        };
+        for directory in [
+            None,
+            Some(LETS_ENCRYPT_DIRECTORY),
+            Some("https://acme-staging-v02.api.letsencrypt.org/directory"),
+            Some("https://ACME-V02.API.LETSENCRYPT.ORG:443/directory"),
+            Some("https://acme-v02.api.letsencrypt.org./directory"),
+        ] {
+            assert_eq!(
+                with(directory, Some("/tmp/pebble.pem")),
+                Err(ConfigError::AcmeCaWithLetsEncrypt),
+                "{directory:?}"
+            );
+            assert_eq!(with(directory, None), Ok(None));
+            assert_eq!(with(directory, Some("  ")), Ok(None));
+        }
+        assert_eq!(
+            with(Some("https://localhost:14000/dir"), Some("/tmp/pebble.pem")),
+            Ok(Some(PathBuf::from("/tmp/pebble.pem")))
+        );
+        // A user name in front of Let's Encrypt's host is no way round: the address is refused.
+        assert_eq!(
+            with(
+                Some("https://x@acme-v02.api.letsencrypt.org/directory"),
+                Some("/tmp/pebble.pem")
+            ),
+            Err(ConfigError::BadAcmeDirectory)
+        );
+        // Not read in another mode.
+        let files = TlsValues {
+            cert: Some("cert.pem"),
+            key: Some("key.pem"),
+            acme_ca: Some("/tmp/pebble.pem"),
+            ..mode("files")
+        };
+        assert_eq!(https(PUBLIC, None, files).unwrap().acme_ca, None);
     }
 
     #[test]

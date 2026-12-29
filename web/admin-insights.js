@@ -3,11 +3,32 @@
 
 import { countText } from './admin-shell.js';
 
+/** Whole days from `now` to the day `expires` ("2027-01-05"), both UTC; NaN without one. */
+function daysLeft(expires, now) {
+  return (Date.parse(expires) - Date.parse(now.toISOString().slice(0, 10))) / 86_400_000;
+}
+
+/**
+ * The Overview's line on ShareCraft's own HTTPS (mode and certificate expiry), or null when it
+ * is off.
+ */
+export function httpsLine(overview, now = new Date()) {
+  const https = overview?.https;
+  if (!https || https.mode === 'off') return null;
+  const by = https.mode === 'files' ? 'your own certificate files' : 'Let’s Encrypt';
+  let certificate;
+  if (!https.expires) certificate = https.mode === 'files' ? 'expiry date unknown' : 'the certificate has not been issued yet';
+  else if (daysLeft(https.expires, now) < 0) certificate = `certificate ran out on ${https.expires}`;
+  else certificate = https.mode === 'files' ? `valid until ${https.expires}` : `certificate valid until ${https.expires}`;
+  return `HTTPS: ${by}, ${certificate}.`;
+}
+
 /**
  * The things an administrator should look at, most urgent first. Each is
  * `{ key, tone: 'stop' | 'warn' | 'info', title, text, href, action }`. Empty when all is well.
+ * `href` and `action` are left out where no page can put it right (HTTPS). `now` is today.
  */
-export function attentionItems(overview) {
+export function attentionItems(overview, now = new Date()) {
   const o = overview ?? {};
   const items = [];
   const days = Array.isArray(o.sign_ins) ? o.sign_ins : [];
@@ -78,6 +99,26 @@ export function attentionItems(overview) {
       text: 'Make a new one in Entra and enter it on the Microsoft sign-in settings.',
       href: '/sharing.html#microsoft-signin',
       action: 'Renew it',
+    });
+  }
+  const https = o.https ?? {};
+  const left = daysLeft(https.expires, now);
+  if (left < 14) {
+    items.push({
+      key: 'https-expiry',
+      tone: left < 0 ? 'stop' : 'warn',
+      title: `The HTTPS certificate ${left < 0 ? 'ran' : 'runs'} out on ${https.expires}.`,
+      text: https.mode === 'files'
+        ? 'Put a new certificate and key in the files ShareCraft reads, then restart ShareCraft.'
+        : 'ShareCraft renews it by itself well before this. Check the server log for why it has not.',
+    });
+  }
+  if (https.last_error) {
+    items.push({
+      key: 'https-renewal',
+      tone: 'warn',
+      title: `ShareCraft could not ${https.expires ? 'renew' : 'get'} its HTTPS certificate: ${https.last_error.replace(/\.$/, '')}.`,
+      text: `${https.last_attempt ? `Last tried on ${https.last_attempt}. ` : ''}It keeps trying. The server log has each attempt.`,
     });
   }
   const waitingSources = Number(o.sources?.waiting) || 0;

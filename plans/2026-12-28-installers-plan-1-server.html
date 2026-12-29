@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ShareCraft installers, plan 1: server pieces</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>ShareCraft installers, plan 1: server pieces</h1>
+<p class="sub">Implementation plan, 28 December 2026. Branch <code>installers</code>, worktree <code>H:\Source\repos\ThineCraft\ShareCraft-installers</code>.</p>
+
+<div class="note">
+<p><b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry out this plan task by task. Steps are checkboxes (<code>[ ]</code>) for tracking.</p>
+</div>
+
+<div class="scroll"><table>
+<tbody>
+<tr><td><b>Goal</b></td><td>Give <code>sharecraft-server</code> everything the Windows and Linux installers (plans 2 and 3) call on: a named settings file, a <code>setup</code> command, built-in HTTPS (own certificate files or Let&rsquo;s Encrypt), TLS to the database, a Windows service mode, the HTTPS status in the Admin centre and ordered release version numbers. The README status is fixed first.</td></tr>
+<tr><td><b>Architecture</b></td><td>Everything lives in the <code>server</code> crate, with one feature added to <code>records</code>&rsquo; <code>sqlx</code>. HTTPS is a new listener type that implements <code>axum::serve::Listener</code>, so the router, <code>ConnectInfo</code> and WebSocket upgrades stay as they are. Production mode gains a second &ldquo;front&rdquo;: trusted proxies (as today) or ShareCraft&rsquo;s own TLS. <code>setup</code> is a new module driven by options, with prompts only on a terminal.</td></tr>
+<tr><td><b>Tech stack</b></td><td>Rust (edition and lints of the workspace), axum 0.8, tokio, <code>rustls</code> with the <code>ring</code> provider and <code>tokio-rustls</code> for the listener, <code>instant-acme</code> and <code>rcgen</code> for ACME, <code>sqlx</code> <code>tls-native-tls</code> for the database, <code>windows-service</code> for the service. CI: GitHub Actions <code>check.yml</code> with Pebble for ACME and a TLS PostgreSQL container.</td></tr>
+<tr><td><b>Spec</b></td><td><code>plans/2026-12-27-installers-design.html</code> (D550&ndash;D586), approved by the owner 28 December 2026. Read sections 4.1, 4.2, 4.3, 4.8, 4.9 and 5 before starting.</td></tr>
+</tbody></table></div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li>Never print, log or put on a command line a password, a database URL or the contents of a settings file or <code>.env</code>. Error messages name the file and the line number, never the line.</li>
+<li>Secrets are never built into a program.</li>
+<li>Without <code>--settings</code> and with <code>SHARECRAFT_TLS</code> unset the server behaves exactly as today: development, the zip and every existing test are unchanged.</li>
+<li>Settings file: Windows <code>C:\ProgramData\ShareCraft\sharecraft.env</code>, Linux <code>/etc/sharecraft/sharecraft.env</code>; <code>NAME=value</code> lines, the same format as <code>.env</code>.</li>
+<li>HTTPS settings, verbatim: <code>SHARECRAFT_TLS</code> = <code>off</code> (default) | <code>acme</code> | <code>files</code>; <code>SHARECRAFT_ACME_EMAIL</code>; <code>SHARECRAFT_ACME_DIRECTORY</code> (default Let&rsquo;s Encrypt production, <code>https://acme-v02.api.letsencrypt.org/directory</code>); <code>SHARECRAFT_TLS_CERT</code>, <code>SHARECRAFT_TLS_KEY</code> (PEM paths); <code>SHARECRAFT_REDIRECT_ADDR</code> (address or <code>off</code>, default <code>0.0.0.0:80</code> with HTTPS on).</li>
+<li>With HTTPS on, <code>SHARECRAFT_ADDR</code> defaults to <code>0.0.0.0:443</code>. HTTPS without <code>SHARECRAFT_PUBLIC_URL</code> is a start-up error; HTTPS with <code>SHARECRAFT_TRUSTED_PROXIES</code> is a start-up error (D559). Forwarded headers are never read on the TLS listener.</li>
+<li>The redirect listener answers <code>GET</code> and <code>HEAD</code> with <code>308</code> to the public address plus the request path and query, everything else with <code>400</code>; nothing else is served over plain HTTP. If its port cannot be bound, log it and carry on.</li>
+<li>ACME: TLS-ALPN-01 only, on the 443 listener. Account key and certificates in <code>&lt;data&gt;/tls/</code>, readable by the service account only. Renewal starts 30 days before expiry and retries with backoff; every attempt and its outcome is logged.</li>
+<li>Passwords reach <code>setup</code> only on standard input or a no-echo terminal prompt (D564).</li>
+<li>Subagents and scripts: PowerShell only, never the Bash tool or Monitor. Cargo targets and logs on <code>J:</code>, never <code>C:</code>. Run targeted tests locally; the full suite runs on GitHub (<code>check.yml</code>).</li>
+<li>Commit messages end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>. Commit on <code>installers</code>; never push or merge.</li>
+<li>The workspace lints hold (no <code>unwrap</code>, <code>expect</code>, <code>panic</code>, indexing). Unsafe code is allowed only in a module that says so, as <code>share_login::wnet</code> does.</li>
+<li>New dependencies must pass <code>cargo xtask licences</code>.</li>
+</ul>
+
+<h2>Review focus</h2>
+<p>Inputs the design implies but no single feature test would meet; each has a test in the task named.</p>
+<ol class="band">
+<li>A settings file with Windows line endings, a UTF-8 byte-order mark, blank lines and comments must load as the same values (task 2).</li>
+<li>A database password with <code>@</code>, <code>:</code>, <code>/</code>, <code>%</code>, <code>#</code> or a space must still connect: <code>setup</code> percent-encodes it into <code>DATABASE_URL</code>, and the written file reads back to the same URL (task 8).</li>
+<li>A browser that opens a TLS connection and never finishes the handshake, or sends garbage, must not stop other people connecting (task 5).</li>
+<li>Running <code>setup</code> a second time with one option must keep every other line of the settings file, including the database URL and lines it does not know (task 8).</li>
+<li>Let&rsquo;s Encrypt unreachable at first start: the server keeps answering the challenge listener, logs each failed attempt, retries with backoff and shows the error in the Admin centre; it never falls back to plain HTTP (task 6).</li>
+</ol>
+
+<h2>Files</h2>
+<div class="scroll"><table>
+<thead><tr><th>File</th><th>Responsibility</th><th>Task</th></tr></thead>
+<tbody>
+<tr><td><code>README.md</code></td><td>Status paragraph</td><td>1</td></tr>
+<tr><td><code>crates/server/src/settings_file.rs</code> (new)</td><td>Load a named settings file; refuse one others can read; write keys back (used by setup)</td><td>2, 8</td></tr>
+<tr><td><code>crates/server/src/settings_file/acl_windows.rs</code> (new, unsafe allowed)</td><td>Read a file&rsquo;s DACL on Windows</td><td>2</td></tr>
+<tr><td><code>crates/server/src/main.rs</code></td><td>Global <code>--settings</code>; commands <code>setup</code> and <code>service</code></td><td>2, 8, 10</td></tr>
+<tr><td><code>crates/records/Cargo.toml</code>, <code>crates/records/src/db.rs</code></td><td>TLS to the database</td><td>3</td></tr>
+<tr><td><code>.github/workflows/check.yml</code></td><td>TLS PostgreSQL and Pebble for the tests</td><td>3, 6</td></tr>
+<tr><td><code>crates/server/src/config.rs</code></td><td>HTTPS settings and their errors</td><td>4</td></tr>
+<tr><td><code>crates/server/src/deployment.rs</code></td><td>The front: proxies or own TLS</td><td>4</td></tr>
+<tr><td><code>crates/server/src/tls.rs</code> (new)</td><td>TLS listener, certificate resolver, files mode</td><td>5</td></tr>
+<tr><td><code>crates/server/src/redirect.rs</code> (new)</td><td>Port 80 redirect listener</td><td>5</td></tr>
+<tr><td><code>crates/server/src/acme.rs</code> (new)</td><td>Let&rsquo;s Encrypt order, TLS-ALPN-01, cache, renewal, status</td><td>6</td></tr>
+<tr><td><code>crates/server/src/lib.rs</code></td><td><code>serve</code> picks the listener; shutdown signal for the service</td><td>5, 6, 10</td></tr>
+<tr><td><code>crates/server/src/api/admin.rs</code>, <code>web/admin-insights.js</code>, <code>web/admin-insights.test.mjs</code></td><td>HTTPS status</td><td>7</td></tr>
+<tr><td><code>crates/server/src/setup.rs</code> (new), <code>crates/server/src/setup/own_postgres.rs</code> (new)</td><td>The <code>setup</code> command</td><td>8, 9</td></tr>
+<tr><td><code>crates/server/src/service_windows.rs</code> (new)</td><td>Windows service mode and its log file</td><td>10</td></tr>
+<tr><td><code>xtask/src/package.rs</code></td><td>Release version from a tag</td><td>11</td></tr>
+<tr><td><code>crates/server/tests/settings_file.rs</code>, <code>tls_files.rs</code>, <code>acme_pebble.rs</code>, <code>setup.rs</code> (new)</td><td>Integration tests</td><td>2, 5, 6, 8, 9</td></tr>
+</tbody></table></div>
+
+<h2>Rulings made in this plan</h2>
+<div class="scroll"><table>
+<thead><tr><th>#</th><th>Ruling</th><th>Why</th></tr></thead>
+<tbody>
+<tr><td>P1</td><td>ACME with <code>instant-acme</code> plus a certificate resolver of our own (TLS-ALPN-01 through <code>rcgen</code>), not <code>rustls-acme</code>.</td><td>The design fixes the renewal window (30 days), the backoff, the log lines and the Admin centre status; owning the loop makes each of these a plain test.</td></tr>
+<tr><td>P2</td><td>The TLS listener implements <code>axum::serve::Listener</code>; handshakes run in their own tasks with a 10-second limit.</td><td>Keeps <code>axum::serve</code>, <code>ConnectInfo&lt;SocketAddr&gt;</code> and WebSockets unchanged; one slow client cannot hold the accept loop (review focus 3).</td></tr>
+<tr><td>P3</td><td>The database uses <code>sqlx</code>&rsquo;s <code>tls-native-tls</code>.</td><td>The server already uses native TLS (Schannel, OpenSSL) for outgoing calls, so a company&rsquo;s own certificate authorities in the system store are trusted the same way.</td></tr>
+<tr><td>P4</td><td>rustls uses the <code>ring</code> provider.</td><td><code>aws-lc-rs</code> needs CMake and NASM on Windows build machines.</td></tr>
+<tr><td>P5</td><td>On Windows, <code>setup</code> does not set file permissions itself: the installer narrows <code>C:\ProgramData\ShareCraft</code> (plan 2), the file inherits them, and <code>setup</code> checks the result with task 2&rsquo;s check and stops if the file is readable by others. On Linux <code>setup</code> sets <code>root:sharecraft</code> <code>0640</code> when the <code>sharecraft</code> group exists, else <code>0600</code>.</td><td>Keeps unsafe Windows security code to reading only.</td></tr>
+<tr><td>P6</td><td>Own PostgreSQL in plan 1 is a private cluster made from a given PostgreSQL program folder (the Windows installer&rsquo;s <code>pgsql\bin</code>; any PostgreSQL&rsquo;s <code>bin</code> in tests). The Linux path through the distribution&rsquo;s <code>postgresql</code> package (D569) belongs to plan 3, where Debian containers test it.</td><td>The private-cluster code is the same on both systems and CI can test it on <code>ubuntu-latest</code>.</td></tr>
+<tr><td>P7</td><td>The settings file is loaded like <code>.env</code> today: variables already set win.</td><td>Same rule as now, so an administrator can still override one setting for one run.</td></tr>
+<tr><td>P8</td><td>The lowest PostgreSQL <code>setup</code> accepts is <code>MIN_POSTGRES_VERSION_NUM = 150000</code> (PostgreSQL 15), unless the implementer finds a migration that needs a later one; then raise it and record a ruling.</td><td>The design left the number to the builder; Azure offers 13 to 17.</td></tr>
+</tbody></table></div>
+
+<!-- ===================================================================== -->
+<h2>Task 1: README status (D582)</h2>
+<p><b>Files:</b> modify <code>README.md</code> line 25 (the <code>&gt; **Status:**</code> paragraph).</p>
+<ul class="band">
+<li>[ ] <b>Step 1.</b> Replace the paragraph with one that says what works today, using <code>BUILDING.html</code> and the merged plans in <code>plans/</code> as the source: sign-in with ShareCraft accounts or Microsoft work accounts (Entra ID); sites, libraries and lists; connected libraries (GitHub, file shares, S3, SharePoint) with writing back; documents edited in GridCraft, WordCraft, PdfCraft and SolidCraft; live co-authoring in GridCraft, WordCraft and PdfCraft (turned on with <code>SHARECRAFT_LIVE_EDITORS</code>); production mode behind a proxy or tunnel; the Windows zip package. Keep &ldquo;early development build, not a release&rdquo; and the link to <code>BUILDING.html</code>. Do not add install steps (those come with plans 2 and 3).</li>
+<li>[ ] <b>Step 2.</b> Check every claim against <code>BUILDING.html</code>; remove any you cannot find there.</li>
+<li>[ ] <b>Step 3.</b> Commit: <code>Bring the README status up to date</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 2: the named settings file</h2>
+<p><b>Files:</b> create <code>crates/server/src/settings_file.rs</code>, <code>crates/server/src/settings_file/acl_windows.rs</code>, <code>crates/server/tests/settings_file.rs</code>; modify <code>crates/server/src/main.rs</code>, <code>crates/server/src/lib.rs</code> (module), <code>crates/server/Cargo.toml</code> (<code>windows-sys</code> features <code>Win32_Security</code>, <code>Win32_Security_Authorization</code>, <code>Win32_System_Threading</code>).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub enum SettingsFileError {          // thiserror; Display never contains a value
+    Missing(PathBuf), Unreadable(PathBuf, std::io::ErrorKind),
+    Malformed { path: PathBuf, line: usize },
+    ReadableByOthers { path: PathBuf, who: String },   // who: "Everyone", "BUILTIN\Users", "others (mode 0644)"
+}
+pub fn check_private(path: &amp;Path) -&gt; Result&lt;(), SettingsFileError&gt;;
+pub fn load(path: &amp;Path) -&gt; Result&lt;(), SettingsFileError&gt;;   // check_private, then set unset variables
+pub fn split_settings_arg(args: Vec&lt;String&gt;) -&gt; Result&lt;(Option&lt;PathBuf&gt;, Vec&lt;String&gt;), String&gt;;</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> in <code>settings_file.rs</code> (unit) and <code>tests/settings_file.rs</code>:
+<pre>split_settings_arg(["--settings","a.env","add-user","--email","x"]) == (Some("a.env"), ["add-user","--email","x"])
+split_settings_arg(["setup","--settings","a.env"])  == (Some("a.env"), ["setup"])   // anywhere in the list
+split_settings_arg(["--settings"]) is Err containing "--settings needs a file"
+split_settings_arg twice --settings is Err containing "given twice"
+load_reads_crlf_bom_comments_and_blanks: file "\u{feff}# c\r\n\r\nSHARECRAFT_X_TEST=one\r\n" sets SHARECRAFT_X_TEST="one"
+load_keeps_variables_already_set: SHARECRAFT_Y_TEST preset to "env" stays "env"
+malformed_line_names_line_not_contents: a line "SECRET pw=hunter2" gives Malformed{line:2}; to_string() contains "line 2" and not "hunter2"
+missing_file_is_named: Missing(path), message contains the path
+#[cfg(unix)] mode_0644_refused_0640_and_0600_accepted (ReadableByOthers for 0644, who contains "0644")
+#[cfg(windows)] file_readable_by_everyone_refused: icacls grants Everyone:R → ReadableByOthers, who == "Everyone"
+#[cfg(windows)] file_with_only_owner_system_admins_accepted</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib settings_file</code> and <code>cargo test -p server --test settings_file</code>; expect failures (module missing).</li>
+<li>[ ] <b>Step 3. Implement.</b> Parse with <code>dotenvy::from_path_iter</code> after stripping a BOM; map <code>LineParse(_, index)</code> to <code>Malformed</code>. Unix: refuse when <code>mode &amp; 0o007 != 0</code>. Windows (<code>acl_windows.rs</code>, <code>#![allow(unsafe_code)]</code> with a comment as in <code>share_login::wnet</code>): <code>GetNamedSecurityInfoW</code> for the DACL; a null DACL is readable by everyone; for every <code>ACCESS_ALLOWED_ACE</code> whose mask includes <code>FILE_READ_DATA</code> or <code>GENERIC_READ</code>/<code>GENERIC_ALL</code>, the SID must be one of: <code>S-1-5-18</code> (SYSTEM), <code>S-1-5-32-544</code> (Administrators), <code>S-1-5-80-*</code> (any <code>NT SERVICE\…</code>), <code>S-1-3-0</code> (creator owner), the file&rsquo;s owner, or the current process&rsquo;s user; otherwise <code>ReadableByOthers</code> with the account name from <code>LookupAccountSidW</code> (the SID string if that fails).</li>
+<li>[ ] <b>Step 4.</b> In <code>main.rs</code>, call <code>split_settings_arg</code> first. With a path: <code>settings_file::load</code>, and do not call <code>dotenvy::dotenv()</code>. Without: exactly today&rsquo;s <code>load_env</code>. Update the usage text to <code>usage: sharecraft-server [--settings &lt;file&gt;] [add-user … | rebuild | setup … | service]</code>.</li>
+<li>[ ] <b>Step 5.</b> Run both test targets; expect pass. Run <code>cargo clippy -p server --all-targets</code>; expect no warnings.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>Read a named settings file and refuse one others can read</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 3: TLS to the database</h2>
+<p><b>Files:</b> modify <code>crates/records/Cargo.toml</code> (add <code>"tls-native-tls"</code> to <code>sqlx</code>&rsquo;s features), <code>crates/server/Cargo.toml</code> (same in dev-dependencies), <code>.github/workflows/check.yml</code>; create test <code>crates/records/tests/tls_database.rs</code>.</p>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests:</b>
+<pre>require_tls_reaches_the_tls_layer: Db::connect("postgres://x:y@127.0.0.1:1/z?sslmode=require")
+    fails, and the error text does not contain "not enabled" or "feature"     // fails today: TLS not compiled in
+tls_database_connects (skipped with a printed note unless TEST_TLS_DATABASE_URL is set):
+    Db::connect(&lt;that URL, which has sslmode=require&gt;) then SELECT 1 succeeds,
+    and SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid() is true</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p records --test tls_database</code>; expect the first to fail.</li>
+<li>[ ] <b>Step 3.</b> Add the feature. In <code>check.yml</code>&rsquo;s <code>test</code> job, add a step that makes a throwaway self-signed certificate with <code>openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost</code>, starts a second <code>postgres:18</code> container on port <code>5433</code> with <code>-c ssl=on -c ssl_cert_file=… -c ssl_key_file=…</code> (key owned by uid 999, mode 0600), and sets <code>TEST_TLS_DATABASE_URL=postgres://sharecraft:ci-only-throwaway@localhost:5433/sharecraft_test?sslmode=require</code>. <code>sslmode=require</code> does not check the certificate, which is what a test certificate needs.</li>
+<li>[ ] <b>Step 4.</b> Run the test target; expect the first test to pass and the second to say it was skipped. Run <code>cargo xtask licences</code>; expect pass.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Allow TLS to the database</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 4: HTTPS settings and the TLS front</h2>
+<p><b>Files:</b> modify <code>crates/server/src/config.rs</code>, <code>crates/server/src/deployment.rs</code>, <code>crates/server/src/lib.rs</code> (start-up lines only).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>// config.rs
+pub enum TlsSetting { Off, Acme(AcmeSettings), Files { cert: PathBuf, key: PathBuf } }
+pub struct AcmeSettings { pub email: Option&lt;String&gt;, pub directory: String }
+pub const LETS_ENCRYPT_DIRECTORY: &amp;str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const DEFAULT_TLS_ADDR: &amp;str = "0.0.0.0:443";
+pub const DEFAULT_REDIRECT_ADDR: &amp;str = "0.0.0.0:80";
+Config { …, pub tls: TlsSetting, pub redirect_addr: Option&lt;SocketAddr&gt; }   // None when off or TLS off
+ConfigError::{ TlsWithoutPublicUrl, TlsWithProxies, BadTls(String), TlsFilesMissing, BadRedirectAddr(String), BadAcmeDirectory }
+pub fn tls_from(mode, email, directory, cert, key) -&gt; Result&lt;TlsSetting, ConfigError&gt;;
+// deployment.rs
+pub enum Front { Proxies(TrustedProxies), OwnTls }
+Production { pub public: PublicUrl, pub front: Front, pub hsts_seconds: u64 }   // replaces `proxies`
+DeploymentValues { …, pub own_tls: bool }</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> (unit, in <code>config.rs</code> and <code>deployment.rs</code>):
+<pre>tls_unset_is_off_and_nothing_changes: from_values_in with no TLS values == today's Config, tls == Off, redirect_addr == None
+tls_files_needs_both_paths: mode "files" with only cert → TlsFilesMissing
+tls_mode_unknown: "yes" → BadTls("yes")
+tls_without_public_url: mode "acme", no SHARECRAFT_PUBLIC_URL → TlsWithoutPublicUrl
+tls_with_proxies: mode "acme" + SHARECRAFT_TRUSTED_PROXIES "127.0.0.1" → TlsWithProxies
+tls_defaults: mode "acme", public https://share.example.com → addr 0.0.0.0:443, redirect_addr Some(0.0.0.0:80),
+    directory == LETS_ENCRYPT_DIRECTORY
+redirect_off: SHARECRAFT_REDIRECT_ADDR "off" → None; "nowhere" → BadRedirectAddr
+acme_directory_must_be_https: "http://example.com/dir" → BadAcmeDirectory (value not repeated)
+own_tls_source_is_the_peer: Front::OwnTls, peer 203.0.113.9, headers X-Forwarded-For 1.2.3.4 and
+    X-Forwarded-Proto http → Source{client_ip: 203.0.113.9, https: true, host: Host header}
+own_tls_same_origin: Host share.example.com + Origin https://share.example.com → true;
+    Host evil.example → false; Origin https://evil.example → false
+proxies_front_unchanged: every existing deployment.rs test passes with `front: Front::Proxies(..)`</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib config deployment</code>; expect the new tests to fail.</li>
+<li>[ ] <b>Step 3. Implement.</b> <code>Config::from_env</code> reads the five variables and passes <code>own_tls</code> into <code>Deployment::from_values</code>. <code>Source</code> keeps its fields; on <code>OwnTls</code>, <code>via_proxy</code> is <code>false</code> and <code>https</code> is <code>true</code>; <code>same_origin</code> still requires <code>via_proxy</code> with the proxies front, and only <code>https</code> with the own-TLS front, then checks host and origin as today. Every other <code>.proxies</code> reader (start-up line in <code>serve</code>, any API that shows it) goes through a <code>Front</code> match. The start-up line reads <code>Production mode: public address …, HTTPS by ShareCraft (acme|files)</code> or, as today, <code>…, trusted proxies …</code>.</li>
+<li>[ ] <b>Step 4.</b> Run the same tests plus <code>cargo test -p server --lib</code>; expect pass.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Add the HTTPS settings and the own-TLS front</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 5: the TLS listener, own certificate files, and the redirect</h2>
+<p><b>Files:</b> create <code>crates/server/src/tls.rs</code>, <code>crates/server/src/redirect.rs</code>, <code>crates/server/tests/tls_files.rs</code>; modify <code>crates/server/src/lib.rs</code>, <code>crates/server/src/main.rs</code>, <code>crates/server/Cargo.toml</code> (<code>rustls</code> with <code>ring</code> and no default features beyond <code>std</code>/<code>tls12</code>, <code>tokio-rustls</code>, <code>rustls-pemfile</code> or <code>rustls-pki-types</code> PEM parsing; dev: <code>rcgen</code>).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>// tls.rs
+pub struct CertSlot(…);                      // Arc&lt;ArcSwap or RwLock&lt;Option&lt;Arc&lt;CertifiedKey&gt;&gt;&gt;&gt;
+impl CertSlot { pub fn new() -&gt; Self; pub fn set(&amp;self, key: Arc&lt;CertifiedKey&gt;); pub fn expiry(&amp;self) -&gt; Option&lt;OffsetDateTime&gt; }
+pub struct Resolver { pub cert: CertSlot, pub challenge: ChallengeSlot }   // impl rustls::server::ResolvesServerCert
+pub struct ChallengeSlot(…);                 // the acme-tls/1 certificate while an order is open; set/clear
+pub fn server_config(resolver: Arc&lt;Resolver&gt;) -&gt; Arc&lt;rustls::ServerConfig&gt;;  // ALPN "http/1.1" and "acme-tls/1"
+pub fn load_files(cert: &amp;Path, key: &amp;Path) -&gt; Result&lt;Arc&lt;CertifiedKey&gt;, TlsError&gt;;
+pub struct TlsListener { … }                 // impl axum::serve::Listener&lt;Io = TlsStream&lt;TcpStream&gt;, Addr = SocketAddr&gt;
+impl TlsListener { pub fn new(tcp: TcpListener, config: Arc&lt;rustls::ServerConfig&gt;) -&gt; Self }
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+// redirect.rs
+pub async fn serve_redirect(listener: TcpListener, public: PublicUrl);
+// lib.rs
+pub async fn serve(config: Config, listener: TcpListener) -&gt; std::io::Result&lt;()&gt;   // unchanged signature</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> in <code>tests/tls_files.rs</code> (each starts the server on <code>127.0.0.1:0</code> with a test database, as other tests in <code>tests/</code> do, and a certificate made by <code>rcgen</code> for <code>localhost</code>):
+<pre>serves_https_with_own_files: GET https://localhost:&lt;port&gt;/healthz with the test CA trusted → 200;
+    the response has Strict-Transport-Security
+plain_http_on_tls_port_fails: a plain HTTP request to the TLS port gets no HTTP response
+stalled_handshake_does_not_block: open a TCP connection that sends nothing; a second client's
+    GET /healthz still answers 200 within 2 s; the stalled one is closed after HANDSHAKE_TIMEOUT
+garbage_handshake_does_not_block: 1 KiB of random bytes, then a normal client succeeds
+websocket_upgrade_over_tls: a wss:// connection to the live endpoint used by existing ws tests completes the upgrade
+redirect_get_and_head: GET http://127.0.0.1:&lt;redirect port&gt;/s/abc?x=1 → 308, Location https://share.example.com/s/abc?x=1;
+    HEAD the same; POST → 400; the body never contains page content
+bad_files_named_at_start: missing key file → serve fails with a message naming the file, not its contents</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --test tls_files</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b> <code>TlsListener</code>: a background task accepts TCP connections and spawns each handshake under <code>tokio::time::timeout(HANDSHAKE_TIMEOUT, …)</code>; finished streams go through a bounded channel (capacity 64) that <code>accept()</code> reads; failed handshakes are logged at most once a minute in total (a counter, not each one). The resolver returns the challenge certificate only when the client offers ALPN <code>acme-tls/1</code>, otherwise the current certificate; with none yet it refuses the handshake.</li>
+<li>[ ] <b>Step 4.</b> <code>serve</code>: <code>TlsSetting::Off</code> keeps today&rsquo;s path. Otherwise build the resolver (files: <code>load_files</code> at start, an error naming the file stops start-up), wrap the listener, and spawn <code>serve_redirect</code> when <code>redirect_addr</code> is set (a bind failure is printed as <code>sharecraft-server: cannot listen on &lt;addr&gt; for the HTTPS redirect: &lt;reason&gt;; carrying on without it</code>). HSTS is sent as in production mode now.</li>
+<li>[ ] <b>Step 5.</b> Run the test target and <code>cargo test -p server --lib</code>; expect pass. <code>cargo xtask licences</code>; expect pass.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>Serve HTTPS with the company's own certificate, and redirect port 80</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 6: Let&rsquo;s Encrypt (ACME)</h2>
+<p><b>Files:</b> create <code>crates/server/src/acme.rs</code>, <code>crates/server/tests/acme_pebble.rs</code>; modify <code>crates/server/src/lib.rs</code>, <code>crates/server/Cargo.toml</code> (<code>instant-acme</code>, <code>rcgen</code>), <code>.github/workflows/check.yml</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub const RENEW_BEFORE: Duration = 30 days;
+pub const RETRY_FIRST: Duration = 5 minutes;  pub const RETRY_MAX: Duration = 6 hours;   // doubling
+pub struct HttpsStatus { pub mode: &amp;'static str /* "off"|"acme"|"files" */, pub expires: Option&lt;OffsetDateTime&gt;,
+                         pub last_error: Option&lt;String&gt;, pub last_attempt: Option&lt;OffsetDateTime&gt; }
+pub fn tls_dir(data_dir: &amp;Path) -&gt; PathBuf;            // &lt;data&gt;/tls
+pub fn renew_at(expiry: OffsetDateTime) -&gt; OffsetDateTime;     // expiry - RENEW_BEFORE
+pub fn next_retry(previous: Option&lt;Duration&gt;) -&gt; Duration;     // RETRY_FIRST, doubling, capped at RETRY_MAX
+pub fn spawn_acme(settings: AcmeSettings, host: String, data_dir: PathBuf, resolver: Arc&lt;Resolver&gt;,
+                  status: Arc&lt;RwLock&lt;HttpsStatus&gt;&gt;, extra_roots: Option&lt;PathBuf&gt;) -&gt; JoinHandle&lt;()&gt;;
+AppState::https_status(&amp;self) -&gt; HttpsStatus             // task 7 reads it; files mode fills mode+expires, off fills mode only</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Unit: <code>renew_at(2027-03-01) == 2027-01-30</code>; <code>next_retry(None) == 5 min</code>, then 10, 20 … and never above 6 h; a cached certificate whose expiry is 40 days away is used at start with no order; one 20 days away is used at start and renewed at once. Integration (<code>tests/acme_pebble.rs</code>, skipped with a printed note unless <code>PEBBLE_DIRECTORY</code> and <code>PEBBLE_CA</code> are set):
+<pre>first_certificate_from_pebble: start with mode acme, directory $PEBBLE_DIRECTORY; within 60 s a TLS client
+    trusting Pebble's issuing root gets a certificate for the public host; files appear in &lt;data&gt;/tls
+restart_uses_the_cache: a second start with the same data folder serves at once and makes no new order
+failure_is_shown_and_retried: directory pointing at a closed port → status.last_error is set,
+    the log has one line per attempt, the TLS port refuses ordinary handshakes (no plain-HTTP fallback)
+tls_dir_is_private (unix): &lt;data&gt;/tls is 0700 and its files 0600</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib acme</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> Account key and certificate in <code>&lt;data&gt;/tls/account.json</code>, <code>cert.pem</code>, <code>key.pem</code>; write each to a temporary file and rename. Order with <code>instant-acme</code> for the public URL&rsquo;s host, choose the <code>tls-alpn-01</code> challenge, put the <code>rcgen</code> challenge certificate (with the <code>acmeIdentifier</code> extension) in the <code>ChallengeSlot</code>, mark ready, poll with backoff, finalise with a fresh ECDSA P-256 key, then <code>CertSlot::set</code> and clear the challenge. Log <code>HTTPS: asking &lt;directory host&gt; for a certificate for &lt;host&gt;</code>, <code>HTTPS: certificate for &lt;host&gt; valid until &lt;date&gt;</code>, and <code>HTTPS: certificate request failed: &lt;reason&gt;; trying again in &lt;duration&gt;</code>. <code>extra_roots</code> is a PEM file added to the trust store for the ACME directory&rsquo;s HTTPS (read from <code>SHARECRAFT_ACME_CA</code>, a test-only variable refused in a release build unless <code>SHARECRAFT_ACME_DIRECTORY</code> is also set to a non-Let&rsquo;s-Encrypt address).</li>
+<li>[ ] <b>Step 4.</b> <code>check.yml</code>: in the <code>test</code> job, start <code>ghcr.io/letsencrypt/pebble</code> with <code>PEBBLE_VA_NOSLEEP=1</code> and a config whose <code>tlsPort</code> is the port the test server uses (the test reads it from <code>PEBBLE_TLS_PORT</code>), on the host network; copy Pebble&rsquo;s test root out as <code>PEBBLE_CA</code>; set <code>PEBBLE_DIRECTORY=https://localhost:14000/dir</code>. The test fetches the issuing root from Pebble&rsquo;s management port (<code>15000/roots/0</code>).</li>
+<li>[ ] <b>Step 5.</b> Run the unit tests locally; expect pass. The Pebble tests run in CI; note in the report that they were not run locally.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>Get and renew Let's Encrypt certificates (TLS-ALPN-01)</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 7: HTTPS status in the Admin centre</h2>
+<p><b>Files:</b> modify <code>crates/server/src/api/admin.rs</code> (<code>overview</code>), <code>web/admin-insights.js</code>, <code>web/admin-insights.test.mjs</code>, <code>crates/server/tests/admin_centre.rs</code>.</p>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Rust: <code>overview_reports_https_off</code>: <code>GET /api/admin/overview</code> on a default test server has <code>"https": {"mode": "off", "expires": null, "last_error": null}</code>. JS:
+<pre>attentionItems({scanner:true, https:{mode:'acme', expires:'2027-01-05', last_error:null}}, now 2026-12-28)
+    includes key 'https-expiry' with a title naming 2027-01-05          // under 14 days left
+attentionItems({scanner:true, https:{mode:'acme', expires:'2027-03-01', last_error:'timeout'}})
+    includes key 'https-renewal' whose title contains 'timeout'
+attentionItems({scanner:true, https:{mode:'off'}}) has neither key</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>node --test web/admin-insights.test.mjs</code> and <code>cargo test -p server --test admin_centre overview_reports_https</code>; expect failures.</li>
+<li>[ ] <b>Step 3.</b> Add <code>https</code> to the overview (dates as <code>YYYY-MM-DD</code>; <code>last_error</code> is the logged reason, which holds no secret) and the two attention items, worded like the Microsoft sign-in secret item next to them: &ldquo;The HTTPS certificate runs out on &lt;date&gt;.&rdquo; and &ldquo;ShareCraft could not renew its HTTPS certificate: &lt;reason&gt;.&rdquo;</li>
+<li>[ ] <b>Step 4.</b> Run both; expect pass.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Show the HTTPS certificate in the Admin centre</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 8: <code>sharecraft-server setup</code> with an existing database</h2>
+<p><b>Files:</b> create <code>crates/server/src/setup.rs</code>, <code>crates/server/tests/setup.rs</code>; modify <code>crates/server/src/settings_file.rs</code> (writing), <code>crates/server/src/main.rs</code>, <code>crates/server/src/cli.rs</code> (share <code>read_password</code>).</p>
+<p><b>Options</b> (all optional; on a terminal a missing answer is asked for, otherwise it is an error naming the option):</p>
+<div class="scroll"><table>
+<thead><tr><th>Option</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>--settings &lt;file&gt;</code></td><td>Global (task 2). Default for <code>setup</code>: the system&rsquo;s path from the global constraints.</td></tr>
+<tr><td><code>--database own|existing</code></td><td>Only on first setup (no <code>DATABASE_URL</code> in the file). <code>own</code> is task 9.</td></tr>
+<tr><td><code>--db-host</code>, <code>--db-port</code> (5432), <code>--db-name</code>, <code>--db-user</code>, <code>--db-tls</code></td><td>Existing database. <code>--db-tls</code> adds <code>sslmode=require</code>. Password: first line of standard input, or prompt.</td></tr>
+<tr><td><code>--public-address &lt;https://…&gt;|local</code></td><td><code>SHARECRAFT_PUBLIC_URL</code>; <code>local</code> removes it and the proxy and TLS lines.</td></tr>
+<tr><td><code>--https off|acme|files</code>, <code>--acme-email</code>, <code>--tls-cert</code>, <code>--tls-key</code></td><td>The HTTPS settings.</td></tr>
+<tr><td><code>--proxies &lt;list&gt;</code></td><td><code>SHARECRAFT_TRUSTED_PROXIES</code>. Any non-loopback entry sets <code>SHARECRAFT_ADDR=0.0.0.0:8787</code> unless <code>--listen</code> is given (D585).</td></tr>
+<tr><td><code>--listen &lt;addr&gt;</code>, <code>--live-editors &lt;list&gt;</code>, <code>--data &lt;dir&gt;</code></td><td><code>SHARECRAFT_ADDR</code>, <code>SHARECRAFT_LIVE_EDITORS</code>, <code>SHARECRAFT_DATA</code>.</td></tr>
+<tr><td><code>--admin-email</code>, <code>--admin-name</code></td><td>First administrator, only when the database has no administrator. Password: the next line of standard input (after the database password, if any), or prompt twice.</td></tr>
+<tr><td><code>--no-admin</code></td><td>Skip the administrator (silent install, D576).</td></tr>
+</tbody></table></div>
+<p><b>Interfaces produced:</b></p>
+<pre>pub struct SetupArgs { … one field per option … }
+pub fn parse_setup(args: &amp;[String]) -&gt; Result&lt;SetupArgs, String&gt;;
+pub fn database_url(host: &amp;str, port: u16, name: &amp;str, user: &amp;str, password: &amp;str, tls: bool) -&gt; DatabaseUrl;
+pub enum DatabaseCheck { Empty, ShareCraft, NotEmpty(Vec&lt;String&gt;), CannotCreate, TooOld(i32) }
+pub async fn check_database(url: &amp;DatabaseUrl) -&gt; Result&lt;DatabaseCheck, String&gt;;
+pub async fn run_setup(args: SetupArgs, input: &amp;mut dyn BufRead, terminal: bool) -&gt; Result&lt;String, String&gt;;  // the summary
+// settings_file.rs
+pub fn update(path: &amp;Path, changes: &amp;[(&amp;str, Option&lt;&amp;str&gt;)]) -&gt; Result&lt;(), SettingsFileError&gt;;  // None removes
+pub const MIN_POSTGRES_VERSION_NUM: i32 = 150000;</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Unit:
+<pre>database_url("db.example.com",5432,"share","app@corp","p@ss:w/rd %#x y",true) parses back with sqlx
+    PgConnectOptions to user "app@corp", password "p@ss:w/rd %#x y", ssl mode Require
+update_keeps_unknown_lines_and_comments: file "# keep\nOTHER=1\nSHARECRAFT_ADDR=127.0.0.1:8787\n" +
+    [("SHARECRAFT_ADDR", Some("0.0.0.0:8787")), ("SHARECRAFT_TLS", Some("acme"))]
+    == "# keep\nOTHER=1\nSHARECRAFT_ADDR=0.0.0.0:8787\nSHARECRAFT_TLS=acme\n"
+update_removes: ("SHARECRAFT_TRUSTED_PROXIES", None) removes that line only
+update_quotes: a value with a space or # is written single-quoted and reads back the same through load;
+    a value with ' or a newline is refused
+update_writes_atomically: a temporary file in the same folder, then rename; the old file survives a failed write
+parse_setup: unknown option → error naming it; a password option such as --db-password → error saying
+    passwords come on standard input
+non_terminal_missing_answer: no --db-host, terminal=false → error "--db-host is required"</pre>
+Integration (<code>tests/setup.rs</code>, using <code>TEST_DATABASE_URL</code>&rsquo;s server and a fresh database per test):
+<pre>first_setup_existing_database: run_setup with --database existing, the test server's details, --public-address local,
+    --admin-email a@example.com, input "dbpw\nadminpw\n" → settings file has DATABASE_URL, migrations ran,
+    the administrator exists, the summary contains the address and the settings file path and not "dbpw" or "adminpw"
+refuses_a_foreign_database: a database holding table "invoices" → error naming "invoices", settings file not written
+rerun_changes_only_what_is_asked: second run with only --https acme --public-address https://share.example.com
+    → DATABASE_URL line byte-for-byte the same; SHARECRAFT_TLS=acme added; no admin question asked
+proxies_remote_listens_on_all: --public-address https://share.example.com --proxies 10.0.0.4
+    → SHARECRAFT_ADDR=0.0.0.0:8787, SHARECRAFT_TRUSTED_PROXIES=10.0.0.4
+written_file_is_private: after setup, check_private(file) is Ok</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --lib setup settings_file</code> and <code>cargo test -p server --test setup</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b> in this order: check the database (<code>server_version_num</code> against the minimum; empty means no tables at all in <code>public</code>; ShareCraft&rsquo;s means <code>_sqlx_migrations</code> exists; <code>has_schema_privilege(current_user, 'public', 'CREATE')</code>), write the settings file (create the folder if missing; Linux permissions per ruling P5; then <code>check_private</code>), migrate (<code>Db::migrate</code>), create the administrator through <code>Db::create_user</code> as <code>add-user</code> does, then validate the whole file by loading it into a fresh environment map and calling the <code>Config</code> parser on it, so a setup that writes a file the server would refuse fails here. Nothing is written if the database check fails.</li>
+<li>[ ] <b>Step 4.</b> Summary text, exactly these lines (values filled in):
+<pre>ShareCraft is set up.
+Open: &lt;public address, or http://&lt;listen&gt;&gt;
+Settings: &lt;settings file&gt;   (change one with: sharecraft-server setup --&lt;option&gt; …)
+Database: &lt;host:port/name, or "ShareCraft's own PostgreSQL in &lt;dir&gt;"&gt;
+Files: &lt;data folder&gt;</pre></li>
+<li>[ ] <b>Step 5.</b> Run the tests; expect pass.</li>
+<li>[ ] <b>Step 6.</b> Commit: <code>Add sharecraft-server setup for an existing database</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 9: <code>setup --database own</code>: a private PostgreSQL cluster</h2>
+<p><b>Files:</b> create <code>crates/server/src/setup/own_postgres.rs</code>; modify <code>crates/server/src/setup.rs</code>, <code>crates/server/tests/setup.rs</code>.</p>
+<p><b>Options added:</b> <code>--pg-bin &lt;dir&gt;</code> (folder with <code>initdb</code>, <code>pg_ctl</code>; default <code>&lt;folder of sharecraft-server&gt;\..\pgsql\bin</code> on Windows), <code>--pg-data &lt;dir&gt;</code> (default <code>C:\ProgramData\ShareCraft\db</code>), <code>--pg-port &lt;n&gt;</code> (default: the first free port from <code>55432</code>).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub struct OwnPostgres { pub bin: PathBuf, pub data: PathBuf, pub port: u16 }
+impl OwnPostgres {
+    pub fn init(&amp;self, superuser_password: &amp;str) -&gt; Result&lt;(), String&gt;;   // initdb if data is empty
+    pub fn start(&amp;self) -&gt; Result&lt;Running, String&gt;;  // pg_ctl start -w; Running stops it on drop (pg_ctl stop -m fast)
+}
+pub fn random_password() -&gt; String;                     // 32 characters [A-Za-z0-9], from getrandom</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests</b> (skipped with a printed note unless <code>TEST_PG_BIN</code> names a PostgreSQL <code>bin</code> folder; CI sets it to <code>/usr/lib/postgresql/16/bin</code>, which <code>ubuntu-latest</code> has):
+<pre>own_cluster_first_setup: --database own --pg-bin $TEST_PG_BIN --pg-data &lt;temp&gt; --admin-email … input "adminpw\n"
+    → cluster made with auth scram-sha-256 and listen_addresses '127.0.0.1'; role and database "sharecraft"
+    owned by it; DATABASE_URL in the file points at 127.0.0.1:&lt;port&gt;; migrations ran; cluster stopped afterwards
+own_cluster_rerun_keeps_cluster: second run with --https files … does not run initdb again
+initdb_password_never_on_command_line: the superuser password reaches initdb through --pwfile in a file
+    readable only by this user, deleted afterwards even when initdb fails
+random_password_is_32_alnum</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p server --test setup own_cluster</code> with <code>TEST_PG_BIN</code> set (on this PC, a PostgreSQL 18 <code>bin</code> folder on <code>J:</code> or the zip&rsquo;s <code>pgsql\bin</code>); expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b> following the rules already proven in <code>packaging/windows/scripts/common.ps1</code> (read it): arguments in the right code page, <code>--pwfile</code>, <code>--auth=scram-sha-256</code>, <code>--encoding=UTF8</code>, <code>--locale=C</code>; write <code>listen_addresses</code> and <code>port</code> to <code>postgresql.conf</code>; the <code>sharecraft</code> role gets its own random password, put only into <code>DATABASE_URL</code>. The superuser password is not kept anywhere.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass. Add <code>TEST_PG_BIN</code> to <code>check.yml</code>&rsquo;s <code>test</code> job.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Let setup make ShareCraft's own PostgreSQL cluster</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 10: Windows service mode</h2>
+<p><b>Files:</b> create <code>crates/server/src/service_windows.rs</code>; modify <code>crates/server/src/main.rs</code>, <code>crates/server/src/lib.rs</code>, <code>crates/server/Cargo.toml</code> (<code>windows-service</code> for <code>cfg(windows)</code>; <code>windows-sys</code> <code>Win32_System_Console</code>).</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub async fn serve_until(config: Config, listener: TcpListener, shutdown: impl Future&lt;Output = ()&gt; + Send + 'static)
+    -&gt; std::io::Result&lt;()&gt;;           // serve() becomes serve_until(…, std::future::pending())
+pub const SERVICE_NAME: &amp;str = "ShareCraft";
+pub fn run_service() -&gt; Result&lt;(), String&gt;;    // cfg(windows); main's "service" command
+pub fn log_file_for(logs: &amp;Path, date: time::Date) -&gt; PathBuf;   // logs/sharecraft-YYYY-MM-DD.log
+pub const KEEP_LOG_DAYS: u32 = 30;</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests.</b> Unit: <code>log_file_for("C:/x/logs", 2026-12-28) == C:/x/logs/sharecraft-2026-12-28.log</code>; old-log sweep removes <code>sharecraft-*.log</code> older than 30 days and nothing else in the folder. Integration (any system): <code>serve_until_stops_on_signal</code>: a server started with a oneshot receiver as <code>shutdown</code> answers <code>/healthz</code>, then stops within 5 s of the send and the port is free again. On a non-Windows system, <code>sharecraft-server service</code> exits with <code>the service command is for Windows; use systemd on Linux</code>.</li>
+<li>[ ] <b>Step 2.</b> Run the tests; expect failures.</li>
+<li>[ ] <b>Step 3. Implement.</b> <code>service</code> requires <code>--settings</code>. It registers with the service dispatcher, reports <code>StartPending</code> then <code>Running</code> once listening, and on <code>Stop</code> or <code>Shutdown</code> reports <code>StopPending</code> and fires the shutdown future (axum&rsquo;s <code>with_graceful_shutdown</code>; background workers stop with it as they do now when serving ends). Before anything prints, point standard output and error at the day&rsquo;s log file in the <code>logs</code> folder next to the settings file (<code>SetStdHandle</code>), switching file at midnight; failures to start are also written to the Windows Application event log with source <code>ShareCraft</code>. A failed start exits with a non-zero service exit code so the restart-on-failure the installer sets (plan 2) applies.</li>
+<li>[ ] <b>Step 4.</b> Run the tests; expect pass. Build for Windows: <code>cargo build -p server --release</code> with the target on <code>J:</code>. The real service run is tested by plan 2&rsquo;s installer in CI; say so in the report.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Run as a Windows service</code>.</li>
+</ul>
+
+<!-- ===================================================================== -->
+<h2>Task 11: release version numbers (D581)</h2>
+<p><b>Files:</b> modify <code>xtask/src/package.rs</code>.</p>
+<p><b>Interfaces produced:</b></p>
+<pre>pub fn release_version(tag: Option&lt;&amp;str&gt;, crate_version: &amp;str, modified: bool) -&gt; Result&lt;Option&lt;String&gt;, String&gt;;
+pub fn debian_version(release: &amp;str) -&gt; String;      // "0.2.0" → "0.2.0-1"; plan 3 uses it</pre>
+<ul class="band">
+<li>[ ] <b>Step 1. Failing tests:</b>
+<pre>release_version(Some("v0.2.0"), "0.2.0", false) == Ok(Some("0.2.0"))
+release_version(Some("v0.2.0"), "0.1.0", false) is Err naming both versions
+release_version(Some("v0.2.0"), "0.2.0", true)  is Err ("uncommitted changes")
+release_version(None, "0.1.0", false) == Ok(None)          // falls back to today's 0.1.0-&lt;commit&gt;
+release_version(Some("nightly"), "0.1.0", false) == Ok(None)   // not a vX.Y.Z tag
+debian_version("0.2.0") == "0.2.0-1"</pre></li>
+<li>[ ] <b>Step 2.</b> Run <code>cargo test -p xtask release_version debian_version</code>; expect failures.</li>
+<li>[ ] <b>Step 3. Implement</b>, and use it where the package&rsquo;s version is chosen: the tag is <code>git describe --exact-match --tags HEAD</code>; when <code>release_version</code> gives a version, <code>SHARECRAFT_BUILD</code> and the zip&rsquo;s name use it, otherwise today&rsquo;s <code>version_name</code>.</li>
+<li>[ ] <b>Step 4.</b> Run; expect pass.</li>
+<li>[ ] <b>Step 5.</b> Commit: <code>Name tagged builds by their release version</code>.</li>
+</ul>
+
+<h2>After the last task</h2>
+<ul class="band">
+<li>Ask the owner to push <code>installers</code> so <code>check.yml</code> runs the full suite with the TLS database, Pebble and <code>TEST_PG_BIN</code>.</li>
+<li>Record in <code>BUILDING.html</code> the new settings (<code>--settings</code>, the HTTPS variables, <code>setup</code>, <code>service</code>) in the section that lists settings; this goes into the last task&rsquo;s commit or a final docs commit.</li>
+<li>Plan 2 (Windows installer) starts from here.</li>
+</ul>
+</main>
+</body>
+</html>
