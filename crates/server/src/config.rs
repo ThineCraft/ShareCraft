@@ -602,6 +602,23 @@ impl Config {
     /// variable, `NoDatabase` when `DATABASE_URL` is unset or empty, the errors of [`tls_from`],
     /// `BadRedirectAddr`, and the production-mode errors of [`Deployment::from_values`].
     pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_reader(&read_var)
+    }
+
+    /// Like [`Config::from_env`], with each variable's value from `lookup` instead of the
+    /// process environment (`None` for one that is not set): for checking a settings file
+    /// before it is written (ruling R1).
+    ///
+    /// # Errors
+    /// As [`Config::from_env`].
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::from_reader(&|name| Ok(lookup(name)))
+    }
+
+    /// Builds the settings, reading each variable through `read_var`.
+    fn from_reader(
+        read_var: &dyn Fn(&'static str) -> Result<Option<String>, ConfigError>,
+    ) -> Result<Self, ConfigError> {
         let addr = read_var("SHARECRAFT_ADDR")?;
         let data = read_var("SHARECRAFT_DATA")?;
         let web = read_var("SHARECRAFT_WEB")?;
@@ -661,8 +678,11 @@ impl Config {
         config.graph_test_bases = graph_test_bases;
         config.graph_setup_client =
             graph_setup_client_from(read_var("SHARECRAFT_GRAPH_SETUP_CLIENT_ID")?.as_deref())?;
-        config.secret_provider =
-            SecretProviderSettings::from_env().map_err(ConfigError::SecretProvider)?;
+        config.secret_provider = SecretProviderSettings::from_values(
+            read_var(crate::secret_provider::URL_VARIABLE)?.as_deref(),
+            read_var(crate::secret_provider::TOKEN_FILE_VARIABLE)?.as_deref(),
+        )
+        .map_err(ConfigError::SecretProvider)?;
         Ok(config)
     }
 

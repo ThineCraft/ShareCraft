@@ -64,6 +64,7 @@ pub mod secret_provider;
 pub mod secret_store;
 pub mod secrets;
 pub mod settings_file;
+pub mod setup;
 pub mod share;
 pub mod share_login;
 mod share_queue;

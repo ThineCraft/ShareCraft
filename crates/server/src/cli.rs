@@ -135,16 +135,35 @@ pub async fn rebuild(args: &[String]) -> Result<Report, String> {
 
 /// The password, typed without echo at a terminal, or the first line of piped input.
 fn read_password() -> std::io::Result<String> {
-    if std::io::stdin().is_terminal() {
-        return rpassword::prompt_password("Password: ");
+    let terminal = std::io::stdin().is_terminal();
+    let read = read_secret(&mut std::io::stdin().lock(), terminal, "Password: ")?;
+    Ok(read.unwrap_or_default())
+}
+
+/// A password: at a `terminal`, typed without echo after `prompt`; otherwise the next line of
+/// `input`, without its line ending. `None` when `input` has no more lines.
+///
+/// # Errors
+/// When the terminal or `input` cannot be read.
+pub(crate) fn read_secret(
+    input: &mut dyn BufRead,
+    terminal: bool,
+    prompt: &str,
+) -> std::io::Result<Option<String>> {
+    if terminal {
+        return rpassword::prompt_password(prompt).map(Some);
     }
     let mut line = String::new();
-    std::io::stdin().lock().read_line(&mut line)?;
+    if input.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
     let without_newline = line.strip_suffix('\n').unwrap_or(&line);
-    Ok(without_newline
-        .strip_suffix('\r')
-        .unwrap_or(without_newline)
-        .to_owned())
+    Ok(Some(
+        without_newline
+            .strip_suffix('\r')
+            .unwrap_or(without_newline)
+            .to_owned(),
+    ))
 }
 
 #[cfg(test)]

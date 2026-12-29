@@ -7,7 +7,9 @@
 //! from Git; see [`server::cli`].
 //!
 //! With `--settings <file>`, as the installers start it, the settings are read from that file
-//! instead of `.env`; see [`server::settings_file`].
+//! instead of `.env`; see [`server::settings_file`]. `sharecraft-server setup …` writes that
+//! file (by default the system's), readies the database and creates the first administrator;
+//! see [`server::setup`].
 //!
 //! With `SHARECRAFT_TLS=files` it serves HTTPS itself on `SHARECRAFT_ADDR` (`0.0.0.0:443` by
 //! default) with the certificate and key in `SHARECRAFT_TLS_CERT` and `SHARECRAFT_TLS_KEY`, and
@@ -17,14 +19,30 @@
 //! through the TLS-ALPN-01 challenge on that listener, keeping it in `<data>/tls`; see
 //! [`server::acme`].
 
+use std::io::IsTerminal;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use server::{Config, cli, serve, settings_file};
+use server::{Config, cli, serve, settings_file, setup};
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = match load_settings(std::env::args().skip(1).collect()) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `setup` reads and writes the settings file itself and loads nothing into the environment.
+    let (settings, rest) = match settings_file::split_settings_arg(args.clone()) {
+        Ok(split) => split,
+        Err(message) => {
+            eprintln!("sharecraft-server: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some((command, options)) = rest.split_first()
+        && command == "setup"
+    {
+        return run_setup(settings, options).await;
+    }
+    let args = match load_settings(args) {
         Ok(args) => args,
         Err(message) => {
             eprintln!("sharecraft-server: {message}");
@@ -66,6 +84,37 @@ async fn main() -> ExitCode {
                 "usage: sharecraft-server [--settings <file>] [add-user … | rebuild | setup … \
                  | service]"
             );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs `setup` with `options`, the settings file `--settings` named (else the system's), and
+/// standard input for passwords and, at a terminal, missing answers.
+async fn run_setup(settings: Option<PathBuf>, options: &[String]) -> ExitCode {
+    let mut wanted = match setup::parse_setup(options) {
+        Ok(wanted) => wanted,
+        Err(message) => {
+            eprintln!("sharecraft-server: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if settings.is_some() {
+        if wanted.settings.is_some() {
+            eprintln!("sharecraft-server: --settings is given twice");
+            return ExitCode::FAILURE;
+        }
+        wanted.settings = settings;
+    }
+    let terminal = std::io::stdin().is_terminal();
+    let mut input = std::io::stdin().lock();
+    match setup::run_setup(wanted, &mut input, terminal).await {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("sharecraft-server: {message}");
             ExitCode::FAILURE
         }
     }

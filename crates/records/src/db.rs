@@ -57,6 +57,17 @@ impl From<sqlx::migrate::MigrateError> for DbError {
     }
 }
 
+/// What [`Db::facts`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseFacts {
+    /// `server_version_num`, for example 180001 for PostgreSQL 18.1.
+    pub version_num: i32,
+    /// The tables, views and foreign tables in the `public` schema, by name.
+    pub tables: Vec<String>,
+    /// Whether the account may create tables in `public`.
+    pub can_create: bool,
+}
+
 /// A pool of connections to the database. Cloning shares the pool.
 #[derive(Clone)]
 pub struct Db {
@@ -86,6 +97,35 @@ impl Db {
     pub async fn migrate(&self) -> Result<(), DbError> {
         sqlx::migrate!("./migrations").run(&self.pool).await?;
         Ok(())
+    }
+
+    /// What `sharecraft-server setup` checks before using a database: the server's version, the
+    /// tables and views in the `public` schema, and whether this account may create tables
+    /// there.
+    pub async fn facts(&self) -> Result<DatabaseFacts, DbError> {
+        let version_num: i32 =
+            sqlx::query_scalar("select current_setting('server_version_num')::int")
+                .fetch_one(&self.pool)
+                .await?;
+        let tables: Vec<String> = sqlx::query_scalar(
+            "select c.relname::text from pg_class c \
+             join pg_namespace n on n.oid = c.relnamespace \
+             where n.nspname = 'public' and c.relkind in ('r', 'p', 'v', 'm', 'f') \
+             order by c.relname",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let can_create: bool = sqlx::query_scalar(
+            "select coalesce((select has_schema_privilege(current_user, 'public', 'CREATE') \
+             where exists (select 1 from pg_namespace where nspname = 'public')), false)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(DatabaseFacts {
+            version_num,
+            tables,
+            can_create,
+        })
     }
 
     /// The underlying pool, for the queries in this crate.

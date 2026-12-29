@@ -37,6 +37,15 @@ pub enum SettingsFileError {
         /// Who else can read or owns it.
         who: String,
     },
+    /// A value that cannot be written as one `NAME=value` line. Only the name is kept.
+    #[error(
+        "{0} cannot be written to the settings file: its value holds a single quote or a line \
+         break"
+    )]
+    BadValue(String),
+    /// The file, or its temporary copy, could not be written.
+    #[error("cannot write settings file {}: {}", .0.display(), .1)]
+    Unwritable(PathBuf, std::io::ErrorKind),
 }
 
 /// Why reading `path` or its permissions failed.
@@ -166,23 +175,284 @@ fn apply(path: &Path, text: &str) -> Result<(), SettingsFileError> {
         rest: text.as_bytes(),
     };
     let loaded = dotenvy::from_read_iter(&mut lines).load();
-    match loaded {
-        Ok(()) => Ok(()),
-        // The error holds the line, and so perhaps a password: only its number is kept. Its
-        // index is a position within the line, so the number is counted here.
-        Err(dotenvy::Error::LineParse(bad, _)) => {
-            let read = text.len() - lines.rest.len();
+    loaded.map_err(|error| parse_error(path, text, lines.rest.len(), error))
+}
+
+/// The error for `error`, met while parsing `text` (the settings file `path`) with `unread`
+/// bytes of it not read yet. The error holds the line, and so perhaps a password: only its
+/// number is kept. Its index is a position within the line, so the number is counted here.
+fn parse_error(path: &Path, text: &str, unread: usize, error: dotenvy::Error) -> SettingsFileError {
+    match error {
+        dotenvy::Error::LineParse(bad, _) => {
+            let read = text.len().saturating_sub(unread);
             let read = text.get(..read).map_or(0, |read| read.lines().count());
-            Err(malformed(
-                (read + 1).saturating_sub(bad.lines().count().max(1)),
-            ))
+            SettingsFileError::Malformed {
+                path: path.to_owned(),
+                line: (read + 1).saturating_sub(bad.lines().count().max(1)),
+            }
         }
-        Err(dotenvy::Error::Io(e)) => Err(io_error(path, &e)),
-        Err(_) => Err(SettingsFileError::Unreadable(
-            path.to_owned(),
-            std::io::ErrorKind::InvalidData,
-        )),
+        dotenvy::Error::Io(e) => io_error(path, &e),
+        _ => SettingsFileError::Unreadable(path.to_owned(), std::io::ErrorKind::InvalidData),
     }
+}
+
+/// The settings in `text`, the contents of the settings file `path`, in file order, without
+/// touching the environment. A byte-order mark and Windows line endings are accepted.
+///
+/// # Errors
+/// `Malformed` for a line that is not `NAME=value`, naming only its number.
+pub fn parse_values(path: &Path, text: &str) -> Result<Vec<(String, String)>, SettingsFileError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if let Some(at) = text.lines().position(|line| line.contains('\0')) {
+        return Err(SettingsFileError::Malformed {
+            path: path.to_owned(),
+            line: at + 1,
+        });
+    }
+    let mut lines = CountedLines {
+        rest: text.as_bytes(),
+    };
+    let mut values = Vec::new();
+    let mut iter = dotenvy::from_read_iter(&mut lines);
+    loop {
+        let item = iter.next();
+        match item {
+            None => return Ok(values),
+            Some(Ok(pair)) => values.push(pair),
+            Some(Err(error)) => {
+                drop(iter);
+                return Err(parse_error(path, text, lines.rest.len(), error));
+            }
+        }
+    }
+}
+
+/// The value of `name` in `values` (as [`parse_values`] gives them): the first, as loading
+/// the file would set it.
+#[must_use]
+pub fn value_of<'a>(values: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    values
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+/// Changes the settings file `path` (a missing file counts as empty): sets each name given a
+/// value, removes each given `None`, and keeps every other line as it is. See [`updated_text`]
+/// and [`write`].
+///
+/// # Errors
+/// If the file cannot be read or written, or a value cannot be written.
+pub fn update(path: &Path, changes: &[(&str, Option<&str>)]) -> Result<(), SettingsFileError> {
+    let old = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io_error(path, &e)),
+    };
+    write(path, &updated_text(&old, changes)?)
+}
+
+/// `text`, a settings file, with `changes` made: a setting given a value replaces the first
+/// line that sets it (later lines setting it are dropped) or, if there is none, is added at the
+/// end; a setting given `None` loses every line that sets it. Comments, blank lines and
+/// settings not named are kept byte for byte, and so are the byte-order mark and the line
+/// endings. A value with anything but letters, digits and `-_./:,@+%~` is written in single
+/// quotes, which `.env` takes literally.
+///
+/// # Errors
+/// `BadValue` for a value holding a single quote, a line break or a NUL, which no line can hold.
+pub fn updated_text(
+    text: &str,
+    changes: &[(&str, Option<&str>)],
+) -> Result<String, SettingsFileError> {
+    let (bom, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text),
+    };
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::from(bom);
+    let mut done: Vec<&str> = Vec::new();
+    for entry in file_entries(body) {
+        let change = entry
+            .name
+            .and_then(|name| changes.iter().find(|(key, _)| *key == name));
+        match change {
+            None => out.push_str(entry.text),
+            Some(&(name, value)) => {
+                if !done.contains(&name) {
+                    done.push(name);
+                    if let Some(value) = value {
+                        out.push_str(&setting_line(name, value)?);
+                        out.push_str(newline);
+                    }
+                }
+            }
+        }
+    }
+    for &(name, value) in changes {
+        if done.contains(&name) {
+            continue;
+        }
+        done.push(name);
+        if let Some(value) = value {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(newline);
+            }
+            out.push_str(&setting_line(name, value)?);
+            out.push_str(newline);
+        }
+    }
+    Ok(out)
+}
+
+/// `NAME=value`, the value in single quotes unless it is plain.
+fn setting_line(name: &str, value: &str) -> Result<String, SettingsFileError> {
+    if value.contains(['\'', '\n', '\r', '\0']) {
+        return Err(SettingsFileError::BadValue(name.to_owned()));
+    }
+    let plain = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./:,@+%~".contains(c));
+    Ok(if plain {
+        format!("{name}={value}")
+    } else {
+        format!("{name}='{value}'")
+    })
+}
+
+/// One entry of a settings file: a setting, its lines when a quoted value runs over several,
+/// or a line that sets nothing (a comment, a blank line, anything else).
+struct Entry<'a> {
+    name: Option<&'a str>,
+    text: &'a str,
+}
+
+/// The entries of the settings file `text`, whose texts put together are `text`.
+fn file_entries(text: &str) -> Vec<Entry<'_>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let mut end = line_end(rest);
+        let line = rest.get(..end).unwrap_or(rest);
+        let name = setting_name(line);
+        if let Some(quote) = name.and_then(|_| unclosed_quote(line)) {
+            // The value goes on until a line that closes the quote, or the end of the file.
+            while end < rest.len() {
+                let next = rest.get(end..).unwrap_or_default();
+                let next_end = line_end(next);
+                let next_line = next.get(..next_end).unwrap_or(next);
+                end += next_end;
+                if closes(next_line, quote) {
+                    break;
+                }
+            }
+        }
+        let (entry, after) = rest.split_at_checked(end).unwrap_or((rest, ""));
+        out.push(Entry { name, text: entry });
+        rest = after;
+    }
+    out
+}
+
+/// The length of the first line of `text`, with its line break.
+fn line_end(text: &str) -> usize {
+    text.find('\n').map_or(text.len(), |at| at + 1)
+}
+
+/// The name `line` sets, if it is `NAME=…` (perhaps after `export `).
+fn setting_name(line: &str) -> Option<&str> {
+    let line = line.trim_start_matches([' ', '\t']);
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (name, _) = line.split_once('=')?;
+    let name = name.trim_end_matches([' ', '\t']);
+    let good = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    good.then_some(name)
+}
+
+/// The quote that `line`'s value opens and does not close, if any.
+fn unclosed_quote(line: &str) -> Option<char> {
+    let (_, value) = line.split_once('=')?;
+    let value = value.trim_start_matches([' ', '\t']);
+    let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+    let after = value.get(1..).unwrap_or_default();
+    (!closes(after, quote)).then_some(quote)
+}
+
+/// Whether `text` holds a closing `quote` (for `"`, one not escaped with a backslash).
+fn closes(text: &str, quote: char) -> bool {
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quote == '"' {
+            escaped = true;
+        } else if c == quote {
+            return true;
+        }
+    }
+    false
+}
+
+/// Writes `text` to the settings file `path` in one step: into a new file in the same folder
+/// (made if missing), which then replaces `path`, so a failed write leaves the old file whole.
+/// On Unix the file is `root:sharecraft` mode 0640 when the `sharecraft` group exists and this
+/// runs as root, else mode 0600 (ruling P5). On Windows it takes the folder's permissions, which
+/// the installer narrows; check them with [`check_private`].
+///
+/// # Errors
+/// `Unwritable` when the folder, the new file or the replacement cannot be made.
+pub fn write(path: &Path, text: &str) -> Result<(), SettingsFileError> {
+    use std::io::Write;
+    let unwritable = |e: &std::io::Error| SettingsFileError::Unwritable(path.to_owned(), e.kind());
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&folder).map_err(|e| unwritable(&e))?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "settings".into(), |name| name.to_string_lossy());
+    let temporary = folder.join(format!(".{name}.{}.new", uuid::Uuid::new_v4().simple()));
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        #[cfg(unix)]
+        share_with_service(&file)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)
+    })();
+    if let Err(e) = written {
+        // The new file may hold part of the text: it goes. The old file was not touched.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(unwritable(&e));
+    }
+    Ok(())
+}
+
+/// Gives the file to `root:sharecraft` with mode 0640 when the `sharecraft` group exists and
+/// this may do so (it runs as root); otherwise leaves it mode 0600, owned by whoever runs this.
+#[cfg(unix)]
+fn share_with_service(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let Some((_, gid)) = entries(&groups).find(|&(name, _)| name == "sharecraft") else {
+        return Ok(());
+    };
+    if std::os::unix::fs::fchown(file, Some(0), Some(gid)).is_ok() {
+        file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    }
+    Ok(())
 }
 
 /// A reader that gives at most one line at a time, so that what has been read ends with the line
@@ -299,6 +569,122 @@ mod tests {
         );
         // Without a `sharecraft` group only root's group may be given anything.
         assert!(unix_reader((0, 990, 0o640), Some(0), users, "root:x:0:\n").is_some());
+    }
+
+    #[test]
+    fn update_keeps_unknown_lines_and_comments() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sharecraft.env");
+        std::fs::write(&path, "# keep\nOTHER=1\nSHARECRAFT_ADDR=127.0.0.1:8787\n").unwrap();
+        update(
+            &path,
+            &[
+                ("SHARECRAFT_ADDR", Some("0.0.0.0:8787")),
+                ("SHARECRAFT_TLS", Some("acme")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# keep\nOTHER=1\nSHARECRAFT_ADDR=0.0.0.0:8787\nSHARECRAFT_TLS=acme\n"
+        );
+    }
+
+    #[test]
+    fn update_keeps_bom_crlf_and_a_quoted_value_over_several_lines() {
+        let text = "\u{feff}A=1\r\nLONG=\"one\r\ntwo\"\r\nB=2";
+        assert_eq!(
+            updated_text(text, &[("B", Some("3")), ("C", Some("4"))]).unwrap(),
+            "\u{feff}A=1\r\nLONG=\"one\r\ntwo\"\r\nB=3\r\nC=4\r\n"
+        );
+        assert_eq!(
+            updated_text(text, &[("LONG", None)]).unwrap(),
+            "\u{feff}A=1\r\nB=2"
+        );
+    }
+
+    #[test]
+    fn update_removes() {
+        let text =
+            "A=1\nSHARECRAFT_TRUSTED_PROXIES=10.0.0.4\n# SHARECRAFT_TRUSTED_PROXIES=x\nB=2\n";
+        assert_eq!(
+            updated_text(text, &[("SHARECRAFT_TRUSTED_PROXIES", None)]).unwrap(),
+            "A=1\n# SHARECRAFT_TRUSTED_PROXIES=x\nB=2\n"
+        );
+        // A setting named twice keeps only its first line, changed.
+        assert_eq!(
+            updated_text("A=1\nA=2\n", &[("A", Some("3"))]).unwrap(),
+            "A=3\n"
+        );
+    }
+
+    #[test]
+    fn update_quotes() {
+        let path = Path::new("s.env");
+        for value in [
+            "has space",
+            "has#hash",
+            r"C:\ProgramData\ShareCraft\data",
+            "postgres://u:p%40@h:5432/d?sslmode=require",
+            "$HOME and \"double\"",
+            "",
+        ] {
+            let text = updated_text("", &[("SHARECRAFT_Q", Some(value))]).unwrap();
+            if value.contains([' ', '#']) {
+                assert_eq!(text, format!("SHARECRAFT_Q='{value}'\n"));
+            }
+            let read = parse_values(path, &text).unwrap();
+            assert_eq!(value_of(&read, "SHARECRAFT_Q"), Some(value), "{text}");
+        }
+        for bad in ["it's", "two\nlines", "carriage\rreturn"] {
+            let error = updated_text("", &[("SHARECRAFT_Q", Some(bad))]).unwrap_err();
+            assert!(
+                matches!(&error, SettingsFileError::BadValue(name) if name == "SHARECRAFT_Q"),
+                "{error:?}"
+            );
+            assert!(!error.to_string().contains(bad));
+        }
+    }
+
+    #[test]
+    fn update_writes_atomically() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("sharecraft.env");
+        std::fs::write(&path, "OLD=1\n").unwrap();
+        let listing = || {
+            let mut names: Vec<String> = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        // A value no line can hold: nothing is written.
+        update(&path, &[("NEW", Some("it's"))]).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "OLD=1\n");
+        // A good write leaves the file and nothing else.
+        update(&path, &[("NEW", Some("2"))]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "OLD=1\nNEW=2\n");
+        assert_eq!(listing(), ["sharecraft.env"]);
+        // The replacement fails (a folder is in the way): what was there survives, and the new
+        // file is gone.
+        let blocked = folder.path().join("blocked.env");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("inside"), "kept").unwrap();
+        let error = write(&blocked, "X=1\n").unwrap_err();
+        assert!(
+            matches!(error, SettingsFileError::Unwritable(..)),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(blocked.join("inside")).unwrap(),
+            "kept"
+        );
+        assert_eq!(listing(), ["blocked.env", "sharecraft.env"]);
+        // A missing folder is made.
+        let deeper = folder.path().join("new").join("sharecraft.env");
+        write(&deeper, "Y=1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&deeper).unwrap(), "Y=1\n");
     }
 
     #[test]
