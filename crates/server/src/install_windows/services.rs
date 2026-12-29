@@ -172,12 +172,23 @@ pub fn repoint_pg_ctl(command: &str, pg_ctl: &Path) -> String {
     }
 }
 
-/// The newest file in `logs`, which a failed start names.
+/// Whether the file called `name` is one of the server's own logs (`sharecraft-*.log`), not an
+/// install log.
+#[must_use]
+pub fn is_server_log(name: &str) -> bool {
+    use crate::service_windows::{LOG_PREFIX, LOG_SUFFIX};
+    name.len() > LOG_PREFIX.len() + LOG_SUFFIX.len()
+        && name.starts_with(LOG_PREFIX)
+        && name.ends_with(LOG_SUFFIX)
+}
+
+/// The newest of the server's own log files in `logs`, which a failed start names.
 #[must_use]
 pub fn newest_file(logs: &Path) -> Option<PathBuf> {
     std::fs::read_dir(logs)
         .ok()?
         .flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_server_log))
         .filter_map(|entry| {
             let metadata = entry.metadata().ok()?;
             let modified = metadata.modified().ok()?;
@@ -185,6 +196,49 @@ pub fn newest_file(logs: &Path) -> Option<PathBuf> {
         })
         .max_by(|a, b| a.0.cmp(&b.0))
         .map(|(_, path)| path)
+}
+
+/// What stopping a service does next, given its state (the `SERVICE_*` state number Windows
+/// reports).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopStep {
+    /// It is stopped.
+    Done,
+    /// It is starting or stopping, and takes no control until that ends: wait and ask again.
+    Wait,
+    /// Ask it to stop.
+    Stop,
+}
+
+/// What to do to stop a service in the state `state`: 1 stopped; 2 start pending, 3 stop
+/// pending, 5 continue pending, 6 pause pending; anything else (running, paused) takes Stop.
+#[must_use]
+pub fn stop_step(state: u32) -> StopStep {
+    match state {
+        1 => StopStep::Done,
+        2 | 3 | 5 | 6 => StopStep::Wait,
+        _ => StopStep::Stop,
+    }
+}
+
+/// Whether PostgreSQL's service, running as `account`, is still under an account `pg_ctl
+/// register` gives (LocalSystem, or NetworkService) and so must be moved to its virtual
+/// account: a switch that failed before.
+#[must_use]
+pub fn needs_virtual_account(account: Option<&str>) -> bool {
+    let Some(account) = account.map(str::trim).filter(|a| !a.is_empty()) else {
+        // No account is LocalSystem.
+        return true;
+    };
+    [
+        "LocalSystem",
+        r".\LocalSystem",
+        r"NT AUTHORITY\SYSTEM",
+        r"NT AUTHORITY\NetworkService",
+        r"NT AUTHORITY\Network Service",
+    ]
+    .iter()
+    .any(|known| account.eq_ignore_ascii_case(known))
 }
 
 /// Where to look when the server did not start: the newest file in `logs`.
@@ -329,11 +383,13 @@ pub(super) mod windows {
     use super::super::{Names, Steps, firewall, scm};
     use super::{
         EVENT_MESSAGE_FILE, FAILURE_RESET, PG_CTL, POSTGRES_DESCRIPTION, POSTGRES_DISPLAY,
-        PRESHUTDOWN_TIMEOUT, PROGRAM, RESTART_DELAYS, STOP_TIMEOUT, ServicePlan, account, display,
-        event_source_key, repoint_pg_ctl, runs_program, see_log,
+        PRESHUTDOWN_TIMEOUT, PROGRAM, RESTART_DELAYS, STOP_TIMEOUT, ServicePlan, StopStep, account,
+        display, event_source_key, needs_virtual_account, repoint_pg_ctl, runs_program, see_log,
+        stop_step,
     };
 
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+    const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
     const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
     const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
     const ERROR_SERVICE_MARKED_FOR_DELETE: i32 = 1072;
@@ -504,7 +560,10 @@ pub(super) mod windows {
         let pg_ctl = pg_bin.join(PG_CTL);
         let manager = manager(ServiceManagerAccess::CONNECT)?;
         if let Some(service) = open(&manager, name, CHANGE)? {
-            let old = command_line(&service, name)?;
+            let config = service
+                .query_config()
+                .map_err(|e| format!("cannot read service {name}: {}", why(&e)))?;
+            let old = config.executable_path.to_string_lossy().into_owned();
             if !runs_program(&old, PG_CTL) {
                 return Err(format!(
                     "a service named {name} is there already and does not run {PG_CTL}; it is \
@@ -512,18 +571,35 @@ pub(super) mod windows {
                 ));
             }
             let command = repoint_pg_ctl(&old, &pg_ctl);
+            // A switch to the virtual account that failed before is made now.
+            let old_account = config
+                .account_name
+                .as_ref()
+                .map(|a| a.to_string_lossy().into_owned());
+            let move_account = needs_virtual_account(old_account.as_deref());
+            let account = account(name);
+            let display_name = display(POSTGRES_DISPLAY, name, &Names::installed().postgres);
             let settings = scm::Settings {
                 command_line: Some(&command),
-                account: None,
-                display_name: None,
+                account: move_account.then_some(account.as_str()),
+                display_name: move_account.then_some(display_name.as_str()),
                 dependencies: None,
                 automatic: false,
             };
             scm::change(service.raw_handle(), &settings)
                 .map_err(|e| format!("cannot change service {name}: {e}"))?;
-            steps.note(&format!(
-                "pointed service {name} at the {PG_CTL} of the new programs; its account is kept"
-            ));
+            if move_account {
+                steps.note(&format!(
+                    "pointed service {name} at the {PG_CTL} of the new programs, and moved it \
+                     from {} to {account}",
+                    old_account.as_deref().unwrap_or("LocalSystem")
+                ));
+            } else {
+                steps.note(&format!(
+                    "pointed service {name} at the {PG_CTL} of the new programs; its account is \
+                     kept"
+                ));
+            }
         } else {
             let done = std::process::Command::new(&pg_ctl)
                 .arg("register")
@@ -709,50 +785,77 @@ pub(super) mod windows {
         Ok(())
     }
 
-    /// Stops the service `name` if it is there, ShareCraft's (runs `program`) and running, and
-    /// waits for it. Whether it is there and ShareCraft's.
+    /// What came of stopping one service.
+    enum Stopping {
+        /// There is no service of that name.
+        Absent,
+        /// The service of that name runs another program: left alone.
+        NotOurs,
+        /// Ours, and stopped.
+        Stopped,
+        /// Ours, and still not stopped when the time was up: why.
+        StillRunning(String),
+    }
+
+    /// Stops the service `name` if it is there and ShareCraft's (runs `program`), and waits for
+    /// it. One that is starting or stopping takes no control until that ends, so it is waited
+    /// for, and asked again, until [`STOP_TIMEOUT`].
     fn stop_one(
         manager: &ServiceManager,
         name: &str,
         program: &str,
         steps: &mut Steps,
-    ) -> Result<bool, String> {
+    ) -> Result<Stopping, String> {
         let access =
             ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP;
         let Some(service) = open(manager, name, access)? else {
             steps.note(&format!("service {name} is not installed"));
-            return Ok(false);
+            return Ok(Stopping::Absent);
         };
         if !runs_program(&command_line(&service, name)?, program) {
             steps.note(&format!(
                 "service {name} does not run {program}; it is left alone"
             ));
-            return Ok(false);
-        }
-        let status = service
-            .query_status()
-            .map_err(|e| format!("cannot ask service {name} how it is: {}", why(&e)))?;
-        if status.current_state == ServiceState::Stopped {
-            steps.note(&format!("service {name} is stopped already"));
-            return Ok(true);
-        }
-        match service.stop() {
-            Ok(_) => {}
-            Err(e) if code(&e) == Some(ERROR_SERVICE_NOT_ACTIVE) => {}
-            Err(e) => return Err(format!("cannot stop service {name}: {}", why(&e))),
+            return Ok(Stopping::NotOurs);
         }
         let deadline = Instant::now() + STOP_TIMEOUT;
-        let (state, _) = wait(&service, name, deadline, |state| {
-            state == ServiceState::Stopped
-        })?;
-        if state != ServiceState::Stopped {
-            return Err(format!(
-                "service {name} had not stopped after {} s",
-                STOP_TIMEOUT.as_secs()
-            ));
+        let mut asked = false;
+        loop {
+            let status = service
+                .query_status()
+                .map_err(|e| format!("cannot ask service {name} how it is: {}", why(&e)))?;
+            match stop_step(status.current_state as u32) {
+                StopStep::Done if asked => {
+                    steps.note(&format!("stopped service {name}"));
+                    return Ok(Stopping::Stopped);
+                }
+                StopStep::Done => {
+                    steps.note(&format!("service {name} is stopped already"));
+                    return Ok(Stopping::Stopped);
+                }
+                StopStep::Wait => {}
+                StopStep::Stop => match service.stop() {
+                    Ok(_) => asked = true,
+                    // Stopped meanwhile, or between states: asked again on the next round.
+                    Err(e)
+                        if matches!(
+                            code(&e),
+                            Some(ERROR_SERVICE_NOT_ACTIVE | ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+                        ) =>
+                    {
+                        asked = true;
+                    }
+                    Err(e) => return Err(format!("cannot stop service {name}: {}", why(&e))),
+                },
+            }
+            if Instant::now() >= deadline {
+                return Ok(Stopping::StillRunning(format!(
+                    "service {name} had not stopped after {} s",
+                    STOP_TIMEOUT.as_secs()
+                )));
+            }
+            std::thread::sleep(POLL);
         }
-        steps.note(&format!("stopped service {name}"));
-        Ok(true)
     }
 
     /// ShareCraft's services in the order they stop (the server needs the others), with their
@@ -768,7 +871,9 @@ pub(super) mod windows {
     pub(in super::super) fn stop_all(names: &Names, steps: &mut Steps) -> Result<(), String> {
         let manager = manager(ServiceManagerAccess::CONNECT)?;
         for (name, program) in stop_order(names) {
-            stop_one(&manager, name, program, steps)?;
+            if let Stopping::StillRunning(message) = stop_one(&manager, name, program, steps)? {
+                return Err(message);
+            }
         }
         Ok(())
     }
@@ -779,9 +884,19 @@ pub(super) mod windows {
         steps: &mut Steps,
     ) -> Result<(), String> {
         let manager = manager(ServiceManagerAccess::CONNECT)?;
+        let mut server_left_alone = false;
         for (name, program) in stop_order(names) {
-            if !stop_one(&manager, name, program, steps)? {
-                continue;
+            match stop_one(&manager, name, program, steps)? {
+                Stopping::Absent => continue,
+                Stopping::NotOurs => {
+                    server_left_alone |= name == names.server;
+                    continue;
+                }
+                Stopping::Stopped => {}
+                // Removed all the same: Windows marks it, and removes it once it stops.
+                Stopping::StillRunning(message) => steps.note(&format!(
+                    "{message}; it is removed anyway, and Windows takes it away once it stops"
+                )),
             }
             let Some(service) = open(&manager, name, ServiceAccess::DELETE)? else {
                 continue;
@@ -794,10 +909,17 @@ pub(super) mod windows {
             steps.note(&format!("removed service {name}"));
         }
         let source = &names.server;
-        match scm::remove_key(&event_source_key(source)) {
-            Ok(true) => steps.note(&format!("removed event source {source}")),
-            Ok(false) => steps.note(&format!("event source {source} is not registered")),
-            Err(e) => return Err(format!("cannot remove event source {source}: {e}")),
+        if server_left_alone {
+            // The event source of that name belongs with the other program's service.
+            steps.note(&format!(
+                "event source {source} is left alone, as the service {source} is not ShareCraft's"
+            ));
+        } else {
+            match scm::remove_key(&event_source_key(source)) {
+                Ok(true) => steps.note(&format!("removed event source {source}")),
+                Ok(false) => steps.note(&format!("event source {source} is not registered")),
+                Err(e) => return Err(format!("cannot remove event source {source}: {e}")),
+            }
         }
         firewall::remove_rules(exe, steps)
     }
@@ -905,8 +1027,60 @@ mod tests {
         let newest = logs.path().join("sharecraft-2026-12-29.log");
         std::fs::write(&newest, "new").unwrap();
         std::fs::create_dir(logs.path().join("folder")).unwrap();
+        // The install log, written after, is never the one named.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(logs.path().join("install-2026-12-29.log"), "steps").unwrap();
+        std::fs::write(logs.path().join("notes.txt"), "x").unwrap();
         assert_eq!(newest_file(logs.path()), Some(newest.clone()));
         assert_eq!(see_log(logs.path()), format!("see {}", newest.display()));
+    }
+
+    #[test]
+    fn install_windows_only_the_servers_own_logs_are_named() {
+        assert!(is_server_log("sharecraft-2026-12-29.log"));
+        for name in [
+            "install-2026-12-29.log",
+            "sharecraft-.log",
+            "sharecraft-2026-12-29.txt",
+            "other.log",
+            "",
+        ] {
+            assert!(!is_server_log(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn install_windows_a_service_is_stopped_only_once_it_takes_controls() {
+        // SERVICE_STOPPED, START_PENDING, STOP_PENDING, RUNNING, CONTINUE_PENDING,
+        // PAUSE_PENDING, PAUSED.
+        assert_eq!(stop_step(1), StopStep::Done);
+        for pending in [2, 3, 5, 6] {
+            assert_eq!(stop_step(pending), StopStep::Wait, "{pending}");
+        }
+        assert_eq!(stop_step(4), StopStep::Stop);
+        assert_eq!(stop_step(7), StopStep::Stop);
+    }
+
+    #[test]
+    fn install_windows_postgres_left_under_pg_ctls_account_is_moved() {
+        for account in [
+            None,
+            Some(""),
+            Some("LocalSystem"),
+            Some("localsystem"),
+            Some(r".\LocalSystem"),
+            Some(r"NT AUTHORITY\SYSTEM"),
+            Some(r"NT AUTHORITY\NetworkService"),
+        ] {
+            assert!(needs_virtual_account(account), "{account:?}");
+        }
+        for account in [
+            r"NT SERVICE\ShareCraftPostgreSQL",
+            r"NT AUTHORITY\LocalService",
+            r".\postgres",
+        ] {
+            assert!(!needs_virtual_account(Some(account)), "{account}");
+        }
     }
 
     #[test]

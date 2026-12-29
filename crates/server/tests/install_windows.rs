@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use server::install_windows::firewall::{HTTPS_RULE, remove_firewall, set_firewall};
 use server::install_windows::{
-    Names, StatePart, dacl_entries, is_elevated, prepare, register, register_event_source,
-    scanner_service, start_all, unregister_all,
+    Names, ServicePlan, StatePart, dacl_entries, is_elevated, prepare, register,
+    register_event_source, scanner_service, start_all, unregister_all,
 };
 
 /// Whether this test may change permissions; prints why not when it may not.
@@ -497,4 +497,59 @@ fn firewall_rules_made_and_removed() {
     assert!(rules.contains("notepad.exe"), "{rules}");
     // Nothing of ours left: no error either.
     remove_firewall(&exe).unwrap();
+}
+
+/// Removes, when dropped, services made under other programs and an event source by the test,
+/// also after a failure.
+struct RemoveForeign(Vec<String>, String);
+
+impl Drop for RemoveForeign {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            let _ = output("sc.exe", &["delete", name]);
+        }
+        let _ = output("reg.exe", &["delete", &event_source(&self.1), "/f"]);
+    }
+}
+
+#[test]
+fn same_named_service_of_another_program_left_alone() {
+    if !admin("same_named_service_of_another_program_left_alone") {
+        return;
+    }
+    let names = test_names();
+    let _cleanup = RemoveForeign(
+        vec![names.server.clone(), names.scanner.clone()],
+        names.server.clone(),
+    );
+    let foreign = |name: &str| ServicePlan {
+        name: name.to_owned(),
+        display_name: format!("Not ShareCraft ({name})"),
+        description: "A test service of another program; never started.".to_owned(),
+        command_line: r#""C:\Windows\System32\notepad.exe""#.to_owned(),
+        account: format!(r"NT SERVICE\{name}"),
+        dependencies: Vec::new(),
+    };
+    for name in [&names.server, &names.scanner] {
+        register(&foreign(name), false).unwrap();
+    }
+    register_event_source(&names.server).unwrap();
+
+    // register refuses to take it over.
+    let error = register(
+        &scanner_service(&names, &program_folder(), free_port()),
+        false,
+    )
+    .unwrap_err();
+    assert!(error.contains("left alone"), "{error}");
+    let (_, config) = output("sc.exe", &["qc", &names.scanner]);
+    assert!(config.contains("notepad.exe"), "{config}");
+
+    // unregister_all leaves both services and the event source that goes with them.
+    unregister_all(&names).unwrap();
+    for name in [&names.server, &names.scanner] {
+        let (found, config) = output("sc.exe", &["qc", name]);
+        assert!(found && config.contains("notepad.exe"), "{name}: {config}");
+    }
+    assert!(output("reg.exe", &["query", &event_source(&names.server)]).0);
 }

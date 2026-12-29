@@ -33,8 +33,10 @@ pub const SERVICE_NAME: &str = "ShareCraft";
 /// How many days a log file is kept after the day it holds.
 pub const KEEP_LOG_DAYS: u32 = 30;
 
-const LOG_PREFIX: &str = "sharecraft-";
-const LOG_SUFFIX: &str = ".log";
+/// The start of the name of the server's own log files.
+pub(crate) const LOG_PREFIX: &str = "sharecraft-";
+/// The end of the name of the server's own log files.
+pub(crate) const LOG_SUFFIX: &str = ".log";
 
 /// The log file in the folder `logs` for the day `date`: `sharecraft-YYYY-MM-DD.log`.
 #[must_use]

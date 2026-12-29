@@ -185,45 +185,80 @@ fn described(rule: &[String]) -> String {
     format!("{} (TCP {})", field("name="), field("localport="))
 }
 
-/// Runs `netsh` with `args`; whether it succeeded.
+/// What `netsh` did: whether it succeeded, its exit code and what it printed.
 #[cfg(windows)]
-fn netsh(args: &[String]) -> Result<bool, String> {
+struct Ran {
+    success: bool,
+    code: Option<i32>,
+    output: String,
+}
+
+/// Runs `netsh` with `args`.
+#[cfg(windows)]
+fn netsh(args: &[String]) -> Result<Ran, String> {
     std::process::Command::new("netsh.exe")
         .args(args)
         .output()
-        .map(|done| done.status.success())
+        .map(|done| Ran {
+            success: done.status.success(),
+            code: done.status.code(),
+            output: format!(
+                "{}{}",
+                String::from_utf8_lossy(&done.stdout).trim(),
+                String::from_utf8_lossy(&done.stderr).trim()
+            ),
+        })
         .map_err(|e| format!("cannot run netsh: {e}"))
 }
 
+/// Whether the output of `netsh advfirewall firewall show rule ... verbose` lists a rule for
+/// the program `exe` (the path is shown as it is, in every language of Windows).
+#[must_use]
+pub fn lists_program(shown: &str, exe: &Path) -> bool {
+    let exe = exe.display().to_string().to_lowercase();
+    !exe.is_empty() && shown.to_lowercase().contains(&exe)
+}
+
 /// Removes ShareCraft's rules for the program `exe`. One that is not there is passed over; a
-/// rule with one of the names but another program is left alone.
+/// rule with one of the names but another program is left alone. If a rule of ours is still
+/// there after `netsh` was asked to remove it, that is an error, with what `netsh` said.
 #[cfg(windows)]
 pub(super) fn remove_rules(exe: &Path, steps: &mut super::Steps) -> Result<(), String> {
     for name in RULE_NAMES {
-        if netsh(&delete_rule(name, exe))? {
+        let deleted = netsh(&delete_rule(name, exe))?;
+        if deleted.success {
             steps.note(&format!("removed firewall rule {name}"));
+            continue;
+        }
+        // netsh fails when no rule matches; the rules of that name, shown in full, say whether
+        // one for this program is still there, by its path rather than by netsh's words.
+        let shown = netsh(&[
+            "advfirewall".to_owned(),
+            "firewall".to_owned(),
+            "show".to_owned(),
+            "rule".to_owned(),
+            format!("name={name}"),
+            "verbose".to_owned(),
+        ])?;
+        if !shown.success {
+            steps.note(&format!("no firewall rule {name} to remove"));
+        } else if lists_program(&shown.output, exe) {
+            return Err(format!(
+                "netsh could not remove firewall rule {name} for {} (exit code {}): {}",
+                exe.display(),
+                deleted
+                    .code
+                    .map_or_else(|| "none".to_owned(), |code| code.to_string()),
+                deleted.output
+            ));
         } else {
-            // netsh fails when no rule matches; whether one by that name is there at all says
-            // why, without reading its words, which depend on the language of Windows.
-            let shown = netsh(&[
-                "advfirewall".to_owned(),
-                "firewall".to_owned(),
-                "show".to_owned(),
-                "rule".to_owned(),
-                format!("name={name}"),
-            ])?;
-            if shown {
-                steps.note(&format!(
-                    "firewall rule {name} is for another program; it is left alone"
-                ));
-            } else {
-                steps.note(&format!("no firewall rule {name} to remove"));
-            }
+            steps.note(&format!(
+                "firewall rule {name} is for another program; it is left alone"
+            ));
         }
     }
     Ok(())
 }
-
 /// Replaces ShareCraft's rules for the program `exe` with those the settings `values` need, as
 /// the `firewall` action does for this program.
 ///
@@ -256,7 +291,7 @@ pub(super) fn set_rules(
         steps.note("no firewall rule is needed: ShareCraft is reached from this computer only");
     }
     for rule in rules {
-        if !netsh(&rule)? {
+        if !netsh(&rule)?.success {
             return Err(format!(
                 "netsh could not add firewall rule {}",
                 described(&rule)
@@ -418,6 +453,16 @@ mod tests {
                 &format!("program={EXE}"),
             ]
         );
+    }
+
+    #[test]
+    fn install_windows_firewall_a_rule_is_ours_by_its_program_path() {
+        let shown = "Rule Name:   ShareCraft HTTPS\r\n----\r\nProgram:   c:\\program files\\sharecraft\\SHARECRAFT-SERVER.EXE\r\n";
+        assert!(lists_program(shown, Path::new(EXE)));
+        let other =
+            "Rule Name:   ShareCraft HTTPS\r\nProgram:   C:\\Windows\\System32\\notepad.exe\r\n";
+        assert!(!lists_program(other, Path::new(EXE)));
+        assert!(!lists_program(shown, Path::new("")));
     }
 
     #[test]
