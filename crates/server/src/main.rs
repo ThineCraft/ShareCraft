@@ -12,7 +12,10 @@
 //! With `SHARECRAFT_TLS=files` it serves HTTPS itself on `SHARECRAFT_ADDR` (`0.0.0.0:443` by
 //! default) with the certificate and key in `SHARECRAFT_TLS_CERT` and `SHARECRAFT_TLS_KEY`, and
 //! redirects plain HTTP on `SHARECRAFT_REDIRECT_ADDR` (`0.0.0.0:80` by default) to the public
-//! address; see [`server::tls`] and [`server::redirect`].
+//! address; see [`server::tls`] and [`server::redirect`]. With `SHARECRAFT_TLS=acme` it gets and
+//! renews its own certificate from Let's Encrypt (or the authority at `SHARECRAFT_ACME_DIRECTORY`)
+//! through the TLS-ALPN-01 challenge on that listener, keeping it in `<data>/tls`; see
+//! [`server::acme`].
 
 use std::process::ExitCode;
 

@@ -1,0 +1,972 @@
+//! Let's Encrypt for ShareCraft's own HTTPS (`SHARECRAFT_TLS=acme`): ShareCraft gets its own
+//! certificate from an ACME authority and renews it, answering the TLS-ALPN-01 challenge on its
+//! HTTPS listener (ruling P1).
+//!
+//! The account key and the certificate are kept in `<data>/tls/` (`account.json`, `cert.pem`,
+//! `key.pem`), each written to a temporary file and renamed into place. A cached certificate is
+//! served at start without asking the authority. A certificate is asked for when there is none,
+//! and renewed from [`RENEW_BEFORE`] before it expires; a failed attempt is tried again after
+//! [`RETRY_FIRST`], doubling up to [`RETRY_MAX`]. Every attempt and its outcome is logged, and the
+//! last one is kept in [`HttpsStatus`] for the Admin centre.
+//!
+//! While there is no certificate the listener answers only the challenge: every other handshake
+//! is refused (see [`tls::Resolver`]). Nothing is ever served over plain HTTP.
+
+use std::error::Error as StdError;
+use std::future::Future;
+use std::io::Write as _;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use instant_acme::{
+    Account, AccountCredentials, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
+    HttpClient, Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+};
+use rustls::sign::CertifiedKey;
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use tokio::task::JoinHandle;
+
+use crate::config::AcmeSettings;
+use crate::tls::{self, Resolver};
+
+/// How long before its expiry a certificate is renewed.
+pub const RENEW_BEFORE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// The wait after a first failed attempt; it doubles with each failure ...
+pub const RETRY_FIRST: Duration = Duration::from_secs(5 * 60);
+/// ... up to this.
+pub const RETRY_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+/// A long wait for the renewal date is taken in steps of at most this, so a clock that jumps
+/// (a machine that slept) is noticed.
+const RECHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// The longest one request to the authority may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How the order is polled while the authority checks the challenge and issues the certificate.
+const POLL: RetryPolicy = RetryPolicy::new()
+    .initial_delay(Duration::from_secs(1))
+    .backoff(1.5)
+    .timeout(Duration::from_secs(120));
+
+/// The account file: the authority's directory and the account's credentials (its key).
+const ACCOUNT_FILE: &str = "account.json";
+/// The certificate chain, server certificate first, as PEM.
+const CERT_FILE: &str = "cert.pem";
+/// The certificate's private key, as PEM.
+const KEY_FILE: &str = "key.pem";
+
+/// What the Admin centre shows about ShareCraft's own HTTPS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsStatus {
+    /// `"off"`, `"acme"` or `"files"`.
+    pub mode: &'static str,
+    /// When the certificate served now expires.
+    pub expires: Option<OffsetDateTime>,
+    /// Why the last attempt to get a certificate failed; `None` once one succeeds.
+    pub last_error: Option<String>,
+    /// When a certificate was last asked for.
+    pub last_attempt: Option<OffsetDateTime>,
+}
+
+impl HttpsStatus {
+    /// The status of `mode` before anything has happened.
+    #[must_use]
+    pub fn new(mode: &'static str) -> Self {
+        Self {
+            mode,
+            expires: None,
+            last_error: None,
+            last_attempt: None,
+        }
+    }
+}
+
+/// Where the account key and the certificate are kept: `<data>/tls`.
+#[must_use]
+pub fn tls_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("tls")
+}
+
+/// When a certificate expiring at `expiry` is renewed: [`RENEW_BEFORE`] earlier.
+#[must_use]
+pub fn renew_at(expiry: OffsetDateTime) -> OffsetDateTime {
+    time::Duration::try_from(RENEW_BEFORE)
+        .ok()
+        .and_then(|before| expiry.checked_sub(before))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+/// The wait after a failed attempt, given the wait after the one before (`None` after a
+/// success): [`RETRY_FIRST`], doubling, never above [`RETRY_MAX`].
+#[must_use]
+pub fn next_retry(previous: Option<Duration>) -> Duration {
+    match previous {
+        None => RETRY_FIRST,
+        Some(previous) => previous.saturating_mul(2).clamp(RETRY_FIRST, RETRY_MAX),
+    }
+}
+
+/// How a log line reads: news, or a problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Info,
+    Problem,
+}
+
+/// Where the ACME task's log lines go.
+pub type Log = Arc<dyn Fn(LogLevel, &str) + Send + Sync>;
+
+/// The server's log: news on standard output, problems on standard error.
+fn server_log() -> Log {
+    Arc::new(|level, line| match level {
+        LogLevel::Info => println!("{line}"),
+        LogLevel::Problem => eprintln!("sharecraft-server: {line}"),
+    })
+}
+
+/// Gets and renews the certificate of `host` from the authority in `settings`, keeping it in
+/// `data_dir`'s [`tls_dir`] and serving it through `resolver`; the progress goes to `status`.
+/// `extra_roots` is a PEM file of authorities trusted, besides the system's, for the directory's
+/// HTTPS (`SHARECRAFT_ACME_CA`, for tests with a test authority).
+///
+/// A usable cached certificate is put in `resolver` before this returns. Must be called within
+/// a Tokio runtime; the task runs until it is aborted.
+pub fn spawn_acme(
+    settings: AcmeSettings,
+    host: String,
+    data_dir: PathBuf,
+    resolver: Arc<Resolver>,
+    status: Arc<RwLock<HttpsStatus>>,
+    extra_roots: Option<PathBuf>,
+) -> JoinHandle<()> {
+    spawn_acme_with_log(
+        settings,
+        host,
+        data_dir,
+        resolver,
+        status,
+        extra_roots,
+        server_log(),
+    )
+}
+
+/// [`spawn_acme`], logging to `log`.
+pub fn spawn_acme_with_log(
+    settings: AcmeSettings,
+    host: String,
+    data_dir: PathBuf,
+    resolver: Arc<Resolver>,
+    status: Arc<RwLock<HttpsStatus>>,
+    extra_roots: Option<PathBuf>,
+    log: Log,
+) -> JoinHandle<()> {
+    let dir = tls_dir(&data_dir);
+    if let Some(key) = load_cached(&dir, &host, &settings.directory, OffsetDateTime::now_utc()) {
+        resolver.cert.set(key);
+        write_status(&status).expires = resolver.cert.expiry();
+    }
+    let authority = directory_host(&settings.directory).to_owned();
+    let client = Client {
+        settings,
+        host: host.clone(),
+        dir,
+        challenge: resolver.challenge.clone(),
+        extra_roots,
+        account: None,
+        log: Arc::clone(&log),
+    };
+    tokio::spawn(run(client, resolver, status, log, authority, host))
+}
+
+/// One attempt to get a certificate.
+trait Attempt {
+    /// A certificate, or why there is none, in words fit for the log and the Admin centre.
+    fn attempt(&mut self) -> impl Future<Output = Result<Arc<CertifiedKey>, String>> + Send;
+}
+
+/// The loop of [`spawn_acme`]: waits until the certificate in `resolver` is due for renewal (at
+/// once when there is none), asks for one with `attempt`, and after a failure waits
+/// [`next_retry`] before asking again.
+async fn run<A: Attempt>(
+    mut attempt: A,
+    resolver: Arc<Resolver>,
+    status: Arc<RwLock<HttpsStatus>>,
+    log: Log,
+    authority: String,
+    host: String,
+) {
+    let mut backoff = None;
+    loop {
+        let now = OffsetDateTime::now_utc();
+        if let Some(expiry) = resolver.cert.expiry() {
+            let due = renew_at(expiry);
+            if now < due {
+                let wait = Duration::try_from(due - now).unwrap_or(Duration::ZERO);
+                tokio::time::sleep(wait.min(RECHECK_EVERY)).await;
+                continue;
+            }
+        }
+        log(
+            LogLevel::Info,
+            &format!("HTTPS: asking {authority} for a certificate for {host}"),
+        );
+        write_status(&status).last_attempt = Some(now);
+        let outcome = attempt.attempt().await;
+        resolver.challenge.clear();
+        match outcome {
+            Ok(key) => {
+                resolver.cert.set(key);
+                let expiry = resolver.cert.expiry();
+                {
+                    let mut status = write_status(&status);
+                    status.expires = expiry;
+                    status.last_error = None;
+                }
+                backoff = None;
+                let until = expiry.map_or_else(|| "an unknown date".to_owned(), describe_date);
+                log(
+                    LogLevel::Info,
+                    &format!("HTTPS: certificate for {host} valid until {until}"),
+                );
+            }
+            Err(reason) => {
+                let wait = next_retry(backoff);
+                backoff = Some(wait);
+                log(
+                    LogLevel::Problem,
+                    &format!(
+                        "HTTPS: certificate request failed: {reason}; trying again in {}",
+                        describe_duration(wait)
+                    ),
+                );
+                write_status(&status).last_error = Some(reason);
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}
+
+fn write_status(status: &RwLock<HttpsStatus>) -> std::sync::RwLockWriteGuard<'_, HttpsStatus> {
+    status.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `2027-03-01 12:00 UTC`.
+fn describe_date(date: OffsetDateTime) -> String {
+    let date = date.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{}-{:02}-{:02} {:02}:{:02} UTC",
+        date.year(),
+        u8::from(date.month()),
+        date.day(),
+        date.hour(),
+        date.minute()
+    )
+}
+
+/// `5 minutes`, `1 hour`, `2 hours 30 minutes`.
+fn describe_duration(wait: Duration) -> String {
+    let minutes = wait.as_secs().div_ceil(60);
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    let unit = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match (hours, minutes) {
+        (0, m) => unit(m, "minute", "minutes"),
+        (h, 0) => unit(h, "hour", "hours"),
+        (h, m) => format!(
+            "{} {}",
+            unit(h, "hour", "hours"),
+            unit(m, "minute", "minutes")
+        ),
+    }
+}
+
+/// The host of the directory address `directory` (checked to be `https://<host>/...` by the
+/// settings).
+fn directory_host(directory: &str) -> &str {
+    directory
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or(directory)
+}
+
+/// What `account.json` holds.
+#[derive(Deserialize, Serialize)]
+struct StoredAccount {
+    /// The directory the account belongs to: a different setting makes a new account.
+    directory: String,
+    /// The account's address and key. Never logged.
+    credentials: AccountCredentials,
+}
+
+/// The directory `account.json` belongs to, without reading its key.
+#[derive(Deserialize)]
+struct StoredDirectory {
+    directory: String,
+}
+
+/// The certificate cached in `dir`, if it can be served for `host` at `now`: it belongs to the
+/// account of `directory`, its key matches, it names `host` and it has not expired.
+fn load_cached(
+    dir: &Path,
+    host: &str,
+    directory: &str,
+    now: OffsetDateTime,
+) -> Option<Arc<CertifiedKey>> {
+    let account = std::fs::read(dir.join(ACCOUNT_FILE)).ok()?;
+    let stored: StoredDirectory = serde_json::from_slice(&account).ok()?;
+    if stored.directory != directory {
+        return None;
+    }
+    let key = tls::load_files(&dir.join(CERT_FILE), &dir.join(KEY_FILE)).ok()?;
+    let leaf = key.cert.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(leaf.as_ref()).ok()?;
+    let expiry = cert.validity().not_after.to_datetime();
+    (expiry > now && names(&cert, host)).then_some(key)
+}
+
+/// Whether the certificate `cert` is for `host`.
+fn names(cert: &x509_parser::certificate::X509Certificate<'_>, host: &str) -> bool {
+    use x509_parser::extensions::GeneralName;
+    let Ok(Some(san)) = cert.subject_alternative_name() else {
+        return false;
+    };
+    let ip = host.parse::<IpAddr>().ok();
+    san.value.general_names.iter().any(|name| match name {
+        GeneralName::DNSName(dns) => dns.eq_ignore_ascii_case(host),
+        GeneralName::IPAddress(bytes) => match (ip, bytes.len()) {
+            (Some(IpAddr::V4(v4)), 4) => v4.octets().as_slice() == *bytes,
+            (Some(IpAddr::V6(v6)), 16) => v6.octets().as_slice() == *bytes,
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Makes `dir` if needed; on Unix only its owner may open it. (On Windows it inherits the data
+/// folder's permissions, which the installer narrows.)
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `dir/name` through a temporary file renamed into place, so the file is
+/// whole or as it was; on Unix only its owner may read it.
+fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    private_dir(dir)?;
+    let temporary = dir.join(format!("{name}.tmp"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary, dir.join(name))
+}
+
+/// An error and its causes, as one line.
+fn reason(error: &(dyn StdError + 'static)) -> String {
+    let mut line = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !line.contains(&text) {
+            line.push_str(": ");
+            line.push_str(&text);
+        }
+        source = cause.source();
+    }
+    line
+}
+
+/// The ACME client of one server: its settings, and its account once known.
+struct Client {
+    settings: AcmeSettings,
+    host: String,
+    dir: PathBuf,
+    challenge: tls::ChallengeSlot,
+    extra_roots: Option<PathBuf>,
+    account: Option<Account>,
+    log: Log,
+}
+
+impl Attempt for Client {
+    async fn attempt(&mut self) -> Result<Arc<CertifiedKey>, String> {
+        let result = self.obtain().await;
+        self.challenge.clear();
+        result
+    }
+}
+
+impl Client {
+    /// The HTTP client for the authority: the system's TLS, HTTPS only, every request
+    /// time-limited, and the authorities in `extra_roots` trusted as well.
+    fn http(&self) -> Result<Box<dyn HttpClient>, String> {
+        let mut builder = reqwest::Client::builder()
+            .https_only(true)
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(REQUEST_TIMEOUT);
+        if let Some(path) = &self.extra_roots {
+            let pem = std::fs::read(path)
+                .map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
+            let roots = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|_| format!("{} is not a PEM certificate file", path.display()))?;
+            builder = builder.tls_certs_merge(roots);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("cannot set up HTTPS to the authority: {}", reason(&e)))?;
+        Ok(Box::new(Http(client)))
+    }
+
+    /// The account: the one in use, the one saved for this directory, or a new one (saved).
+    async fn account(&mut self) -> Result<Account, String> {
+        if let Some(account) = &self.account {
+            return Ok(account.clone());
+        }
+        let directory = &self.settings.directory;
+        let path = self.dir.join(ACCOUNT_FILE);
+        let saved = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StoredAccount>(&bytes).ok())
+            .filter(|stored| stored.directory == *directory);
+        let account = match saved {
+            Some(stored) => Account::builder_with_http(self.http()?)
+                .from_credentials(stored.credentials)
+                .await
+                .map_err(|e| format!("cannot use the saved ACME account: {}", reason(&e)))?,
+            None => {
+                let contact = self.settings.email.as_ref().map(|e| format!("mailto:{e}"));
+                let contacts: Vec<&str> = contact.iter().map(String::as_str).collect();
+                let (account, credentials) = Account::builder_with_http(self.http()?)
+                    .create(
+                        &NewAccount {
+                            contact: &contacts,
+                            terms_of_service_agreed: true,
+                            only_return_existing: false,
+                        },
+                        directory.clone(),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| format!("cannot make an ACME account: {}", reason(&e)))?;
+                let stored = StoredAccount {
+                    directory: directory.clone(),
+                    credentials,
+                };
+                let saved = serde_json::to_vec(&stored)
+                    .map_err(std::io::Error::other)
+                    .and_then(|json| write_private(&self.dir, ACCOUNT_FILE, &json));
+                if let Err(e) = saved {
+                    (self.log)(
+                        LogLevel::Problem,
+                        &format!("HTTPS: cannot save {}: {}", path.display(), e.kind()),
+                    );
+                }
+                account
+            }
+        };
+        self.account = Some(account.clone());
+        Ok(account)
+    }
+
+    /// Orders a certificate for the host, answers its TLS-ALPN-01 challenge, and finalises it
+    /// with a fresh ECDSA P-256 key; saves the certificate and key.
+    async fn obtain(&mut self) -> Result<Arc<CertifiedKey>, String> {
+        let account = self.account().await?;
+        let identifier = match self.host.parse::<IpAddr>() {
+            Ok(ip) => Identifier::Ip(ip),
+            Err(_) => Identifier::Dns(self.host.clone()),
+        };
+        let mut order = account
+            .new_order(&NewOrder::new(&[identifier]))
+            .await
+            .map_err(|e| format!("cannot place the order: {}", reason(&e)))?;
+        let mut authorizations = order.authorizations();
+        while let Some(authorization) = authorizations.next().await {
+            let mut authorization = authorization
+                .map_err(|e| format!("cannot read the authorization: {}", reason(&e)))?;
+            match authorization.status {
+                AuthorizationStatus::Pending => {}
+                AuthorizationStatus::Valid => continue,
+                other => return Err(format!("the authorization is {other:?}")),
+            }
+            let mut challenge = authorization
+                .challenge(ChallengeType::TlsAlpn01)
+                .ok_or("the authority offers no tls-alpn-01 challenge")?;
+            let digest = challenge.key_authorization().digest();
+            self.challenge
+                .set(challenge_certificate(&self.host, digest.as_ref())?);
+            challenge
+                .set_ready()
+                .await
+                .map_err(|e| format!("cannot start the challenge: {}", reason(&e)))?;
+        }
+        let status = order
+            .poll_ready(&POLL)
+            .await
+            .map_err(|e| format!("the challenge was not passed: {}", reason(&e)))?;
+        if status != OrderStatus::Ready {
+            return Err(format!("the order is {status:?} after the challenge"));
+        }
+        self.challenge.clear();
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .map_err(|e| format!("cannot make a key: {e}"))?;
+        let mut params = rcgen::CertificateParams::new(vec![self.host.clone()])
+            .map_err(|e| format!("cannot make the certificate request: {e}"))?;
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let csr = params
+            .serialize_request(&key)
+            .map_err(|e| format!("cannot make the certificate request: {e}"))?;
+        order
+            .finalize_csr(csr.der())
+            .await
+            .map_err(|e| format!("cannot finalise the order: {}", reason(&e)))?;
+        let chain = order
+            .poll_certificate(&POLL)
+            .await
+            .map_err(|e| format!("cannot fetch the certificate: {}", reason(&e)))?;
+        let key_pem = key.serialize_pem();
+        let cert_path = self.dir.join(CERT_FILE);
+        let key_path = self.dir.join(KEY_FILE);
+        let certified = tls::from_pem(chain.as_bytes(), key_pem.as_bytes(), &cert_path, &key_path)
+            .map_err(|e| format!("the authority's certificate cannot be used: {e}"))?;
+        let readable = certified
+            .end_entity_cert()
+            .ok()
+            .and_then(|der| x509_parser::parse_x509_certificate(der.as_ref()).ok())
+            .is_some();
+        if !readable {
+            return Err("the authority's certificate has no readable expiry date".to_owned());
+        }
+        // The key first: a cached certificate whose key does not match is not used.
+        let saved = write_private(&self.dir, KEY_FILE, key_pem.as_bytes())
+            .and_then(|()| write_private(&self.dir, CERT_FILE, chain.as_bytes()));
+        if let Err(e) = saved {
+            (self.log)(
+                LogLevel::Problem,
+                &format!(
+                    "HTTPS: cannot save the certificate in {}: {}",
+                    self.dir.display(),
+                    e.kind()
+                ),
+            );
+        }
+        Ok(certified)
+    }
+}
+
+/// The TLS-ALPN-01 certificate for `host` (RFC 8737): self-signed, naming only `host`, with the
+/// critical `acmeIdentifier` extension holding `digest`.
+fn challenge_certificate(host: &str, digest: &[u8]) -> Result<Arc<CertifiedKey>, String> {
+    let failed = |e: &dyn std::fmt::Display| format!("cannot make the challenge certificate: {e}");
+    let key =
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| failed(&e))?;
+    let mut params =
+        rcgen::CertificateParams::new(vec![host.to_owned()]).map_err(|e| failed(&e))?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params.custom_extensions = vec![rcgen::CustomExtension::new_acme_identifier(digest)];
+    let cert = params.self_signed(&key).map_err(|e| failed(&e))?;
+    let private = rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    // Not `CertifiedKey::from_der`: its check that the key matches parses the certificate with
+    // webpki, which refuses the critical acmeIdentifier extension. The key was made just above.
+    let signing = tls::provider()
+        .key_provider
+        .load_private_key(private)
+        .map_err(|e| failed(&e))?;
+    Ok(Arc::new(CertifiedKey::new(
+        vec![cert.der().clone()],
+        signing,
+    )))
+}
+
+/// instant-acme's requests sent with reqwest.
+struct Http(reqwest::Client);
+
+impl HttpClient for Http {
+    fn request(
+        &self,
+        request: axum::http::Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>> {
+        let client = self.0.clone();
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            let request = axum::http::Request::from_parts(parts, reqwest::Body::wrap(body));
+            let request = reqwest::Request::try_from(request)
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            let response = client
+                .execute(request)
+                .await
+                .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
+            Ok(BytesResponse::from(
+                axum::http::Response::<reqwest::Body>::from(response),
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    /// Midnight UTC at the start of year-month-date.
+    fn day(year: i32, month: u8, date: u8) -> OffsetDateTime {
+        time::Date::from_calendar_date(year, time::Month::try_from(month).unwrap(), date)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+    }
+
+    #[test]
+    fn renewal_starts_thirty_days_before_expiry() {
+        let expiry = day(2027, 3, 1);
+        assert_eq!(renew_at(expiry), day(2027, 1, 30));
+    }
+
+    #[test]
+    fn retries_double_from_five_minutes_up_to_six_hours() {
+        let mut wait = next_retry(None);
+        assert_eq!(wait, 5 * MINUTE);
+        let mut seen = vec![wait];
+        for _ in 0..20 {
+            wait = next_retry(Some(wait));
+            seen.push(wait);
+            assert!(wait <= RETRY_MAX, "{wait:?}");
+        }
+        assert_eq!(seen[1], 10 * MINUTE);
+        assert_eq!(seen[2], 20 * MINUTE);
+        assert_eq!(seen[3], 40 * MINUTE);
+        assert_eq!(seen[4], 80 * MINUTE);
+        assert_eq!(seen[5], 160 * MINUTE);
+        assert_eq!(seen[6], 320 * MINUTE);
+        assert_eq!(seen[7], RETRY_MAX);
+        assert_eq!(*seen.last().unwrap(), RETRY_MAX);
+        assert_eq!(next_retry(Some(Duration::MAX)), RETRY_MAX);
+    }
+
+    #[test]
+    fn durations_and_dates_read_plainly() {
+        assert_eq!(describe_duration(5 * MINUTE), "5 minutes");
+        assert_eq!(describe_duration(60 * MINUTE), "1 hour");
+        assert_eq!(describe_duration(160 * MINUTE), "2 hours 40 minutes");
+        assert_eq!(describe_duration(RETRY_MAX), "6 hours");
+        assert_eq!(describe_duration(MINUTE), "1 minute");
+        assert_eq!(describe_date(day(2027, 3, 1)), "2027-03-01 00:00 UTC");
+        assert_eq!(
+            directory_host(crate::config::LETS_ENCRYPT_DIRECTORY),
+            "acme-v02.api.letsencrypt.org"
+        );
+    }
+
+    /// The log lines written.
+    type Lines = Arc<Mutex<Vec<(LogLevel, String)>>>;
+
+    /// The log lines written, for checking.
+    fn collecting_log() -> (Log, Lines) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&lines);
+        let log: Log = Arc::new(move |level, line| {
+            sink.lock().unwrap().push((level, line.to_owned()));
+        });
+        (log, lines)
+    }
+
+    /// A certificate and key for `host` expiring `life` from now, saved in `dir` as if got from
+    /// the authority at `directory`.
+    fn cache(dir: &Path, host: &str, directory: &str, life: Duration) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec![host.to_owned()]).unwrap();
+        params.not_before = OffsetDateTime::now_utc() - time::Duration::days(1);
+        params.not_after = OffsetDateTime::now_utc() + life;
+        let cert = params.self_signed(&key).unwrap();
+        write_private(dir, CERT_FILE, cert.pem().as_bytes()).unwrap();
+        write_private(dir, KEY_FILE, key.serialize_pem().as_bytes()).unwrap();
+        let account = serde_json::json!({ "directory": directory });
+        write_private(dir, ACCOUNT_FILE, account.to_string().as_bytes()).unwrap();
+    }
+
+    /// An `https://` directory on a loopback port nothing listens on.
+    fn closed_directory() -> String {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("https://127.0.0.1:{port}/dir")
+    }
+
+    struct Started {
+        resolver: Arc<Resolver>,
+        status: Arc<RwLock<HttpsStatus>>,
+        lines: Lines,
+        task: JoinHandle<()>,
+    }
+
+    fn start(data: &Path, directory: &str) -> Started {
+        let resolver = Arc::new(Resolver::new());
+        let status = Arc::new(RwLock::new(HttpsStatus::new("acme")));
+        let (log, lines) = collecting_log();
+        let task = spawn_acme_with_log(
+            AcmeSettings {
+                email: None,
+                directory: directory.to_owned(),
+            },
+            "share.example.com".to_owned(),
+            data.to_owned(),
+            Arc::clone(&resolver),
+            Arc::clone(&status),
+            None,
+            log,
+        );
+        Started {
+            resolver,
+            status,
+            lines,
+            task,
+        }
+    }
+
+    // Forty days left: the cached certificate is served at once and nothing is ordered.
+    #[tokio::test]
+    async fn a_cached_certificate_far_from_expiry_is_used_without_an_order() {
+        let data = tempfile::tempdir().unwrap();
+        let directory = closed_directory();
+        cache(
+            &tls_dir(data.path()),
+            "share.example.com",
+            &directory,
+            40 * DAY,
+        );
+        let started = start(data.path(), &directory);
+        assert!(started.resolver.cert.get().is_some());
+        let expires = started.status.read().unwrap().expires.unwrap();
+        assert!(expires > OffsetDateTime::now_utc() + 39 * DAY);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(started.lines.lock().unwrap().is_empty());
+        assert_eq!(started.status.read().unwrap().last_attempt, None);
+        started.task.abort();
+    }
+
+    // Twenty days left: the cached certificate is served at once and renewed straight away.
+    #[tokio::test]
+    async fn a_cached_certificate_near_expiry_is_used_and_renewed_at_once() {
+        let data = tempfile::tempdir().unwrap();
+        let directory = closed_directory();
+        cache(
+            &tls_dir(data.path()),
+            "share.example.com",
+            &directory,
+            20 * DAY,
+        );
+        let started = start(data.path(), &directory);
+        assert!(started.resolver.cert.get().is_some());
+        let asked = format!(
+            "HTTPS: asking {} for a certificate for share.example.com",
+            directory_host(&directory)
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while started.status.read().unwrap().last_attempt.is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(started.lines.lock().unwrap()[0], (LogLevel::Info, asked));
+        // The old certificate is still served while the renewal goes on.
+        assert!(started.resolver.cert.get().is_some());
+        started.task.abort();
+    }
+
+    // A cache made for another authority, another host, or out of date is not served.
+    #[tokio::test]
+    async fn an_unsuitable_cache_is_not_served() {
+        let now = OffsetDateTime::now_utc();
+        for (host, directory, life) in [
+            ("share.example.com", "https://other.example/dir", 40 * DAY),
+            ("other.example.com", "https://acme.example/dir", 40 * DAY),
+            (
+                "share.example.com",
+                "https://acme.example/dir",
+                Duration::ZERO,
+            ),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let dir = tls_dir(data.path());
+            cache(&dir, host, directory, life);
+            assert!(
+                load_cached(
+                    &dir,
+                    "share.example.com",
+                    "https://acme.example/dir",
+                    now + MINUTE
+                )
+                .is_none(),
+                "{host} {directory} {life:?}"
+            );
+        }
+        let data = tempfile::tempdir().unwrap();
+        assert!(load_cached(&tls_dir(data.path()), "share.example.com", "x", now).is_none());
+    }
+
+    /// Fails `failures` times, then gives `certificate`, noting the time of each attempt.
+    struct Scripted {
+        failures: usize,
+        certificate: Arc<CertifiedKey>,
+        at: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl Attempt for Scripted {
+        async fn attempt(&mut self) -> Result<Arc<CertifiedKey>, String> {
+            self.at.lock().unwrap().push(tokio::time::Instant::now());
+            if self.failures == 0 {
+                return Ok(Arc::clone(&self.certificate));
+            }
+            self.failures -= 1;
+            Err("connection refused".to_owned())
+        }
+    }
+
+    // Each failure is logged once with the wait, shown in the status, and retried after 5, 10
+    // and 20 minutes; a success clears the error and logs the expiry.
+    #[tokio::test(start_paused = true)]
+    async fn failures_are_logged_shown_and_retried_with_backoff() {
+        let resolver = Arc::new(Resolver::new());
+        let status = Arc::new(RwLock::new(HttpsStatus::new("acme")));
+        let (log, lines) = collecting_log();
+        let at = Arc::new(Mutex::new(Vec::new()));
+        let certificate = tls::test_pki::self_signed("share.example.com");
+        let task = tokio::spawn(run(
+            Scripted {
+                failures: 3,
+                certificate,
+                at: Arc::clone(&at),
+            },
+            Arc::clone(&resolver),
+            Arc::clone(&status),
+            log,
+            "acme.example".to_owned(),
+            "share.example.com".to_owned(),
+        ));
+        let start = tokio::time::Instant::now();
+        // The first attempt fails and the error is shown; nothing is served meanwhile.
+        while status.read().unwrap().last_error.is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            status.read().unwrap().last_error.as_deref(),
+            Some("connection refused")
+        );
+        assert!(status.read().unwrap().last_attempt.is_some());
+        assert!(resolver.cert.get().is_none());
+        while resolver.cert.get().is_none() {
+            tokio::time::sleep(MINUTE).await;
+        }
+        let at: Vec<Duration> = at.lock().unwrap().iter().map(|t| *t - start).collect();
+        assert_eq!(at.len(), 4);
+        assert_eq!(at[1] - at[0], 5 * MINUTE);
+        assert_eq!(at[2] - at[1], 10 * MINUTE);
+        assert_eq!(at[3] - at[2], 20 * MINUTE);
+        let lines = lines.lock().unwrap().clone();
+        let asked = "HTTPS: asking acme.example for a certificate for share.example.com";
+        let failed = |wait| {
+            (
+                LogLevel::Problem,
+                format!(
+                    "HTTPS: certificate request failed: connection refused; trying again in {wait}"
+                ),
+            )
+        };
+        assert_eq!(
+            lines,
+            vec![
+                (LogLevel::Info, asked.to_owned()),
+                failed("5 minutes"),
+                (LogLevel::Info, asked.to_owned()),
+                failed("10 minutes"),
+                (LogLevel::Info, asked.to_owned()),
+                failed("20 minutes"),
+                (LogLevel::Info, asked.to_owned()),
+                (
+                    LogLevel::Info,
+                    "HTTPS: certificate for share.example.com valid until 4096-01-01 00:00 UTC"
+                        .to_owned()
+                ),
+            ]
+        );
+        let shown = status.read().unwrap().clone();
+        assert_eq!(shown.last_error, None);
+        assert_eq!(shown.expires, resolver.cert.expiry());
+        task.abort();
+    }
+
+    // The challenge certificate names only the host and carries the critical acmeIdentifier
+    // extension (id-pe-acmeIdentifier, 1.3.6.1.5.5.7.1.31) with the digest.
+    #[test]
+    fn the_challenge_certificate_follows_rfc_8737() {
+        let digest = [7u8; 32];
+        let key = challenge_certificate("share.example.com", &digest).unwrap();
+        let (_, cert) = x509_parser::parse_x509_certificate(key.cert[0].as_ref()).unwrap();
+        assert!(names(&cert, "share.example.com"));
+        let san = cert.subject_alternative_name().unwrap().unwrap();
+        assert_eq!(san.value.general_names.len(), 1);
+        let acme = cert
+            .extensions()
+            .iter()
+            .find(|e| e.oid.to_id_string() == "1.3.6.1.5.5.7.1.31")
+            .unwrap();
+        assert!(acme.critical);
+        // DER OCTET STRING of 32 bytes.
+        assert_eq!(&acme.value[..2], &[0x04, 32]);
+        assert_eq!(&acme.value[2..], &digest);
+    }
+
+    // Saved files replace the old ones whole and leave no temporary file behind.
+    #[test]
+    fn files_are_written_whole() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        write_private(&dir, KEY_FILE, b"one").unwrap();
+        write_private(&dir, KEY_FILE, b"two").unwrap();
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), b"two");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(KEY_FILE)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_dir_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        write_private(&dir, KEY_FILE, b"key").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&dir.join(KEY_FILE)), 0o600);
+    }
+}

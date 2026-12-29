@@ -583,6 +583,7 @@ pub fn config_at(data_dir: &Path, db: &TestDb) -> Config {
         graph_setup_client: server::config::SetupClientSetting::Unset,
         tls: server::config::TlsSetting::Off,
         redirect_addr: None,
+        acme_ca: None,
         // Write-back timings, short for tests (production values in config.rs).
         share_lock_retry_first: Duration::from_millis(200),
         share_lock_retry_max: Duration::from_secs(1),

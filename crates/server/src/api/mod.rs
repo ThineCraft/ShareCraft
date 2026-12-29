@@ -2324,6 +2324,7 @@ mod tests {
             graph_setup_client: crate::config::SetupClientSetting::Unset,
             tls: crate::config::TlsSetting::Off,
             redirect_addr: None,
+            acme_ca: None,
             share_lock_retry_first: Duration::from_millis(200),
             share_lock_retry_max: Duration::from_secs(1),
             share_temp_stale: Duration::from_secs(1),

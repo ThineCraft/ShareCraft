@@ -69,6 +69,10 @@ pub struct Config {
     /// Where plain HTTP is redirected to HTTPS from; `None` when `SHARECRAFT_TLS` is off or
     /// `SHARECRAFT_REDIRECT_ADDR` is.
     pub redirect_addr: Option<SocketAddr>,
+    /// A PEM file of authorities trusted, besides the system's, for the ACME directory's HTTPS:
+    /// `SHARECRAFT_ACME_CA`, for tests with a test authority only (refused with Let's Encrypt).
+    /// `None` unless `SHARECRAFT_TLS=acme`.
+    pub acme_ca: Option<PathBuf>,
     /// Where documents are stored: the library repositories, and the content store in
     /// `blobs`.
     pub data_dir: PathBuf,
@@ -253,6 +257,36 @@ struct TlsValues<'a> {
     key: Option<&'a str>,
     /// `SHARECRAFT_REDIRECT_ADDR`.
     redirect_addr: Option<&'a str>,
+    /// `SHARECRAFT_ACME_CA`.
+    acme_ca: Option<&'a str>,
+}
+
+/// The extra authority file from `SHARECRAFT_ACME_CA`'s value, for `setting`: `None` when unset
+/// or empty, or when the mode is not `acme` (then it is not read).
+///
+/// # Errors
+/// `AcmeCaWithLetsEncrypt` when it is set and the ACME directory is Let's Encrypt's: the
+/// variable is only for a test authority.
+fn acme_ca_from(setting: &TlsSetting, value: Option<&str>) -> Result<Option<PathBuf>, ConfigError> {
+    let TlsSetting::Acme(acme) = setting else {
+        return Ok(None);
+    };
+    let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let host = acme
+        .directory
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', ':']).next())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if acme.directory == LETS_ENCRYPT_DIRECTORY
+        || host == "letsencrypt.org"
+        || host.ends_with(".letsencrypt.org")
+    {
+        return Err(ConfigError::AcmeCaWithLetsEncrypt);
+    }
+    Ok(Some(PathBuf::from(value)))
 }
 
 /// The HTTPS setting from the values of `SHARECRAFT_TLS` (`off` when unset or empty, `acme` or
@@ -467,6 +501,12 @@ pub enum ConfigError {
     /// The ACME directory is not an `https://` address. The value is not repeated.
     #[error("SHARECRAFT_ACME_DIRECTORY is not an https:// address")]
     BadAcmeDirectory,
+    /// `SHARECRAFT_ACME_CA` is set while the ACME directory is Let's Encrypt's.
+    #[error(
+        "SHARECRAFT_ACME_CA is only for tests with a test ACME authority and is not accepted \
+         with Let's Encrypt. Unset it, or set SHARECRAFT_ACME_DIRECTORY to the test authority"
+    )]
+    AcmeCaWithLetsEncrypt,
 }
 
 /// Work editing together still needs before production mode may switch it on, in plain words.
@@ -576,6 +616,7 @@ impl Config {
         let tls_cert = read_var("SHARECRAFT_TLS_CERT")?;
         let tls_key = read_var("SHARECRAFT_TLS_KEY")?;
         let redirect_addr = read_var("SHARECRAFT_REDIRECT_ADDR")?;
+        let acme_ca = read_var("SHARECRAFT_ACME_CA")?;
         let mut config = Self::from_values_tls(
             DeploymentValues {
                 public_url: public_url.as_deref(),
@@ -590,6 +631,7 @@ impl Config {
                 cert: tls_cert.as_deref(),
                 key: tls_key.as_deref(),
                 redirect_addr: redirect_addr.as_deref(),
+                acme_ca: acme_ca.as_deref(),
             },
             addr.as_deref(),
             data.as_deref(),
@@ -646,6 +688,7 @@ impl Config {
         if own_tls {
             config.redirect_addr = redirect_addr_from(tls.redirect_addr)?;
         }
+        config.acme_ca = acme_ca_from(&setting, tls.acme_ca)?;
         config.tls = setting;
         Ok(config)
     }
@@ -723,6 +766,7 @@ impl Config {
             deployment: Deployment::Development,
             tls: TlsSetting::Off,
             redirect_addr: None,
+            acme_ca: None,
             data_dir: PathBuf::from(data_dir.unwrap_or(DEFAULT_DATA)),
             web_dir: PathBuf::from(web_dir.unwrap_or(DEFAULT_WEB)),
             checkpoint_idle: Duration::from_secs(2),
@@ -1316,6 +1360,50 @@ mod tests {
             assert_eq!(error, ConfigError::BadAcmeDirectory, "{bad}");
             assert!(!error.to_string().contains("example.com/dir"));
         }
+    }
+
+    // SHARECRAFT_ACME_CA trusts a test authority: refused with Let's Encrypt (production or
+    // staging), read only with acme mode.
+    #[test]
+    fn acme_ca_only_with_a_test_authority() {
+        let with = |directory: Option<&'static str>, ca: Option<&'static str>| {
+            https(
+                PUBLIC,
+                None,
+                TlsValues {
+                    directory,
+                    acme_ca: ca,
+                    ..mode("acme")
+                },
+            )
+            .map(|c| c.acme_ca)
+        };
+        for directory in [
+            None,
+            Some(LETS_ENCRYPT_DIRECTORY),
+            Some("https://acme-staging-v02.api.letsencrypt.org/directory"),
+            Some("https://ACME-V02.API.LETSENCRYPT.ORG:443/directory"),
+        ] {
+            assert_eq!(
+                with(directory, Some("/tmp/pebble.pem")),
+                Err(ConfigError::AcmeCaWithLetsEncrypt),
+                "{directory:?}"
+            );
+            assert_eq!(with(directory, None), Ok(None));
+            assert_eq!(with(directory, Some("  ")), Ok(None));
+        }
+        assert_eq!(
+            with(Some("https://localhost:14000/dir"), Some("/tmp/pebble.pem")),
+            Ok(Some(PathBuf::from("/tmp/pebble.pem")))
+        );
+        // Not read in another mode.
+        let files = TlsValues {
+            cert: Some("cert.pem"),
+            key: Some("key.pem"),
+            acme_ca: Some("/tmp/pebble.pem"),
+            ..mode("files")
+        };
+        assert_eq!(https(PUBLIC, None, files).unwrap().acme_ca, None);
     }
 
     #[test]

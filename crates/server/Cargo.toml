@@ -47,12 +47,18 @@ hmac = "0.13.0"
 hyper = { version = "1.12.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Let's Encrypt (SHARECRAFT_TLS=acme): the ACME protocol, with ring (ruling P1, P4). Its own HTTP
+# client (hyper-rustls) is left out: requests go through reqwest and the system's TLS.
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
 protocol = { path = "../protocol" }
 records = { path = "../records" }
 # HTTPS to GitHub through the operating system: Schannel on Windows, Security.framework on
 # macOS, and the system OpenSSL library on Linux.
 reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
 revisions = { path = "../revisions" }
+# The TLS-ALPN-01 challenge certificate and the certificate request of SHARECRAFT_TLS=acme;
+# also test certificates.
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 rpassword = "7.5.4"
 # Checking the RS256 signature of Microsoft's ID tokens (verification only; no ring, no rustls).
 # RUSTSEC-2023-0071 does not apply: see the note in BUILDING.html, section 31 (#rsa-note).
@@ -85,8 +91,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 
 [dev-dependencies]
 flate2 = "1.1.11"
-# Test certificates for ShareCraft's own HTTPS.
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
 collab-live = { path = "../collab-live", features = ["stand-in"] }
 gix = { version = "0.90.0", default-features = false, features = ["sha1"] }
 records = { path = "../records", features = ["test-support"] }

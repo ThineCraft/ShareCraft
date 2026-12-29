@@ -66,7 +66,7 @@ pub enum TlsError {
 }
 
 /// The crypto provider of all of ShareCraft's TLS: ring (ruling P4).
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -230,14 +230,28 @@ pub fn server_config(resolver: Arc<Resolver>) -> Result<Arc<ServerConfig>, TlsEr
 pub fn load_files(cert: &Path, key: &Path) -> Result<Arc<CertifiedKey>, TlsError> {
     let cert_pem = read(cert)?;
     let key_pem = read(key)?;
-    let chain = CertificateDer::pem_slice_iter(&cert_pem)
+    from_pem(&cert_pem, &key_pem, cert, key)
+}
+
+/// The certificate chain in `cert_pem` and the private key in `key_pem`, checked to belong
+/// together; errors name `cert` and `key` as the files they come from, never their contents.
+///
+/// # Errors
+/// As [`load_files`], except for reading.
+pub fn from_pem(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    cert: &Path,
+    key: &Path,
+) -> Result<Arc<CertifiedKey>, TlsError> {
+    let chain = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| TlsError::BadCertificate(cert.to_owned()))?;
     if chain.is_empty() {
         return Err(TlsError::NoCertificate(cert.to_owned()));
     }
     // The PEM parser's errors can quote a line of the file: only the file is named.
-    let private = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| match e {
+    let private = PrivateKeyDer::from_pem_slice(key_pem).map_err(|e| match e {
         rustls_pki_types::pem::Error::NoItemsFound => TlsError::NoKey(key.to_owned()),
         _ => TlsError::BadKey(key.to_owned()),
     })?;

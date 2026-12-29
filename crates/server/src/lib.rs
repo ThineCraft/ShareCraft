@@ -8,6 +8,7 @@
 //! sends every committed change to everyone in the room. Accounts and sessions live in
 //! PostgreSQL (see the `records` crate).
 
+pub mod acme;
 mod api;
 mod auth;
 mod blobs;
@@ -223,6 +224,11 @@ struct Shared {
     /// What the free-disk check is told the data folder's disk has, instead of asking it. For
     /// tests.
     free_bytes_for_tests: std::sync::Mutex<Option<u64>>,
+    /// The progress of getting a certificate with `SHARECRAFT_TLS=acme`, which the ACME task
+    /// writes.
+    acme_status: Arc<std::sync::RwLock<acme::HttpsStatus>>,
+    /// The certificate served with ShareCraft's own HTTPS, once the listener is up.
+    https_cert: std::sync::OnceLock<tls::CertSlot>,
 }
 
 impl AppState {
@@ -256,6 +262,9 @@ impl AppState {
             secret_store = secret_store.with_provider(provider);
         }
         let library_events = library_events::LibraryEvents::default();
+        let acme_status = Arc::new(std::sync::RwLock::new(acme::HttpsStatus::new(https_mode(
+            &config.tls,
+        ))));
         Ok(Self {
             shared: Arc::new(Shared {
                 config,
@@ -296,8 +305,24 @@ impl AppState {
                 live_aligns: tokio::sync::Mutex::new(()),
                 library_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
                 free_bytes_for_tests: std::sync::Mutex::new(None),
+                acme_status,
+                https_cert: std::sync::OnceLock::new(),
             }),
         })
+    }
+
+    /// What the Admin centre shows about ShareCraft's own HTTPS: the mode, and with a certificate
+    /// served its expiry; with `SHARECRAFT_TLS=acme` also the last attempt to get one and why it
+    /// failed.
+    #[must_use]
+    pub fn https_status(&self) -> acme::HttpsStatus {
+        let acme = self
+            .shared
+            .acme_status
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        https_status_of(&self.shared.config.tls, &acme, self.shared.https_cert.get())
     }
 
     /// The sync worker of connected libraries: [`source_sync::Sources::wake`] asks it to sync a
@@ -1057,11 +1082,14 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
 /// With `SHARECRAFT_TLS=files` the listener speaks only TLS with the configured certificate
 /// (see [`tls::TlsListener`]), and when a redirect address is set a plain-HTTP listener there
 /// redirects to the public address (see [`redirect::serve_redirect`]); if that address cannot be
-/// bound, that is printed and serving carries on without it.
+/// bound, that is printed and serving carries on without it. With `SHARECRAFT_TLS=acme` the
+/// listener starts with the cached certificate, or none, and the certificate is got and renewed
+/// from the ACME authority meanwhile (see [`acme::spawn_acme`]); without one, only the
+/// authority's challenge is answered.
 ///
 /// # Errors
-/// Returns an error if the HTTPS settings cannot be used (`SHARECRAFT_TLS=acme`, not supported by
-/// this build yet; a certificate or key file that cannot be read or used, named in the message;
+/// Returns an error if the HTTPS settings cannot be used (a certificate or key file that cannot
+/// be read or used, named in the message;
 /// HTTPS without production mode's own-HTTPS front, or that front without HTTPS), if, in
 /// development mode, the listener is not on a loopback address, or if accepting connections
 /// fails.
@@ -1072,10 +1100,55 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
 
 /// ShareCraft's own HTTPS, ready to wrap the listener.
 struct OwnHttps {
-    /// The TLS settings, with the certificate loaded.
+    /// The TLS settings, choosing certificates with `resolver`.
     tls: Arc<rustls::ServerConfig>,
+    /// The certificate served, and the ACME challenge certificate while an order is open. With
+    /// files it holds their certificate; with ACME it starts empty.
+    resolver: Arc<tls::Resolver>,
     /// Where the plain-HTTP redirect listens, and the public address it sends people to.
     redirect: Option<(SocketAddr, deployment::PublicUrl)>,
+    /// With `SHARECRAFT_TLS=acme`: the authority, and the host to get a certificate for.
+    acme: Option<(config::AcmeSettings, String)>,
+}
+
+/// `SHARECRAFT_TLS`'s mode as the Admin centre names it.
+fn https_mode(tls: &TlsSetting) -> &'static str {
+    match tls {
+        TlsSetting::Off => "off",
+        TlsSetting::Acme(_) => "acme",
+        TlsSetting::Files { .. } => "files",
+    }
+}
+
+/// The HTTPS status for `tls`: the mode only when off; the mode and the served certificate's
+/// expiry for files; and for ACME also `acme`'s last attempt and error.
+fn https_status_of(
+    tls: &TlsSetting,
+    acme: &acme::HttpsStatus,
+    cert: Option<&tls::CertSlot>,
+) -> acme::HttpsStatus {
+    let mode = https_mode(tls);
+    let mut status = match tls {
+        TlsSetting::Off => return acme::HttpsStatus::new(mode),
+        TlsSetting::Files { .. } => acme::HttpsStatus::new(mode),
+        TlsSetting::Acme(_) => acme.clone(),
+    };
+    status.mode = mode;
+    status.expires = cert.and_then(tls::CertSlot::expiry);
+    status
+}
+
+/// The DNS name (or IP address) of the public host `host`, without its `:port`.
+fn certificate_host(host: &str) -> String {
+    if let Some(rest) = host.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_owned();
+    }
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            name.to_owned()
+        }
+        _ => host.to_owned(),
+    }
 }
 
 /// The HTTPS `config` asks for: `None` without `SHARECRAFT_TLS`. Never lets a listener serve
@@ -1086,7 +1159,8 @@ fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
         .deployment
         .production()
         .filter(|p| p.front == Front::OwnTls);
-    let (cert, key) = match (&config.tls, front) {
+    let resolver = Arc::new(tls::Resolver::new());
+    let (production, acme) = match (&config.tls, front) {
         (TlsSetting::Off, None) => return Ok(None),
         (TlsSetting::Off, Some(_)) => {
             return Err(invalid(
@@ -1099,21 +1173,30 @@ fn own_https(config: &Config) -> std::io::Result<Option<OwnHttps>> {
                     .to_owned(),
             ));
         }
-        (TlsSetting::Acme(_), Some(_)) => {
-            return Err(invalid(
-                "SHARECRAFT_TLS=acme is not supported by this build yet".to_owned(),
-            ));
+        // The listener starts with no certificate: until the first one arrives it answers only
+        // the authority's challenge, and never plain HTTP.
+        (TlsSetting::Acme(settings), Some(production)) => (
+            production,
+            Some((settings.clone(), certificate_host(production.public.host()))),
+        ),
+        (TlsSetting::Files { cert, key }, Some(production)) => {
+            resolver.cert.set(
+                tls::load_files(cert, key)
+                    .map_err(|e| invalid(format!("cannot use the HTTPS certificate: {e}")))?,
+            );
+            (production, None)
         }
-        (TlsSetting::Files { cert, key }, Some(_)) => (cert, key),
     };
-    let resolver = tls::Resolver::new();
-    resolver.cert.set(
-        tls::load_files(cert, key)
-            .map_err(|e| invalid(format!("cannot use the HTTPS certificate: {e}")))?,
-    );
-    let tls = tls::server_config(Arc::new(resolver)).map_err(|e| invalid(e.to_string()))?;
-    let redirect = front.and_then(|p| config.redirect_addr.map(|addr| (addr, p.public.clone())));
-    Ok(Some(OwnHttps { tls, redirect }))
+    let tls = tls::server_config(Arc::clone(&resolver)).map_err(|e| invalid(e.to_string()))?;
+    let redirect = config
+        .redirect_addr
+        .map(|addr| (addr, production.public.clone()));
+    Ok(Some(OwnHttps {
+        tls,
+        resolver,
+        redirect,
+        acme,
+    }))
 }
 
 /// Binds the redirect listener at `addr` and serves it until the returned guard is dropped; if
@@ -1176,6 +1259,20 @@ async fn serve_with(
     let _holder = sharepoint_hold::start_holder(state.clone());
     // Watched SharePoint libraries are peeked at every few seconds.
     let _fast_checks = fast_check::spawn_fast_checks(state.clone());
+    // With ACME the certificate is got (or read from the cache) and renewed meanwhile.
+    let _acme = https.as_ref().and_then(|https| {
+        // Set once: a second serve of the same state shows the first listener's certificate.
+        let _ = state.shared.https_cert.set(https.resolver.cert.clone());
+        let (settings, host) = https.acme.clone()?;
+        Some(lists::worker::AbortOnDrop::new(acme::spawn_acme(
+            settings,
+            host,
+            state.config().data_dir.clone(),
+            Arc::clone(&https.resolver),
+            Arc::clone(&state.shared.acme_status),
+            state.config().acme_ca.clone(),
+        )))
+    });
     let app = router(state);
     let Some(https) = https else {
         return axum::serve(
@@ -1306,25 +1403,107 @@ mod tests {
         assert_eq!(public.origin(), "https://share.example.com");
     }
 
-    // Let's Encrypt comes with task 6 of the installers plan; until then it is refused before
-    // anything listens, and never served over plain HTTP. No database is needed: the refusal is
-    // first.
+    // Let's Encrypt is no longer refused: the listener starts with no certificate, for the host
+    // of the public address, and with the redirect. Before a certificate arrives it refuses
+    // ordinary handshakes and never answers plain HTTP. No authority is asked here.
     #[tokio::test]
-    async fn acme_setting_is_refused_until_this_build_supports_it() {
-        let config = own_https_config(
-            TlsSetting::Acme(config::AcmeSettings {
-                email: None,
-                directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
-            }),
-            "https://share.example.com",
+    async fn acme_setting_starts_tls_with_no_certificate_and_never_plain_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let settings = config::AcmeSettings {
+            email: None,
+            directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+        };
+        let mut config = own_https_config(
+            TlsSetting::Acme(settings.clone()),
+            "https://share.example.com:8443",
         );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let err = serve(config, listener).await.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        config.redirect_addr = Some("0.0.0.0:80".parse().unwrap());
+        let https = own_https(&config).unwrap().unwrap();
+        assert_eq!(https.acme, Some((settings, "share.example.com".to_owned())));
+        assert!(https.resolver.cert.get().is_none());
         assert_eq!(
-            err.to_string(),
-            "SHARECRAFT_TLS=acme is not supported by this build yet"
+            https.redirect.as_ref().map(|(_, public)| public.origin()),
+            Some("https://share.example.com:8443")
         );
+
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let listener = tls::TlsListener::new(tcp, https.tls);
+        let serving = tokio::spawn(http_server::serve_bounded(listener, Router::new()));
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let refused = tls::test_pki::client(None, &[tls::HTTP_1_1])
+            .connect(
+                rustls_pki_types::ServerName::try_from("share.example.com").unwrap(),
+                tcp,
+            )
+            .await;
+        assert!(refused.is_err());
+        let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(b"GET / HTTP/1.1\r\nHost: share.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        let mut seen = Vec::new();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            plain.read_to_end(&mut seen),
+        )
+        .await;
+        assert!(!seen.starts_with(b"HTTP/"));
+        serving.abort();
+    }
+
+    #[test]
+    fn the_certificate_host_has_no_port() {
+        assert_eq!(certificate_host("share.example.com"), "share.example.com");
+        assert_eq!(
+            certificate_host("share.example.com:8443"),
+            "share.example.com"
+        );
+        assert_eq!(certificate_host("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(certificate_host("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(certificate_host("192.0.2.1:8443"), "192.0.2.1");
+    }
+
+    // Off shows the mode only; files the mode and expiry; ACME also its attempts and error.
+    #[test]
+    fn https_status_per_mode() {
+        let pki = tls::test_pki::make("localhost");
+        let slot = tls::CertSlot::new();
+        slot.set(tls::load_files(&pki.cert, &pki.key).unwrap());
+        let now = time::OffsetDateTime::now_utc();
+        let acme = acme::HttpsStatus {
+            mode: "acme",
+            expires: None,
+            last_error: Some("connection refused".to_owned()),
+            last_attempt: Some(now),
+        };
+        let off = https_status_of(&TlsSetting::Off, &acme, Some(&slot));
+        assert_eq!(off, acme::HttpsStatus::new("off"));
+        let files = TlsSetting::Files {
+            cert: pki.cert.clone(),
+            key: pki.key.clone(),
+        };
+        let shown = https_status_of(&files, &acme, Some(&slot));
+        assert_eq!(shown.mode, "files");
+        assert_eq!(shown.expires, slot.expiry());
+        assert!(shown.expires.is_some());
+        assert_eq!((shown.last_error, shown.last_attempt), (None, None));
+        let acme_setting = TlsSetting::Acme(config::AcmeSettings {
+            email: None,
+            directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+        });
+        let shown = https_status_of(&acme_setting, &acme, None);
+        assert_eq!(
+            shown,
+            acme::HttpsStatus {
+                mode: "acme",
+                ..acme.clone()
+            }
+        );
+        let shown = https_status_of(&acme_setting, &acme, Some(&slot));
+        assert_eq!(shown.expires, slot.expiry());
+        assert_eq!(shown.last_error.as_deref(), Some("connection refused"));
     }
 
     // The own-HTTPS front without TLS would answer in clear while marking every request as
