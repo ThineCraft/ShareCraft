@@ -62,7 +62,17 @@ jobs:
       # PostgreSQL's programs on ubuntu-latest, for the tests of setup --database own, which make
       # and start private clusters of their own in temporary folders.
       TEST_PG_BIN: /usr/lib/postgresql/16/bin
+      # The runner's disk filled up once HTTPS, ACME and the service were added: build the
+      # tests without debug information and without incremental files, which are most of it.
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
     steps:
+      # Preinstalled toolchains this job never uses take about 20 GB of the runner's disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: actions/checkout@v5
       # Started by hand rather than as a service container, so it can allow more connections:
       # the tests run in parallel processes and each opens its own pool.
@@ -159,6 +169,9 @@ jobs:
       # runner; a test that passes on retry is reported as flaky, not as a failure.
       - name: Tests (shard ${{ matrix.shard }} of 4)
         run: cargo nextest run --workspace --no-fail-fast --retries 2 --partition hash:${{ matrix.shard }}/4
+      - name: Disk space left
+        if: always()
+        run: df -h /
       - name: Documentation tests
         if: matrix.shard == 1
         run: cargo test --workspace --doc
