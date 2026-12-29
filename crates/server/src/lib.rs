@@ -709,7 +709,8 @@ async fn connect_device_page(State(state): State<AppState>) -> Response {
 /// In production mode it answers itself, before any route, for a request that did not come
 /// from a trusted proxy (`403`, except `GET /healthz` from loopback) and for one the proxy
 /// received over plain HTTP: a page `GET` or `HEAD` is redirected (`308`) to the public
-/// address, anything else is `403 https_required`.
+/// address, anything else is `403 https_required`. With ShareCraft's own HTTPS there is no
+/// proxy: every connection is accepted and counts as HTTPS, from the connecting address.
 async fn source(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
     let deployment = state.deployment();
     let peer = request
@@ -883,9 +884,11 @@ fn add_headers(headers: &mut HeaderMap, hsts_seconds: Option<u64>) {
 /// address it listens on and its mode, then accepts connections.
 ///
 /// # Errors
-/// Returns an error if, in development mode, the listener is not on a loopback address, if
+/// Returns an error if `SHARECRAFT_TLS` is on (not supported yet), if, in development mode, the
+/// listener is not on a loopback address, if
 /// [`prepare`] fails, or if accepting connections fails.
 pub async fn serve(config: Config, listener: TcpListener) -> std::io::Result<()> {
+    refuse_own_tls(&config.tls)?;
     let addr = listener.local_addr()?;
     require_loopback(&config.deployment, addr)?;
     let https_by = match config.tls {
@@ -1045,9 +1048,10 @@ pub async fn prepare(config: Config) -> std::io::Result<AppState> {
 /// meanwhile; they stop when serving does.
 ///
 /// # Errors
-/// Returns an error if, in development mode, the listener is not on a loopback address, or if
-/// accepting connections fails.
+/// Returns an error if `SHARECRAFT_TLS` is on (not supported yet), if, in development mode, the
+/// listener is not on a loopback address, or if accepting connections fails.
 pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Result<()> {
+    refuse_own_tls(&state.config().tls)?;
     require_loopback(state.deployment(), listener.local_addr()?)?;
     let _sweeper = links::start_sweeper(state.clone());
     let _live_sweeper = live_room::start_sweeper(state.clone());
@@ -1066,6 +1070,19 @@ pub async fn serve_state(state: AppState, listener: TcpListener) -> std::io::Res
         router(state).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await
+}
+
+/// There is no TLS listener yet, so HTTPS settings are refused: a plain listener would serve in
+/// clear while marking every request as HTTPS. Task 5 of the installers plan removes this when
+/// it adds the TLS listener.
+fn refuse_own_tls(tls: &TlsSetting) -> std::io::Result<()> {
+    if *tls == TlsSetting::Off {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "SHARECRAFT_TLS is not supported by this build yet",
+    ))
 }
 
 /// In development mode the server only ever listens on a loopback address. In production mode
@@ -1090,6 +1107,34 @@ fn require_loopback(deployment: &Deployment, addr: SocketAddr) -> std::io::Resul
 )]
 mod tests {
     use super::*;
+
+    // There is no TLS listener yet: with HTTPS on, serving the plain listener would answer in
+    // clear while marking every request as HTTPS. No database is needed: the refusal is first.
+    #[tokio::test]
+    async fn serve_refuses_https_settings_until_there_is_a_tls_listener() {
+        for tls in [
+            TlsSetting::Acme(config::AcmeSettings {
+                email: None,
+                directory: config::LETS_ENCRYPT_DIRECTORY.to_owned(),
+            }),
+            TlsSetting::Files {
+                cert: "cert.pem".into(),
+                key: "key.pem".into(),
+            },
+        ] {
+            let mut config =
+                Config::from_values(None, None, None, Some("postgres://local"), None, None)
+                    .unwrap();
+            config.tls = tls;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let err = serve(config, listener).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                "SHARECRAFT_TLS is not supported by this build yet"
+            );
+        }
+    }
 
     // `serve` applies this to the listener's address. A real non-loopback listener is not
     // bound in tests: on Windows that raises a firewall prompt.

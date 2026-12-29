@@ -373,8 +373,7 @@ pub enum ConfigError {
     BadMaxFileBytes(String),
     /// The public address is not an `https://` address.
     #[error(
-        "SHARECRAFT_PUBLIC_URL {0:?} does not start with https://; production mode is HTTPS only, \
-         with HTTPS handled by the reverse proxy or tunnel"
+        "SHARECRAFT_PUBLIC_URL {0:?} does not start with https://; production mode is HTTPS only"
     )]
     PublicUrlNotHttps(String),
     /// The public address is not a plain `https://host[:port]`.
