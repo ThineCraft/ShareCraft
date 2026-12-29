@@ -40,7 +40,10 @@ pub const SETUP_USAGE: &str = "usage: sharecraft-server setup [--settings <file>
      [--https off|acme|files] [--acme-email <email>] [--tls-cert <file>] [--tls-key <file>] \
      [--proxies <list>] [--listen <address>] [--live-editors <list>] [--data <folder>] \
      [--admin-email <email>] [--admin-name <name>] [--no-admin]\n\
-     Passwords come on standard input, one per line, or are asked for at a terminal.";
+     Passwords come on standard input, one per line, or are asked for at a terminal.\n\
+     With --database own on Windows, --pg-bin defaults to pgsql\\bin beside this program's \
+     folder, and --pg-data to the db folder of the system's settings folder \
+     (C:\\ProgramData\\ShareCraft\\db), whatever --settings names; elsewhere both are required.";
 
 /// The database port when `--db-port` is not given.
 const DEFAULT_DB_PORT: u16 = 5432;
@@ -629,7 +632,8 @@ fn default_pg_bin() -> Result<PathBuf, String> {
     Err(format!("--pg-bin is required\n{SETUP_USAGE}"))
 }
 
-/// `C:\ProgramData\ShareCraft\db`, next to the settings file of an install.
+/// `C:\ProgramData\ShareCraft\db`, next to the system's settings file, whatever `--settings`
+/// names (as the usage text says).
 fn default_pg_data() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -789,8 +793,16 @@ impl Drop for OwnRun {
     fn drop(&mut self) {
         // Stopped first: a running server holds its files.
         drop(self.running.take());
-        if let Some((data, existed)) = self.made.take() {
-            let _ = remove_cluster(&data, existed);
+        if let Some((data, existed)) = self.made.take()
+            && let Err(e) = remove_cluster(&data, existed)
+        {
+            // A drop cannot return an error: whoever ran setup learns of what is left this way.
+            eprintln!(
+                "sharecraft-server: the database setup began in {} could not be removed ({}); \
+                 delete that folder before running setup again",
+                data.display(),
+                e.kind()
+            );
         }
     }
 }
@@ -818,6 +830,13 @@ fn remove_cluster(data: &Path, existed: bool) -> std::io::Result<()> {
 async fn ready_own(own: &Own) -> Result<OwnRun, String> {
     let cluster = &own.cluster;
     let Some(role_password) = &own.new_role_password else {
+        if cluster.bin.as_os_str().is_empty() {
+            return Err(format!(
+                "the settings file names ShareCraft's own database in {} but not its PostgreSQL \
+                 programs: set {PG_BIN} in the settings file to PostgreSQL's bin folder",
+                cluster.data.display()
+            ));
+        }
         if !cluster.is_made() {
             return Err(format!(
                 "the settings file names ShareCraft's own database in {}, but there is none \
@@ -1395,6 +1414,18 @@ mod tests {
         let error = run_setup(mixed, &mut &b""[..], false).await.unwrap_err();
         assert!(error.contains("--database own"), "{error}");
         assert!(!folder.path().join("db").exists());
+    }
+
+    #[tokio::test]
+    async fn rerun_without_pg_bin_names_the_setting() {
+        let values = vec![(PG_DATA.to_owned(), "J:/nowhere/db".to_owned())];
+        let own =
+            own_from_settings(&values, "postgres://sharecraft@127.0.0.1:55432/sharecraft").unwrap();
+        let Err(error) = ready_own(&own).await else {
+            panic!("a cluster without its programs was readied");
+        };
+        assert!(error.contains(PG_BIN), "{error}");
+        assert!(!error.contains("--pg-bin"), "{error}");
     }
 
     #[test]

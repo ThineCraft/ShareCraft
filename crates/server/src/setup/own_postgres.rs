@@ -61,8 +61,11 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(cluster) = self.cluster.take() {
-            let _ = cluster.stop();
+        if let Some(cluster) = self.cluster.take()
+            && let Err(e) = cluster.stop()
+        {
+            // A drop cannot return an error: whoever ran this learns of the running server here.
+            eprintln!("sharecraft-server: {e}");
         }
     }
 }
@@ -177,9 +180,13 @@ impl OwnPostgres {
                 cluster: Some(self.clone()),
             })
         } else {
-            let _ = self.stop();
+            // It may have come up late: stopped again, and said so if that fails too.
+            let stopped = match self.stop() {
+                Ok(_) => String::new(),
+                Err(e) => format!("; and it may still be running: {e}"),
+            };
             Err(format!(
-                "the database in {} did not start; its log is {}",
+                "the database in {} did not start; its log is {}{stopped}",
                 self.data.display(),
                 self.data.join("postgresql.log").display()
             ))
@@ -231,7 +238,8 @@ impl OwnPostgres {
             .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if !program.is_file() {
             return Err(format!(
-                "{} is missing: --pg-bin must name the bin folder of PostgreSQL",
+                "{} is missing: --pg-bin (or, after the first setup, SHARECRAFT_PG_BIN in the \
+                 settings file) must name the bin folder of PostgreSQL",
                 program.display()
             ));
         }
@@ -451,7 +459,9 @@ fn short_path(path: &Path) -> Option<PathBuf> {
 fn windows_short(wide: &[u16], buffer: &mut [u16]) -> Option<usize> {
     use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
-    debug_assert_eq!(wide.last(), Some(&0), "the path must end with a NUL");
+    if wide.last() != Some(&0) {
+        return None;
+    }
     let capacity = u32::try_from(buffer.len()).ok()?;
     // SAFETY: `wide` is NUL-ended and outlives the call; `buffer` is writable for `capacity`
     // UTF-16 units, the size passed.
