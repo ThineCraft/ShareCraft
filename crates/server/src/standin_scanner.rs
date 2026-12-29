@@ -5,8 +5,9 @@
 //! It listens on 127.0.0.1 only.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 // The server's tests include the same file, and use more of it than the program does.
 #[path = "../../../xtask/src/fake_icap.rs"]
@@ -23,6 +24,9 @@ pub const SCANNER_PORTS: RangeInclusive<u16> = 1344..=1354;
 
 /// The port `scanner` listens on without `--port`: ICAP's own.
 const DEFAULT_PORT: u16 = 1344;
+
+/// How long a port is waited on to answer before it is taken to have no listener.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// The address of the scanner listening on `port`: `icap://127.0.0.1:<port>/scan`.
 #[must_use]
@@ -43,14 +47,19 @@ pub fn start_scanner(port: u16) -> io::Result<FakeIcap> {
     FakeIcap::start(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), behaviour)
 }
 
-/// The first of [`SCANNER_PORTS`] that can be listened on now, at 127.0.0.1 and at 0.0.0.0:
-/// Windows lets 127.0.0.1 be bound while another program holds the port on every address.
+/// The first of [`SCANNER_PORTS`] that is free now.
 #[must_use]
 pub fn first_free_scanner_port() -> Option<u16> {
-    let free = |ip: Ipv4Addr, port: u16| TcpListener::bind((ip, port)).is_ok();
-    SCANNER_PORTS
-        .into_iter()
-        .find(|&port| free(Ipv4Addr::LOCALHOST, port) && free(Ipv4Addr::UNSPECIFIED, port))
+    SCANNER_PORTS.into_iter().find(|&port| is_free(port))
+}
+
+/// Whether nothing answers on `port` at 127.0.0.1 and it can be bound there. The connection
+/// finds a listener on every address (0.0.0.0) too, which Windows lets 127.0.0.1 be bound
+/// beside. Nothing is listened on at any other address: that would raise a firewall prompt.
+fn is_free(port: u16) -> bool {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&address, PROBE_TIMEOUT).is_err()
+        && TcpListener::bind(address).is_ok()
 }
 
 /// The port the options of `scanner` name: `[--port <port>]`, else 1344.
@@ -141,12 +150,17 @@ mod tests {
         assert_ne!(first_free_scanner_port(), Some(first));
     }
 
+    // Listening on every address raises a firewall prompt on a desktop: only CI does.
     #[test]
     fn a_port_held_on_every_address_is_not_free() {
-        let first = first_free_scanner_port().unwrap();
+        if std::env::var_os("CI").is_none() {
+            eprintln!("skipped: listens on 0.0.0.0, so runs only when CI is set");
+            return;
+        }
+        // A port of its own, not one the test above may be holding.
+        let held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
         // Windows lets 127.0.0.1 be bound all the same.
-        let _held = TcpListener::bind((Ipv4Addr::UNSPECIFIED, first)).unwrap();
-        assert_ne!(first_free_scanner_port(), Some(first));
+        assert!(!is_free(held.local_addr().unwrap().port()));
     }
 
     #[test]
