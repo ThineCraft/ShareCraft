@@ -110,7 +110,8 @@ async fn command_line(args: Vec<String>) -> ExitCode {
             }
         },
         Some((other, _)) => {
-            eprintln!("sharecraft-server: unknown command {other:?}");
+            let shown = cli::shown_argument(other);
+            eprintln!("sharecraft-server: unknown command{shown}");
             eprintln!(
                 "usage: sharecraft-server [--settings <file>] [add-user … | rebuild | setup … \
                  | service]"

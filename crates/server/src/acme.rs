@@ -362,10 +362,11 @@ pub fn certificate_host(host: &str) -> String {
 }
 
 /// What to warn about at start for the public host `host` (`PublicUrl::host`, with any
-/// `:port`) and the directory `directory`: a port other than 443, which the challenge is not
-/// checked on, and an IP address with Let's Encrypt.
+/// `:port`), the directory `directory` and the port `listening` the server listens on: a port
+/// other than 443 in the address or listened on, which the challenge is not checked on, and an IP
+/// address with Let's Encrypt.
 #[must_use]
-pub fn start_warnings(host: &str, directory: &str) -> Vec<String> {
+pub fn start_warnings(host: &str, directory: &str, listening: u16) -> Vec<String> {
     let mut warnings = Vec::new();
     let name = certificate_host(host);
     let port = match host.strip_prefix('[') {
@@ -379,6 +380,12 @@ pub fn start_warnings(host: &str, directory: &str) -> Vec<String> {
         warnings.push(format!(
             "HTTPS: Let's Encrypt checks port 443; SHARECRAFT_PUBLIC_URL uses port {port}, so \
              port 443 must also reach this server"
+        ));
+    }
+    if listening != 443 {
+        warnings.push(format!(
+            "HTTPS: Let's Encrypt checks port 443; this server listens on port {listening}, so \
+             port 443 must be forwarded to it"
         ));
     }
     if name.parse::<IpAddr>().is_ok() && crate::config::is_lets_encrypt(directory) {
@@ -1286,22 +1293,30 @@ mod tests {
     #[test]
     fn start_warnings_for_another_port_and_an_ip_address() {
         let le = crate::config::LETS_ENCRYPT_DIRECTORY;
-        assert!(start_warnings("share.example.com", le).is_empty());
-        assert!(start_warnings("share.example.com:443", le).is_empty());
+        assert!(start_warnings("share.example.com", le, 443).is_empty());
+        assert!(start_warnings("share.example.com:443", le, 443).is_empty());
         assert_eq!(
-            start_warnings("share.example.com:8443", le),
+            start_warnings("share.example.com:8443", le, 443),
             vec![
                 "HTTPS: Let's Encrypt checks port 443; SHARECRAFT_PUBLIC_URL uses port 8443, so \
                  port 443 must also reach this server"
                     .to_owned()
             ]
         );
-        let ip = start_warnings("192.0.2.1", le);
+        let ip = start_warnings("192.0.2.1", le, 443);
         assert_eq!(ip.len(), 1);
         assert!(ip[0].contains("IP addresses only through its short-lived profile"));
-        assert_eq!(start_warnings("[2001:db8::1]:8443", le).len(), 2);
+        assert_eq!(start_warnings("[2001:db8::1]:8443", le, 443).len(), 2);
         // Another authority may issue for an IP address.
-        assert!(start_warnings("192.0.2.1", "https://localhost:14000/dir").is_empty());
+        assert!(start_warnings("192.0.2.1", "https://localhost:14000/dir", 443).is_empty());
+
+        // Listening on another port than 443 is warned about as well.
+        let listening = start_warnings("share.example.com", le, 8787);
+        assert_eq!(listening.len(), 1);
+        assert!(
+            listening[0].contains("listens on port 8787"),
+            "{listening:?}"
+        );
     }
 
     #[test]

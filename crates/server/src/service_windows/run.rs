@@ -36,7 +36,8 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 /// day's log and the event log and given to the service manager as the service's exit code.
 ///
 /// Windows starts a service in `System32`, so the service works from the program's own folder,
-/// where the relative defaults (`./data`, `./web`, `./editors`) lie as in the zip. A relative
+/// where the relative defaults (`./data`, `./web`, `./editors`) lie: the installer puts the exe,
+/// `web\`, `editors\` and `pgsql\` in that one folder (D562). A relative
 /// `--settings` is taken from the folder the process was started in.
 ///
 /// # Errors

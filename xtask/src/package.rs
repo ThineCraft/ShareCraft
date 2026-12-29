@@ -162,20 +162,9 @@ fn version_info(root: &Path) -> Result<Version> {
     let branch = editors::git(root, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let modified =
         !editors::git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
-    // Fails when HEAD has no version tag, which is the usual case. Other tags are not looked at.
-    let tag = editors::git(
-        root,
-        &[
-            "describe",
-            "--exact-match",
-            "--tags",
-            "--match",
-            "v[0-9]*",
-            "HEAD",
-        ],
-    )
-    .ok();
-    let name = release_version(tag.as_deref(), &crate_version, modified)?
+    let tags = editors::git(root, &["tag", "--points-at", "HEAD"])?;
+    let tag = release_tag(&tags)?;
+    let name = release_version(tag, &crate_version, modified)?
         .unwrap_or_else(|| version_name(&crate_version, &commit, modified));
     Ok(Version {
         name,
@@ -206,6 +195,31 @@ fn version_name(crate_version: &str, commit: &str, modified: bool) -> String {
     format!("{crate_version}-{short}{suffix}")
 }
 
+/// The `X.Y.Z` of a release tag `vX.Y.Z`, `None` for any other tag.
+fn tag_version(tag: &str) -> Option<&str> {
+    let version = tag.strip_prefix('v')?;
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    (version.split('.').count() == 3 && version.split('.').all(number)).then_some(version)
+}
+
+/// The release tag among `tags`, one a line (`git tag --points-at HEAD`): `None` when none is of
+/// the form `vX.Y.Z`. Two or more are refused, as neither says which release this is.
+fn release_tag(tags: &str) -> Result<Option<&str>> {
+    let releases: Vec<&str> = tags
+        .lines()
+        .map(str::trim)
+        .filter(|tag| tag_version(tag).is_some())
+        .collect();
+    match releases.as_slice() {
+        [] => Ok(None),
+        [tag] => Ok(Some(tag)),
+        _ => Err(format!(
+            "HEAD has more than one release tag ({}); keep the one for this release",
+            releases.join(", ")
+        )),
+    }
+}
+
 /// The version of a release build: `0.2.0` for a commit tagged `v0.2.0` (D581), `None` when
 /// there is no tag of the form `vX.Y.Z`. A release tag that disagrees with the server crate's
 /// version, or sits on a checkout with uncommitted changes, is refused.
@@ -214,13 +228,9 @@ pub fn release_version(
     crate_version: &str,
     modified: bool,
 ) -> Result<Option<String>> {
-    let Some((tag, version)) = tag.and_then(|tag| Some((tag, tag.strip_prefix('v')?))) else {
+    let Some((tag, version)) = tag.and_then(|tag| Some((tag, tag_version(tag)?))) else {
         return Ok(None);
     };
-    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    if version.split('.').count() != 3 || !version.split('.').all(number) {
-        return Ok(None);
-    }
     if version != crate_version {
         return Err(format!(
             "the tag {tag} names version {version}, but crates/server/Cargo.toml has \
@@ -1047,6 +1057,24 @@ mod tests {
         assert!(error.contains("uncommitted changes"), "{error}");
         assert_eq!(release_version(None, "0.1.0", false), Ok(None));
         assert_eq!(release_version(Some("nightly"), "0.1.0", false), Ok(None));
+        for other in ["v0.2.0-rc1", "v0.2"] {
+            assert_eq!(release_version(Some(other), "0.2.0", false), Ok(None));
+        }
+    }
+
+    #[test]
+    fn the_release_tag_is_the_one_full_version_tag_of_head() {
+        assert_eq!(release_tag(""), Ok(None));
+        assert_eq!(release_tag("nightly\nv0.2\nv0.2.0-rc1"), Ok(None));
+        assert_eq!(
+            release_tag("nightly\nv0.2.0\nv0.2.0-rc1"),
+            Ok(Some("v0.2.0"))
+        );
+        let error = release_tag("v0.1.0\nv0.2.0").unwrap_err();
+        assert!(
+            error.contains("v0.1.0") && error.contains("v0.2.0"),
+            "{error}"
+        );
     }
 
     #[test]

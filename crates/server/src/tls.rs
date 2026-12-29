@@ -1,6 +1,6 @@
 //! ShareCraft's own HTTPS (`SHARECRAFT_TLS`): the certificate it presents, chosen per connection
 //! by [`Resolver`], and [`TlsListener`], which accepts TCP connections and hands finished TLS
-//! connections to `axum::serve`.
+//! connections to [`serve_bounded_until`](crate::http_server::serve_bounded_until).
 //!
 //! Each handshake runs in its own task under [`HANDSHAKE_TIMEOUT`], so a client that connects and
 //! says nothing, or sends garbage, never holds up anyone else (ruling P2). Only HTTP/1.1 is
@@ -33,7 +33,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HTTP_1_1: &[u8] = b"http/1.1";
 /// The ALPN name of the TLS-ALPN-01 challenge (RFC 8737).
 pub const ACME_TLS_1: &[u8] = b"acme-tls/1";
-/// How many finished handshakes may wait for `axum::serve` to take them.
+/// How many finished handshakes may wait for `serve_bounded` to take them.
 const QUEUE: usize = 64;
 /// Handshakes that did not complete are reported at most this often, as one count.
 const FAILURE_REPORT_EVERY: Duration = Duration::from_secs(60);
@@ -301,7 +301,8 @@ impl HandshakeFailures {
     }
 }
 
-/// The HTTPS listener: implements `axum::serve::Listener`, yielding connections whose TLS
+/// The HTTPS listener: implements `axum::serve::Listener`, the trait
+/// [`serve_bounded`](crate::http_server::serve_bounded) takes, yielding connections whose TLS
 /// handshake has finished, with the client's address.
 ///
 /// A background task accepts TCP connections and starts each handshake in a task of its own,

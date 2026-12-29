@@ -1294,7 +1294,8 @@ async fn serve_with(
     https: Option<OwnHttps>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    require_loopback(state.deployment(), listener.local_addr()?)?;
+    let listening = listener.local_addr()?;
+    require_loopback(state.deployment(), listening)?;
     let _sweeper = links::start_sweeper(state.clone());
     let _live_sweeper = live_room::start_sweeper(state.clone());
     let _lists_worker = lists::worker::AbortOnDrop::new(lists::worker::spawn(state.clone()));
@@ -1313,7 +1314,8 @@ async fn serve_with(
         let _ = state.shared.https_cert.set(https.resolver.cert.clone());
         let (settings, host) = https.acme.clone()?;
         if let Some(production) = state.deployment().production() {
-            for warning in acme::start_warnings(production.public.host(), &settings.directory) {
+            let host_shown = production.public.host();
+            for warning in acme::start_warnings(host_shown, &settings.directory, listening.port()) {
                 eprintln!("sharecraft-server: {warning}");
             }
         }

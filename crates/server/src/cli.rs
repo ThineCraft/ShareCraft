@@ -24,6 +24,18 @@ pub const REBUILD_USAGE: &str = "usage: sharecraft-server rebuild";
 pub const ADD_USER_USAGE: &str =
     "usage: sharecraft-server add-user --email <email> --name <name> [--admin]";
 
+/// How an error shows an argument it did not expect, as ` "…"` to put after its words: at most
+/// its first 20 characters, and nothing at all when it holds `://`, `@` or `=`, as an address
+/// with a password or a `name=password` would.
+#[must_use]
+pub fn shown_argument(argument: &str) -> String {
+    if argument.contains("://") || argument.contains(['@', '=']) {
+        return String::new();
+    }
+    let start: String = argument.chars().take(20).collect();
+    format!(" {start:?}")
+}
+
 /// The arguments of `add-user`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct AddUser {
@@ -49,7 +61,10 @@ pub fn parse_add_user(args: &[String]) -> Result<AddUser, String> {
                 admin = true;
                 continue;
             }
-            other => return Err(format!("unexpected argument {other:?}\n{ADD_USER_USAGE}")),
+            other => {
+                let shown = shown_argument(other);
+                return Err(format!("unexpected argument{shown}\n{ADD_USER_USAGE}"));
+            }
         };
         if slot.is_some() {
             return Err(format!("{arg} is given twice\n{ADD_USER_USAGE}"));
@@ -112,7 +127,8 @@ pub async fn add_user(args: &[String]) -> Result<String, String> {
 /// are unusable. It never contains the database URL.
 pub async fn rebuild(args: &[String]) -> Result<Report, String> {
     if let Some(arg) = args.first() {
-        return Err(format!("unexpected argument {arg:?}\n{REBUILD_USAGE}"));
+        let shown = shown_argument(arg);
+        return Err(format!("unexpected argument{shown}\n{REBUILD_USAGE}"));
     }
     let config = Config::from_env().map_err(|e| e.to_string())?;
     let db = Db::connect(config.database_url.expose())
@@ -178,6 +194,25 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn shown_argument_hides_what_may_be_secret() {
+        assert_eq!(shown_argument("serve"), " \"serve\"");
+        assert_eq!(
+            shown_argument("abcdefghijklmnopqrstuvwxyz"),
+            " \"abcdefghijklmnopqrst\""
+        );
+        // Twenty characters, not bytes.
+        assert_eq!(
+            shown_argument(&"\u{e9}".repeat(30)),
+            format!(" \"{}\"", "\u{e9}".repeat(20))
+        );
+        for secret in ["postgres://u:p@h/db", "http://h", "a@b", "--pw=x"] {
+            assert_eq!(shown_argument(secret), "");
+        }
+        let error = parse_add_user(&["x=s3cret".to_owned()]).unwrap_err();
+        assert!(!error.contains("s3cret"), "{error}");
     }
 
     #[test]

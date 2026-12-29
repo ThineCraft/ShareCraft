@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use records::{DatabaseFacts, Db, NewUser};
 
-use crate::cli::read_secret;
+use crate::cli::{read_secret, shown_argument};
 use crate::config::{Config, DatabaseUrl};
 use crate::settings_file::{self, SettingsFileError, value_of};
 use own_postgres::{OwnPostgres, Running};
@@ -41,9 +41,12 @@ pub const SETUP_USAGE: &str = "usage: sharecraft-server setup [--settings <file>
      [--proxies <list>] [--listen <address>] [--live-editors <list>] [--data <folder>] \
      [--admin-email <email>] [--admin-name <name>] [--no-admin]\n\
      Passwords come on standard input, one per line, or are asked for at a terminal.\n\
-     With --database own on Windows, --pg-bin defaults to pgsql\\bin beside this program's \
+     With --database own on Windows, --pg-bin defaults to pgsql\\bin in this program's \
      folder, and --pg-data to the db folder of the system's settings folder \
-     (C:\\ProgramData\\ShareCraft\\db), whatever --settings names; elsewhere both are required.";
+     (C:\\ProgramData\\ShareCraft\\db), whatever --settings names; elsewhere both are required.\n\
+     On Windows, a first setup without --data puts the files in the data folder of the system's \
+     settings folder (C:\\ProgramData\\ShareCraft\\data), whatever --settings names.\n\
+     --https acme or files without --listen listens on 0.0.0.0:443.";
 
 /// The database port when `--db-port` is not given.
 const DEFAULT_DB_PORT: u16 = 5432;
@@ -200,11 +203,9 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
                     .to_owned(),
             );
         }
-        // What an error may show of the argument: never what follows `=`, which may be a
-        // password given by mistake (`--db-pw=…`).
-        let shown = option.split_once('=').map_or(option, |(name, _)| name);
+        // Only an option already taken can be here twice, so it is safe to name.
         if seen.contains(&option) {
-            return Err(format!("{shown} is given twice\n{SETUP_USAGE}"));
+            return Err(format!("{option} is given twice\n{SETUP_USAGE}"));
         }
         seen.push(option);
         match option {
@@ -220,13 +221,17 @@ pub fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             | "--public-address" | "--https" | "--acme-email" | "--tls-cert" | "--tls-key"
             | "--proxies" | "--listen" | "--live-editors" | "--data" | "--admin-email"
             | "--admin-name" | "--pg-bin" | "--pg-data" | "--pg-port" => {}
+            // What is not an option may be a password given by mistake: see `shown_argument`.
             _ if option.contains('=') => {
                 return Err(format!(
-                    "unknown option {shown:?} (give an option and its value as two arguments, \
-                     and passwords only on standard input)\n{SETUP_USAGE}"
+                    "unknown option (give an option and its value as two arguments, and \
+                     passwords only on standard input)\n{SETUP_USAGE}"
                 ));
             }
-            _ => return Err(format!("unknown option {shown:?}\n{SETUP_USAGE}")),
+            _ => {
+                let shown = shown_argument(option);
+                return Err(format!("unknown option{shown}\n{SETUP_USAGE}"));
+            }
         }
         let value = args
             .next()
@@ -617,16 +622,21 @@ fn own_database(args: &SetupArgs, answers: &mut Answers<'_>) -> Result<Database,
     })
 }
 
-/// `<folder of sharecraft-server>\..\pgsql\bin`, where the Windows installer puts PostgreSQL.
+/// `<folder of exe>\pgsql\bin`: the installer puts `sharecraft-server.exe` and `pgsql\` in one
+/// program folder (D562).
+#[cfg(any(windows, test))]
+fn pg_bin_beside(exe: &Path) -> Option<PathBuf> {
+    exe.parent()
+        .map(|program| program.join("pgsql").join("bin"))
+}
+
+/// [`pg_bin_beside`] this program.
 fn default_pg_bin() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
         let exe = std::env::current_exe()
             .map_err(|e| format!("cannot find this program's folder: {}", e.kind()))?;
-        exe.parent()
-            .and_then(Path::parent)
-            .map(|program| program.join("pgsql").join("bin"))
-            .ok_or_else(|| format!("--pg-bin is required\n{SETUP_USAGE}"))
+        pg_bin_beside(&exe).ok_or_else(|| format!("--pg-bin is required\n{SETUP_USAGE}"))
     }
     #[cfg(not(windows))]
     Err(format!("--pg-bin is required\n{SETUP_USAGE}"))
@@ -644,6 +654,19 @@ fn default_pg_data() -> Result<PathBuf, String> {
     }
     #[cfg(not(windows))]
     Err(format!("--pg-data is required\n{SETUP_USAGE}"))
+}
+
+/// Where a first setup keeps the files when `--data` is not given: on Windows,
+/// `C:\ProgramData\ShareCraft\data`, next to the system's settings file as the database folder is
+/// ([`default_pg_data`]); elsewhere `None`, leaving the server's own default.
+fn default_data() -> Option<PathBuf> {
+    if cfg!(windows) {
+        default_settings_path()
+            .parent()
+            .map(|folder| folder.join("data"))
+    } else {
+        None
+    }
 }
 
 /// The first setup's existing database, from the options, the answers and the password.
@@ -985,6 +1008,11 @@ fn setting_changes(
             }
         }
     }
+    // HTTPS listens on 443 unless told otherwise: an address written earlier (behind a proxy,
+    // say) goes.
+    if matches!(args.https, Some(HttpsMode::Acme | HttpsMode::Files)) && args.listen.is_none() {
+        set(&mut changes, ADDR, None);
+    }
     if let Some(listen) = &args.listen {
         set(&mut changes, ADDR, Some(listen.trim().to_owned()));
     }
@@ -998,6 +1026,11 @@ fn setting_changes(
     }
     if let Some(data) = &args.data {
         set(&mut changes, DATA, Some(data.trim().to_owned()));
+    } else if first
+        && value_of(old_values, DATA).is_none_or(|data| data.trim().is_empty())
+        && let Some(data) = default_data()
+    {
+        set(&mut changes, DATA, Some(path_text(&data)?));
     }
     Ok(changes)
 }
@@ -1429,6 +1462,119 @@ mod tests {
     }
 
     #[test]
+    fn a_stray_argument_is_shown_only_when_it_cannot_hold_a_secret() {
+        for bad in ["postgres://u:s3cret@db/x", "s3cret@db", "pw=s3cret"] {
+            let error = parse_setup(&args(&[bad])).unwrap_err();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+        let error = parse_setup(&args(&["abcdefghijklmnopqrstuvwxyz"])).unwrap_err();
+        assert!(error.contains("\"abcdefghijklmnopqrst\""), "{error}");
+        assert!(!error.contains("uvwxyz"), "{error}");
+    }
+
+    #[test]
+    fn postgresql_is_looked_for_in_the_program_folder() {
+        let program = Path::new("ShareCraft");
+        assert_eq!(
+            pg_bin_beside(&program.join("sharecraft-server.exe")),
+            Some(program.join("pgsql").join("bin"))
+        );
+    }
+
+    /// The changes of `wanted` over `old`, on a first setup or a rerun.
+    fn changes(
+        wanted: &SetupArgs,
+        old: &[(&str, &str)],
+        first: bool,
+    ) -> Vec<(&'static str, Option<String>)> {
+        let old: Vec<(String, String)> = old
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let mut input: &[u8] = b"";
+        let mut answers = Answers {
+            input: &mut input,
+            terminal: false,
+            secrets: Vec::new(),
+        };
+        setting_changes(wanted, &old, first, &mut answers).unwrap()
+    }
+
+    /// What `changes` does to `name`: `None` when it is left alone.
+    fn change<'a>(
+        changes: &'a [(&'static str, Option<String>)],
+        name: &str,
+    ) -> Option<Option<&'a str>> {
+        changes
+            .iter()
+            .find(|(other, _)| *other == name)
+            .map(|(_, value)| value.as_deref())
+    }
+
+    #[test]
+    fn a_first_setup_on_windows_names_the_data_folder() {
+        let first = SetupArgs {
+            public_address: Some(PublicAddress::Local),
+            ..SetupArgs::default()
+        };
+        let folder = default_settings_path()
+            .parent()
+            .unwrap()
+            .join("data")
+            .display()
+            .to_string();
+        let expected = cfg!(windows).then_some(Some(folder.as_str()));
+        assert_eq!(change(&changes(&first, &[], true), DATA), expected);
+        // The system's folder, whatever --settings names.
+        let elsewhere = SetupArgs {
+            settings: Some(PathBuf::from("elsewhere").join("s.env")),
+            ..first.clone()
+        };
+        assert_eq!(change(&changes(&elsewhere, &[], true), DATA), expected);
+        // --data wins; a line already there, and a rerun, are left alone.
+        let named = SetupArgs {
+            data: Some("D:/files".into()),
+            ..first.clone()
+        };
+        assert_eq!(
+            change(&changes(&named, &[], true), DATA),
+            Some(Some("D:/files"))
+        );
+        assert_eq!(
+            change(&changes(&first, &[(DATA, "D:/kept")], true), DATA),
+            None
+        );
+        assert_eq!(change(&changes(&first, &[], false), DATA), None);
+    }
+
+    #[test]
+    fn turning_https_on_drops_an_earlier_listening_address() {
+        let old = [(ADDR, PROXIED_ADDR)];
+        for mode in [HttpsMode::Acme, HttpsMode::Files] {
+            let wanted = SetupArgs {
+                https: Some(mode),
+                ..SetupArgs::default()
+            };
+            assert_eq!(change(&changes(&wanted, &old, false), ADDR), Some(None));
+            let wanted = SetupArgs {
+                listen: Some("0.0.0.0:8443".into()),
+                ..wanted
+            };
+            assert_eq!(
+                change(&changes(&wanted, &old, false), ADDR),
+                Some(Some("0.0.0.0:8443"))
+            );
+        }
+        for https in [None, Some(HttpsMode::Off)] {
+            let wanted = SetupArgs {
+                https,
+                ..SetupArgs::default()
+            };
+            assert_eq!(change(&changes(&wanted, &old, false), ADDR), None);
+        }
+    }
+
+    #[test]
     fn a_mistyped_password_option_never_shows_its_value() {
         for bad in [
             "--db-pw=s3cret-value",
@@ -1437,11 +1583,7 @@ mod tests {
         ] {
             let error = parse_setup(&args(&[bad])).unwrap_err();
             assert!(!error.contains("s3cret-value"), "{error}");
-            let name = bad.split_once('=').unwrap().0;
-            assert!(
-                error.contains(name) || error.contains("standard input"),
-                "{error}"
-            );
+            assert!(error.contains("standard input"), "{error}");
         }
         let error = parse_setup(&args(&["--x=s3cret-value", "--x=s3cret-value"])).unwrap_err();
         assert!(!error.contains("s3cret-value"), "{error}");
