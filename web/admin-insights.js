@@ -6,8 +6,9 @@ import { countText } from './admin-shell.js';
 /**
  * The things an administrator should look at, most urgent first. Each is
  * `{ key, tone: 'stop' | 'warn' | 'info', title, text, href, action }`. Empty when all is well.
+ * `href` and `action` are left out where no page can put it right (HTTPS). `now` is today.
  */
-export function attentionItems(overview) {
+export function attentionItems(overview, now = new Date()) {
   const o = overview ?? {};
   const items = [];
   const days = Array.isArray(o.sign_ins) ? o.sign_ins : [];
@@ -78,6 +79,27 @@ export function attentionItems(overview) {
       text: 'Make a new one in Entra and enter it on the Microsoft sign-in settings.',
       href: '/sharing.html#microsoft-signin',
       action: 'Renew it',
+    });
+  }
+  const https = o.https ?? {};
+  // Whole days from today to the day the certificate runs out (both UTC).
+  const daysLeft = (Date.parse(https.expires) - Date.parse(now.toISOString().slice(0, 10))) / 86_400_000;
+  if (daysLeft < 14) {
+    items.push({
+      key: 'https-expiry',
+      tone: 'warn',
+      title: `The HTTPS certificate runs out on ${https.expires}.`,
+      text: https.mode === 'files'
+        ? 'Put a new certificate and key in the files ShareCraft reads, then restart ShareCraft.'
+        : 'ShareCraft renews it by itself well before this. Check the server log for why it has not.',
+    });
+  }
+  if (https.last_error) {
+    items.push({
+      key: 'https-renewal',
+      tone: 'warn',
+      title: `ShareCraft could not renew its HTTPS certificate: ${https.last_error.replace(/\.$/, '')}.`,
+      text: `${https.last_attempt ? `Last tried on ${https.last_attempt}. ` : ''}It keeps trying. The server log has each attempt.`,
     });
   }
   const waitingSources = Number(o.sources?.waiting) || 0;

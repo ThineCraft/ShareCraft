@@ -58,7 +58,7 @@ function drawAttention(items) {
     h('span', { class: 'attention-text' },
       h('strong', {}, h('span', { class: 'visually-hidden' }, `${TONE_WORD[item.tone]}: `), item.title),
       h('span', {}, item.text)),
-    h('a', { class: 'button plain attention-action', href: item.href }, item.action),
+    item.href ? h('a', { class: 'button plain attention-action', href: item.href }, item.action) : null,
   )));
 }
 

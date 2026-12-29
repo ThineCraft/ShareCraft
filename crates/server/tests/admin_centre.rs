@@ -131,6 +131,25 @@ async fn the_overview_counts_people_sites_and_sign_ins() {
 }
 
 #[tokio::test]
+async fn overview_reports_https_off() {
+    let server = spawn_server().await;
+    let root = server.admin("root").await;
+    let (status, body) = call(
+        &server,
+        Some(&root),
+        Method::GET,
+        "/api/admin/overview",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["https"],
+        json!({ "mode": "off", "expires": null, "last_error": null })
+    );
+}
+
+#[tokio::test]
 async fn only_administrators_see_the_overview() {
     let server = spawn_server().await;
     let ann = server.user("ann").await;

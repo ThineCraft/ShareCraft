@@ -159,3 +159,29 @@ test('attentionItems: the Microsoft sign-in secret running out is named with its
   assert.equal(item.href, '/sharing.html#microsoft-signin');
   assert.equal(attentionItems({ scanner: true, microsoft_signin_secret: null }).some((entry) => entry.key === 'microsoft-signin-secret'), false);
 });
+
+const today = new Date('2026-12-28T12:00:00Z');
+const httpsKeys = (https) => attentionItems({ scanner: true, https }, today).map((item) => item.key).filter((key) => key.startsWith('https'));
+
+test('attentionItems: an HTTPS certificate with under 14 days left is named with its date', () => {
+  const [item] = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2027-01-05', last_error: null } }, today);
+  assert.equal(item.key, 'https-expiry');
+  assert.equal(item.title, 'The HTTPS certificate runs out on 2027-01-05.');
+  assert.deepEqual(httpsKeys({ mode: 'files', expires: '2027-01-10', last_error: null }), ['https-expiry']);
+  assert.deepEqual(httpsKeys({ mode: 'acme', expires: '2027-01-11', last_error: null }), []);
+  assert.deepEqual(httpsKeys({ mode: 'acme', expires: '2026-12-01', last_error: null }), ['https-expiry']);
+});
+
+test('attentionItems: a failed HTTPS renewal gives its reason and when it was tried', () => {
+  const items = attentionItems({ scanner: true, https: { mode: 'acme', expires: '2027-03-01', last_error: 'timeout', last_attempt: '2026-12-27' } }, today);
+  assert.deepEqual(items.map((item) => item.key), ['https-renewal']);
+  assert.equal(items[0].title, 'ShareCraft could not renew its HTTPS certificate: timeout.');
+  assert.match(items[0].text, /2026-12-27/);
+  const [stopped] = attentionItems({ scanner: true, https: { mode: 'acme', expires: null, last_error: 'refused.' } }, today);
+  assert.equal(stopped.title, 'ShareCraft could not renew its HTTPS certificate: refused.');
+});
+
+test('attentionItems: nothing about HTTPS when it is off', () => {
+  assert.deepEqual(httpsKeys({ mode: 'off', expires: null, last_error: null }), []);
+  assert.deepEqual(httpsKeys(undefined), []);
+});
