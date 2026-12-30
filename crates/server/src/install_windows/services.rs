@@ -29,6 +29,8 @@ pub const POSTGRES_DISPLAY: &str = "ShareCraft PostgreSQL";
 pub const SCANNER_DISPLAY: &str = "ShareCraft Scanner (stand-in)";
 const SERVER_DESCRIPTION: &str =
     "ShareCraft's server: libraries, documents and co-authoring in the browser.";
+// Only the Windows registration uses it (the others are in the service plans on every system).
+#[cfg(windows)]
 const POSTGRES_DESCRIPTION: &str =
     "ShareCraft's own PostgreSQL database, reached from this computer only.";
 const SCANNER_DESCRIPTION: &str = "A stand-in malware scanner for ShareCraft: it finds only the \
@@ -1238,6 +1240,9 @@ mod tests {
         );
     }
 
+    // Windows paths (drive, `\`, any case): they are only parsed so on Windows, and the
+    // Windows job runs this.
+    #[cfg(windows)]
     #[test]
     fn install_windows_postgres_is_unregistered_with_its_own_pg_ctl() {
         let exe = Path::new(r"C:\Program Files\ShareCraft\sharecraft-server.exe");

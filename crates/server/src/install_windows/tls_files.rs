@@ -470,6 +470,8 @@ mod tests {
             .collect()
     }
 
+    // The copies' paths are joined with Windows' `\`; the Windows job runs this.
+    #[cfg(windows)]
     #[test]
     fn tls_files_settings_point_at_the_copies_only_with_files() {
         let state = Path::new(r"C:\ProgramData\ShareCraft");
