@@ -19,7 +19,8 @@
 ; it is cut at the "/", and the installer refuses it (options.nsh). /SETUP=later copies the
 ; program and prepares the state folder only; running the installer again finishes it.
 ;
-; Exit codes (ruling Q9): 0 done, 2 failed or refused, 3 a newer ShareCraft is installed.
+; Exit codes (ruling Q9): 0 done, 2 failed or refused, 3 a newer ShareCraft is installed. The
+; uninstaller (uninstall.exe [/S], below): 0 done, 2 failed or refused.
 ; Passwords reach setup only on its standard input (ExecWithInput, ruling Q2); a silent install
 ; carries none (D576). Nothing secret is shown in the details or written anywhere.
 
@@ -49,6 +50,7 @@ AllowSkipFiles off
 !include x64.nsh
 !include "${__FILEDIR__}\exec-with-input.nsh"
 !include "${__FILEDIR__}\options.nsh"
+!include "${__FILEDIR__}\uninstall-parts.nsh"
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareCraft"
 !define SERVER_EXE "sharecraft-server.exe"
@@ -119,6 +121,7 @@ Var NoLoginLibraries
 !define MUI_ABORTWARNING
 ; Task 10: the pages (pages.nsh) go here, before the progress page.
 !insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
@@ -402,8 +405,10 @@ Function RunStep
 FunctionEnd
 
 ; Shows each line of $Output (UTF-8) in the details, keeps the last in $LastLine and adds the
-; libraries bringing over names to $NoLoginLibraries.
-Function ShowOutput
+; libraries bringing over names to $NoLoginLibraries. Inserted for the installer ("") and the
+; uninstaller ("un.").
+!macro SHOW_OUTPUT_FUNCTION PREFIX
+Function ${PREFIX}ShowOutput
   Push $0
   Push $1
   Push $2
@@ -490,6 +495,8 @@ Function ShowOutput
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+!insertmacro SHOW_OUTPUT_FUNCTION ""
 
 ; Adds `"value"` to $Command, quoted as Windows programs read their command line. A value with
 ; a double quote is refused: no path, address or list ShareCraft takes holds one.
@@ -821,9 +828,408 @@ Section "-ShareCraft"
 SectionEnd
 
 ; ---------------------------------------------------------------------------------------------
-; Uninstall: task 9.
+; Uninstall (D566), from Apps & features or uninstall.exe [/S]
+;
+; install-windows unregister (from $INSTDIR, as the firewall rules are tied to that program)
+; stops the services and removes them, the event source and the firewall rules; a service that
+; does not stop ends the uninstall before anything is removed (exit 2). When the program is not
+; there (an upgrade that failed half way), the uninstaller does the same through the service
+; manager itself. Then only what the installer put in $INSTDIR is removed, the folder only if
+; that leaves it empty, and the Apps & features entry. The data in C:\ProgramData\ShareCraft is
+; deleted only when the administrator says Yes to the question; a silent uninstall never deletes
+; it. A test build also takes /DELETEDATA=yes, so CI can try the Yes path; a release build has
+; no such option. Nothing is ever deleted through a junction or link: such a folder is left, and
+; what it leads to is never touched. The folders of a brought-over zip install are not touched.
+
+!insertmacro EXEC_WITH_INPUT_FUNCTION "un."
+!insertmacro SHOW_OUTPUT_FUNCTION "un."
+
+!define EVENT_SOURCE_KEY "SYSTEM\CurrentControlSet\Services\EventLog\Application\ShareCraft"
+!define DATA_QUESTION "Also delete the database and all ShareCraft files? This removes C:\ProgramData\ShareCraft (the database, documents, settings and logs) and cannot be undone."
+
+Var DeleteData        ; 1 to delete $StateDir
+Var UninstallNote     ; what Fail adds: what state the uninstall leaves ShareCraft in
+
+Function un.onInit
+  SetShellVarContext all
+  SetRegView 64
+  ${IfNot} ${RunningX64}
+    !insertmacro Refuse 2 "ShareCraft needs 64-bit Windows."
+  ${EndIf}
+  UserInfo::GetAccountType
+  Pop $0
+  ${If} $0 != "Admin"
+    !insertmacro Refuse 2 "Uninstalling ShareCraft needs administrator rights. Run the uninstaller as an administrator."
+  ${EndIf}
+  ; The installer puts ShareCraft only here (ruling Q8): an uninstaller anywhere else is not one
+  ; it put there, and removes nothing.
+  StrCpy $2 $INSTDIR
+  System::Call 'kernel32::GetLongPathNameW(w r2, w .r1, i ${NSIS_MAX_STRLEN}) i .r0'
+  ${If} $0 = 0
+    StrCpy $1 $INSTDIR
+  ${EndIf}
+  ${If} $1 != "$PROGRAMFILES64\ShareCraft"
+    !insertmacro Refuse 2 "This uninstaller is in $INSTDIR, but ShareCraft is installed in $PROGRAMFILES64\ShareCraft. Run the uninstaller there, or from Apps & features. Nothing was changed."
+  ${EndIf}
+  StrCpy $INSTDIR "$PROGRAMFILES64\ShareCraft"
+  StrCpy $StateDir "$APPDATA\ShareCraft"
+  StrCpy $Exe "$INSTDIR\${SERVER_EXE}"
+  StrCpy $DeleteData 0
+  StrCpy $UninstallNote ""
+  StrCpy $NoLoginLibraries ""
+!ifdef TEST_BUILD
+  ; CI only (task 11): the Yes path without the question.
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/DELETEDATA=" $R1
+  ${IfNot} ${Errors}
+    ${If} $R1 == "yes"
+      StrCpy $DeleteData 1
+    ${Else}
+      !insertmacro Refuse 2 "/DELETEDATA=$R1 is not yes. Nothing was changed."
+    ${EndIf}
+  ${EndIf}
+!endif
+  InitPluginsDir
+  StrCpy $Output "$PLUGINSDIR\output.txt"
+FunctionEnd
+
+; Ends the uninstall: names the step, what it said last and what is left; exit code 2.
+Function un.Fail
+  DetailPrint "$StepName failed."
+  MessageBox MB_ICONSTOP|MB_OK "ShareCraft could not be uninstalled: $StepName failed.$\r$\n$\r$\n$LastLine$\r$\n$\r$\n$UninstallNote" /SD IDOK
+  DetailPrint "$UninstallNote"
+  SetErrorLevel 2
+  Abort "$StepName failed."
+FunctionEnd
+
+!insertmacro UNINSTALL_PARTS "un."
+
+; Stops the service NAME if it is there and runs PROGRAM (a file name), waiting up to 60 s, as
+; install-windows unregister does. Stack in: NAME, then PROGRAM (top). Out: 0 not there,
+; 1 another program's (left alone), 2 stopped, 3 still running ($LastLine says so),
+; 4 Windows refused ($LastLine says why).
+Function un.StopService
+  Exch $1           ; the program
+  Exch
+  Exch $0           ; the service
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  StrCpy $2 0       ; the result
+  ; SC_MANAGER_CONNECT
+  System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 1) p .r3 ?e'
+  Pop $5
+  ${If} $3 = 0
+    StrCpy $2 4
+    StrCpy $LastLine "The service manager could not be opened (Windows error $5)."
+    Goto stop_done
+  ${EndIf}
+  ; SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_STOP
+  System::Call 'advapi32::OpenServiceW(p r3, w r0, i 0x25) p .r4 ?e'
+  Pop $5
+  ${If} $4 = 0
+    ${If} $5 = 1060   ; ERROR_SERVICE_DOES_NOT_EXIST
+      DetailPrint "Service $0 is not installed."
+    ${Else}
+      StrCpy $2 4
+      StrCpy $LastLine "Service $0 could not be opened (Windows error $5)."
+    ${EndIf}
+    Goto stop_close
+  ${EndIf}
+  ReadRegStr $6 HKLM "SYSTEM\CurrentControlSet\Services\$0" "ImagePath"
+  Push $6
+  Call un.ProgramFile
+  Pop $6
+  ${If} $6 != $1
+    StrCpy $2 1
+    DetailPrint "Service $0 does not run $1; it is left alone."
+    Goto stop_close
+  ${EndIf}
+  ; SERVICE_STATUS: seven DWORDs, the state second.
+  System::Alloc 28
+  Pop $7
+  StrCpy $5 0       ; half-seconds waited
+  ${Do}
+    System::Call 'advapi32::QueryServiceStatus(p r4, p r7) i .r6'
+    ${If} $6 = 0
+      StrCpy $2 4
+      StrCpy $LastLine "Service $0 could not be asked how it is."
+      ${Break}
+    ${EndIf}
+    System::Call '*$7(i, i .r6)'
+    ${If} $6 = 1      ; SERVICE_STOPPED
+      StrCpy $2 2
+      DetailPrint "Service $0 is stopped."
+      ${Break}
+    ${EndIf}
+    ; Running or paused takes Stop; starting or stopping is waited for and asked again.
+    ${If} $6 = 4
+    ${OrIf} $6 = 7
+      System::Call 'advapi32::ControlService(p r4, i 1, p r7) i .r6'
+    ${EndIf}
+    ${If} $5 >= 120
+      StrCpy $2 3
+      StrCpy $LastLine "Service $0 had not stopped after 60 s, so nothing was removed: stop service $0 in Services, or restart Windows, and try again."
+      ${Break}
+    ${EndIf}
+    Sleep 500
+    IntOp $5 $5 + 1
+  ${Loop}
+  System::Free $7
+  stop_close:
+  ${If} $4 <> 0
+    System::Call 'advapi32::CloseServiceHandle(p r4)'
+  ${EndIf}
+  System::Call 'advapi32::CloseServiceHandle(p r3)'
+  stop_done:
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  StrCpy $0 $2
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Removes the service on the stack, stopped before; one already gone or marked is no error.
+Function un.DeleteService
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 1) p .r1'
+  ; DELETE
+  System::Call 'advapi32::OpenServiceW(p r1, w r0, i 0x10000) p .r2 ?e'
+  Pop $3
+  ${If} $2 <> 0
+    System::Call 'advapi32::DeleteService(p r2) i .r3 ?e'
+    Pop $3
+    System::Call 'advapi32::CloseServiceHandle(p r2)'
+    ${If} $3 = 0
+    ${OrIf} $3 = 1072   ; ERROR_SERVICE_MARKED_FOR_DELETE
+      DetailPrint "Removed service $0."
+    ${Else}
+      StrCpy $LastLine "Service $0 could not be removed (Windows error $3)."
+      StrCpy $UninstallNote "Nothing was removed from $INSTDIR or $StateDir, and ShareCraft is still in Apps & features: uninstall again once that is fixed."
+      System::Call 'advapi32::CloseServiceHandle(p r1)'
+      Call un.Fail
+    ${EndIf}
+  ${ElseIf} $3 <> 1060
+    StrCpy $LastLine "Service $0 could not be opened to remove it (Windows error $3)."
+    StrCpy $UninstallNote "Nothing was removed from $INSTDIR or $StateDir, and ShareCraft is still in Apps & features: uninstall again once that is fixed."
+    System::Call 'advapi32::CloseServiceHandle(p r1)'
+    Call un.Fail
+  ${EndIf}
+  System::Call 'advapi32::CloseServiceHandle(p r1)'
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Runs `install-windows unregister` from the installed program.
+Function un.Unregister
+  StrCpy $StepName "Stopping and removing the ShareCraft services"
+  StrCpy $UninstallNote "Nothing was removed from $INSTDIR or $StateDir, and ShareCraft is still in Apps & features: uninstall again once that is fixed."
+  DetailPrint "$StepName..."
+  Delete "$Output"
+  StrCpy $Input ""
+  !insertmacro ExecWithInputUn `"$Exe" install-windows unregister` "$Input" "$Output"
+  Pop $0
+  Call un.ShowOutput
+  ${If} $0 <> 0
+    ${If} $0 = -1
+      StrCpy $LastLine "The program $Exe could not be started."
+    ${EndIf}
+    Call un.Fail
+  ${EndIf}
+FunctionEnd
+
+; What install-windows unregister does, when its program is not there any more (an upgrade that
+; failed after removing the old program): the services stopped, all of them before any is
+; removed, then removed, the event source and the firewall rules of that program.
+!macro StopForUninstall NAME PROGRAM RESULT
+  Push "${NAME}"
+  Push "${PROGRAM}"
+  Call un.StopService
+  Pop ${RESULT}
+  ${If} ${RESULT} >= 3
+    Call un.Fail
+  ${EndIf}
+!macroend
+
+Function un.UnregisterWithoutProgram
+  StrCpy $StepName "Stopping and removing the ShareCraft services"
+  StrCpy $UninstallNote "Nothing was removed from $INSTDIR or $StateDir, and ShareCraft is still in Apps & features: uninstall again once that is fixed."
+  DetailPrint "$Exe is not there: the services are removed through the service manager."
+  !insertmacro StopForUninstall ShareCraft ${SERVER_EXE} $R1
+  !insertmacro StopForUninstall ShareCraftScanner ${SERVER_EXE} $R2
+  !insertmacro StopForUninstall ShareCraftPostgreSQL pg_ctl.exe $R3
+  ${If} $R1 = 2
+    Push ShareCraft
+    Call un.DeleteService
+  ${EndIf}
+  ${If} $R2 = 2
+    Push ShareCraftScanner
+    Call un.DeleteService
+  ${EndIf}
+  ${If} $R3 = 2
+    Push ShareCraftPostgreSQL
+    Call un.DeleteService
+  ${EndIf}
+  ; The event source of the name of another program's service is that program's.
+  ${If} $R1 <> 1
+    DeleteRegKey HKLM "${EVENT_SOURCE_KEY}"
+    DetailPrint "Removed the event source ShareCraft, if it was there."
+  ${EndIf}
+  ; Rules are removed by their name and this program's path, so other programs' stay.
+  nsExec::Exec `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="ShareCraft HTTPS" program="$Exe"`
+  Pop $0
+  nsExec::Exec `"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="ShareCraft proxy" program="$Exe"`
+  Pop $0
+  DetailPrint "Removed the firewall rules for $Exe, if there were any."
+FunctionEnd
+
+; Adds `NAME` to $Left if it is still in $INSTDIR.
+!macro NoteLeft NAME
+  ${If} ${FileExists} "$INSTDIR\${NAME}"
+    ${If} $Left == ""
+      StrCpy $Left "$INSTDIR\${NAME}"
+    ${Else}
+      StrCpy $Left "$Left, $INSTDIR\${NAME}"
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Removes only what the installer put in $INSTDIR. If some of it cannot be removed, the uninstall
+; ends there (exit 2), keeping uninstall.exe and the Apps & features entry to try again.
+Function un.RemoveProgram
+  DetailPrint "Removing the program from $INSTDIR..."
+  Delete "$INSTDIR\${SERVER_EXE}"
+  Push "$INSTDIR\web"
+  Call un.RemoveTree
+  Push "$INSTDIR\editors"
+  Call un.RemoveTree
+  Push "$INSTDIR\pgsql"
+  Call un.RemoveTree
+  Delete "$INSTDIR\LICENCES.html"
+  Delete "$INSTDIR\VERSION"
+  StrCpy $Left ""
+  !insertmacro NoteLeft "${SERVER_EXE}"
+  !insertmacro NoteLeft "web"
+  !insertmacro NoteLeft "editors"
+  !insertmacro NoteLeft "pgsql"
+  !insertmacro NoteLeft "LICENCES.html"
+  !insertmacro NoteLeft "VERSION"
+  ${If} $Left != ""
+    StrCpy $StepName "Removing the program from $INSTDIR"
+    StrCpy $LastLine "These could not be removed, perhaps because a program is using them: $Left."
+    StrCpy $UninstallNote "The ShareCraft services are removed. ShareCraft is still in Apps & features: close what uses those files and uninstall again. Nothing was deleted from $StateDir."
+    Call un.Fail
+  ${EndIf}
+  Delete "$INSTDIR\uninstall.exe"
+  ; Not /r: what anyone else put there stays.
+  RMDir "$INSTDIR"
+FunctionEnd
+
+; Appends LINE to the day's install log in $StateDir\logs, as install-windows does, if that is a
+; real folder.
+Function un.Log
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  ${If} ${FileExists} "$StateDir\logs\*.*"
+    Push "$StateDir"
+    Call un.IsLink
+    Pop $1
+    Push "$StateDir\logs"
+    Call un.IsLink
+    Pop $2
+    ${If} $1 = 0
+    ${AndIf} $2 = 0
+      ; UTC, as the install log's days and times are.
+      ${GetTime} "" "LS" $1 $2 $3 $4 $5 $6 $7
+      ClearErrors
+      FileOpen $8 "$StateDir\logs\install-$3-$2-$1.log" a
+      ${IfNot} ${Errors}
+        FileSeek $8 0 END
+        FileWrite $8 "$3-$2-$1 $5:$6:$7 uninstall: $0$\r$\n"
+        FileClose $8
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
 
 Section "Uninstall"
-  DetailPrint "This build cannot uninstall yet."
-  SetErrorLevel 2
+  SetShellVarContext all
+  SetRegView 64
+  DetailPrint "Uninstalling ShareCraft from $INSTDIR."
+  ${If} ${FileExists} "$Exe"
+    Call un.Unregister
+  ${Else}
+    Call un.UnregisterWithoutProgram
+  ${EndIf}
+  Call un.RemoveProgram
+  DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  DetailPrint "Removed ShareCraft from Apps & features."
+  StrCpy $R9 "ShareCraft was uninstalled."
+  ${If} ${FileExists} "$INSTDIR\*.*"
+    Push "$INSTDIR"
+    Call un.ListLeft
+    StrCpy $0 "The folder $INSTDIR was kept, because it holds files ShareCraft did not put there: $Left."
+    DetailPrint "$0"
+    StrCpy $R9 "$R9$\r$\n$\r$\n$0"
+  ${EndIf}
+
+  ; The data: only on Yes (the default is No), never in a silent uninstall (D566). A state
+  ; folder that is not there (nothing was ever set up) has nothing to ask about.
+  ${If} ${FileExists} "$StateDir\*.*"
+    ${If} $DeleteData = 0
+    ${AndIfNot} ${Silent}
+      MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION "${DATA_QUESTION}" /SD IDNO IDNO data_kept
+      StrCpy $DeleteData 1
+      data_kept:
+    ${EndIf}
+    ${If} $DeleteData = 1
+      DetailPrint "Deleting $StateDir..."
+      Push "$StateDir"
+      Call un.RemoveTree
+      ${If} ${FileExists} "$StateDir\*.*"
+        Push "$StateDir"
+        Call un.ListLeft
+        StrCpy $0 "These could not be deleted from $StateDir: $Left."
+      ${Else}
+        StrCpy $0 "$StateDir was deleted: the database, documents, settings and logs."
+      ${EndIf}
+    ${Else}
+      StrCpy $0 "The database, documents, settings and logs were kept in $StateDir. Installing ShareCraft again will use them."
+      Push "$0"
+      Call un.Log
+    ${EndIf}
+    DetailPrint "$0"
+    StrCpy $R9 "$R9$\r$\n$\r$\n$0"
+  ${EndIf}
+  MessageBox MB_ICONINFORMATION|MB_OK "$R9" /SD IDOK
+  SetErrorLevel 0
 SectionEnd

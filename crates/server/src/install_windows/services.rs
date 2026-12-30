@@ -46,6 +46,8 @@ pub const FAILURE_RESET: Duration = Duration::from_secs(86_400);
 pub const PRESHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the services are waited for to stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long `unregister` (the uninstaller) waits for each service to stop (D566).
+pub const UNREGISTER_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// The message file of the event source (ruling Q12): in-box, it shows every event's text.
 pub const EVENT_MESSAGE_FILE: &str =
     r"%SystemRoot%\Microsoft.NET\Framework64\v4.0.30319\EventLogMessages.dll";
@@ -221,6 +223,67 @@ pub fn stop_step(state: u32) -> StopStep {
     }
 }
 
+/// What came of stopping one service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Stopping {
+    /// There is no service of that name.
+    Absent,
+    /// The service of that name runs another program: left alone.
+    NotOurs,
+    /// Ours, and stopped.
+    Stopped,
+    /// Ours, and still not stopped when the time was up: why.
+    StillRunning(String),
+}
+
+/// What `unregister` removes once the services are stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal<'a> {
+    /// ShareCraft's services, in the order they were stopped.
+    pub services: Vec<&'a str>,
+    /// Whether the event source goes too: not when a service of the server's name runs another
+    /// program, as the event source of that name is then that program's.
+    pub event_source: bool,
+}
+
+/// What `unregister` removes, given how stopping each service (`name`, what came of it) went,
+/// for the server's service `server`. Nothing is removed while a service of ours still runs: the
+/// error names it.
+///
+/// # Errors
+/// If a service of ours had not stopped.
+pub fn removal<'a>(server: &str, stopped: &[(&'a str, Stopping)]) -> Result<Removal<'a>, String> {
+    let mut removal = Removal {
+        services: Vec::new(),
+        event_source: true,
+    };
+    for (name, outcome) in stopped {
+        match outcome {
+            Stopping::Absent => {}
+            Stopping::NotOurs => removal.event_source &= *name != server,
+            Stopping::Stopped => removal.services.push(name),
+            Stopping::StillRunning(why) => {
+                return Err(format!(
+                    "{why}, so nothing was removed: stop service {name} in Services, or restart \
+                     Windows, and try again"
+                ));
+            }
+        }
+    }
+    Ok(removal)
+}
+
+/// The `pg_ctl.exe` to remove PostgreSQL's service with, whose command line is `command`, when
+/// `unregister` runs as `exe`: the one in `exe`'s folder (`pgsql\bin\pg_ctl.exe`), and only if
+/// the service runs that one. No other program is run as the administrator.
+#[must_use]
+pub fn pg_ctl_to_unregister(command: &str, exe: &Path) -> Option<PathBuf> {
+    let own = exe.parent()?.join("pgsql").join("bin").join(PG_CTL);
+    let runs = program_of(command);
+    (runs_program(command, PG_CTL) && runs.eq_ignore_ascii_case(&own.display().to_string()))
+        .then_some(own)
+}
+
 /// Whether PostgreSQL's service, running as `account`, is still under an account `pg_ctl
 /// register` gives (LocalSystem, or NetworkService) and so must be moved to its virtual
 /// account: a switch that failed before.
@@ -333,10 +396,13 @@ pub fn stop_all(names: &Names) -> Result<(), String> {
 }
 
 /// Stops and removes the services, the event source and the firewall rules of this program,
-/// those that are there and ShareCraft's.
+/// those that are there and ShareCraft's (D566). Each service is waited for up to
+/// [`UNREGISTER_STOP_TIMEOUT`]; all are stopped before anything is removed, and one that does
+/// not stop ends it with nothing removed. PostgreSQL's is removed with `pg_ctl unregister` when
+/// its `pg_ctl.exe` is there, otherwise by the service manager.
 ///
 /// # Errors
-/// If one does not stop in time, or Windows refuses a step.
+/// If one does not stop in time (naming it), or Windows refuses a step.
 pub fn unregister_all(names: &Names) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -383,9 +449,9 @@ pub(super) mod windows {
     use super::super::{Names, Steps, firewall, scm};
     use super::{
         EVENT_MESSAGE_FILE, FAILURE_RESET, PG_CTL, POSTGRES_DESCRIPTION, POSTGRES_DISPLAY,
-        PRESHUTDOWN_TIMEOUT, PROGRAM, RESTART_DELAYS, STOP_TIMEOUT, ServicePlan, StopStep, account,
-        display, event_source_key, needs_virtual_account, repoint_pg_ctl, runs_program, see_log,
-        stop_step,
+        PRESHUTDOWN_TIMEOUT, PROGRAM, RESTART_DELAYS, STOP_TIMEOUT, ServicePlan, StopStep,
+        Stopping, account, display, event_source_key, needs_virtual_account, repoint_pg_ctl,
+        runs_program, see_log, stop_step,
     };
 
     const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
@@ -785,25 +851,14 @@ pub(super) mod windows {
         Ok(())
     }
 
-    /// What came of stopping one service.
-    enum Stopping {
-        /// There is no service of that name.
-        Absent,
-        /// The service of that name runs another program: left alone.
-        NotOurs,
-        /// Ours, and stopped.
-        Stopped,
-        /// Ours, and still not stopped when the time was up: why.
-        StillRunning(String),
-    }
-
     /// Stops the service `name` if it is there and ShareCraft's (runs `program`), and waits for
     /// it. One that is starting or stopping takes no control until that ends, so it is waited
-    /// for, and asked again, until [`STOP_TIMEOUT`].
+    /// for, and asked again, until `timeout` has passed.
     fn stop_one(
         manager: &ServiceManager,
         name: &str,
         program: &str,
+        timeout: Duration,
         steps: &mut Steps,
     ) -> Result<Stopping, String> {
         let access =
@@ -818,7 +873,7 @@ pub(super) mod windows {
             ));
             return Ok(Stopping::NotOurs);
         }
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let mut asked = false;
         loop {
             let status = service
@@ -851,7 +906,7 @@ pub(super) mod windows {
             if Instant::now() >= deadline {
                 return Ok(Stopping::StillRunning(format!(
                     "service {name} had not stopped after {} s",
-                    STOP_TIMEOUT.as_secs()
+                    timeout.as_secs()
                 )));
             }
             std::thread::sleep(POLL);
@@ -871,11 +926,59 @@ pub(super) mod windows {
     pub(in super::super) fn stop_all(names: &Names, steps: &mut Steps) -> Result<(), String> {
         let manager = manager(ServiceManagerAccess::CONNECT)?;
         for (name, program) in stop_order(names) {
-            if let Stopping::StillRunning(message) = stop_one(&manager, name, program, steps)? {
+            if let Stopping::StillRunning(message) =
+                stop_one(&manager, name, program, STOP_TIMEOUT, steps)?
+            {
                 return Err(message);
             }
         }
         Ok(())
+    }
+
+    /// Removes PostgreSQL's service `name` with `pg_ctl unregister`, from the `pg_ctl.exe` in
+    /// `exe`'s folder that it runs, when that program is there. Whatever comes of it, the
+    /// service manager removes what is left after.
+    fn pg_ctl_unregister(manager: &ServiceManager, name: &str, exe: &Path, steps: &mut Steps) {
+        let command = match open(manager, name, ServiceAccess::QUERY_CONFIG) {
+            Ok(Some(service)) => command_line(&service, name).ok(),
+            _ => None,
+        };
+        let Some(pg_ctl) = command
+            .as_deref()
+            .and_then(|command| super::pg_ctl_to_unregister(command, exe))
+        else {
+            steps.note(&format!(
+                "service {name} does not run the pg_ctl.exe of {}; the service manager removes it",
+                exe.display()
+            ));
+            return;
+        };
+        if !pg_ctl.is_file() {
+            steps.note(&format!(
+                "{} is not there; service {name} is removed by the service manager",
+                pg_ctl.display()
+            ));
+            return;
+        }
+        match std::process::Command::new(&pg_ctl)
+            .arg("unregister")
+            .args(["-N", name])
+            .output()
+        {
+            Ok(done) if done.status.success() => {
+                steps.note(&format!("removed service {name} with pg_ctl unregister"));
+            }
+            Ok(done) => steps.note(&format!(
+                "pg_ctl unregister did not remove service {name} ({}): {}; the service manager \
+                 removes it",
+                done.status,
+                String::from_utf8_lossy(&done.stderr).trim()
+            )),
+            Err(e) => steps.note(&format!(
+                "cannot run {}: {e}; the service manager removes service {name}",
+                pg_ctl.display()
+            )),
+        }
     }
 
     pub(in super::super) fn unregister_all(
@@ -883,22 +986,25 @@ pub(super) mod windows {
         exe: &Path,
         steps: &mut Steps,
     ) -> Result<(), String> {
+        use super::UNREGISTER_STOP_TIMEOUT;
         let manager = manager(ServiceManagerAccess::CONNECT)?;
-        let mut server_left_alone = false;
+        // Every service is stopped before anything is removed; one that does not stop ends it.
+        let mut stopped = Vec::new();
         for (name, program) in stop_order(names) {
-            match stop_one(&manager, name, program, steps)? {
-                Stopping::Absent => continue,
-                Stopping::NotOurs => {
-                    server_left_alone |= name == names.server;
-                    continue;
-                }
-                Stopping::Stopped => {}
-                // Removed all the same: Windows marks it, and removes it once it stops.
-                Stopping::StillRunning(message) => steps.note(&format!(
-                    "{message}; it is removed anyway, and Windows takes it away once it stops"
-                )),
+            let outcome = stop_one(&manager, name, program, UNREGISTER_STOP_TIMEOUT, steps)?;
+            let running = matches!(outcome, Stopping::StillRunning(_));
+            stopped.push((name, outcome));
+            if running {
+                break;
+            }
+        }
+        let removal = super::removal(&names.server, &stopped)?;
+        for name in removal.services {
+            if name == names.postgres {
+                pg_ctl_unregister(&manager, name, exe, steps);
             }
             let Some(service) = open(&manager, name, ServiceAccess::DELETE)? else {
+                // pg_ctl unregister took it away.
                 continue;
             };
             match service.delete() {
@@ -909,7 +1015,7 @@ pub(super) mod windows {
             steps.note(&format!("removed service {name}"));
         }
         let source = &names.server;
-        if server_left_alone {
+        if !removal.event_source {
             // The event source of that name belongs with the other program's service.
             steps.note(&format!(
                 "event source {source} is left alone, as the service {source} is not ShareCraft's"
@@ -1059,6 +1165,106 @@ mod tests {
         }
         assert_eq!(stop_step(4), StopStep::Stop);
         assert_eq!(stop_step(7), StopStep::Stop);
+    }
+
+    #[test]
+    fn install_windows_unregister_waits_a_minute_for_each() {
+        assert_eq!(UNREGISTER_STOP_TIMEOUT.as_secs(), 60);
+    }
+
+    #[test]
+    fn install_windows_unregister_removes_only_what_is_ours_and_stopped() {
+        let ours = removal(
+            "ShareCraft",
+            &[
+                ("ShareCraft", Stopping::Stopped),
+                ("ShareCraftScanner", Stopping::Absent),
+                ("ShareCraftPostgreSQL", Stopping::Stopped),
+            ],
+        )
+        .unwrap();
+        assert_eq!(ours.services, ["ShareCraft", "ShareCraftPostgreSQL"]);
+        assert!(ours.event_source);
+
+        // Nothing there at all (a failed install, or a second uninstall): nothing to do, and
+        // the event source is still taken away if it is there.
+        let nothing = removal(
+            "ShareCraft",
+            &[
+                ("ShareCraft", Stopping::Absent),
+                ("ShareCraftScanner", Stopping::Absent),
+                ("ShareCraftPostgreSQL", Stopping::Absent),
+            ],
+        )
+        .unwrap();
+        assert!(nothing.services.is_empty());
+        assert!(nothing.event_source);
+
+        // A service of the server's name that is another program's keeps its event source.
+        let foreign = removal(
+            "ShareCraft",
+            &[
+                ("ShareCraft", Stopping::NotOurs),
+                ("ShareCraftScanner", Stopping::Stopped),
+                ("ShareCraftPostgreSQL", Stopping::NotOurs),
+            ],
+        )
+        .unwrap();
+        assert_eq!(foreign.services, ["ShareCraftScanner"]);
+        assert!(!foreign.event_source);
+        let scanner_foreign = removal("ShareCraft", &[("ShareCraftScanner", Stopping::NotOurs)]);
+        assert!(scanner_foreign.unwrap().event_source);
+    }
+
+    #[test]
+    fn install_windows_unregister_removes_nothing_while_one_runs() {
+        let error = removal(
+            "ShareCraft",
+            &[
+                ("ShareCraft", Stopping::Stopped),
+                (
+                    "ShareCraftScanner",
+                    Stopping::StillRunning(
+                        "service ShareCraftScanner had not stopped after 60 s".to_owned(),
+                    ),
+                ),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "service ShareCraftScanner had not stopped after 60 s, so nothing was removed: stop \
+             service ShareCraftScanner in Services, or restart Windows, and try again"
+        );
+    }
+
+    #[test]
+    fn install_windows_postgres_is_unregistered_with_its_own_pg_ctl() {
+        let exe = Path::new(r"C:\Program Files\ShareCraft\sharecraft-server.exe");
+        let own = PathBuf::from(r"C:\Program Files\ShareCraft\pgsql\bin\pg_ctl.exe");
+        let pg = r#""C:\Program Files\ShareCraft\pgsql\bin\pg_ctl.exe" runservice -N "ShareCraftPostgreSQL" -D "C:\ProgramData\ShareCraft\db" -w"#;
+        assert_eq!(pg_ctl_to_unregister(pg, exe), Some(own.clone()));
+        assert_eq!(
+            pg_ctl_to_unregister(
+                r#""C:\PROGRAM FILES\SHARECRAFT\PGSQL\BIN\PG_CTL.EXE" runservice -N x"#,
+                exe
+            ),
+            Some(own)
+        );
+        // Another folder's pg_ctl.exe, or another program, is never run: the service manager
+        // removes the service instead.
+        assert_eq!(
+            pg_ctl_to_unregister(r#""C:\Elsewhere\pgsql\bin\pg_ctl.exe" runservice"#, exe),
+            None
+        );
+        assert_eq!(
+            pg_ctl_to_unregister(
+                r#""C:\Program Files\ShareCraft\pgsql\bin\postgres.exe""#,
+                exe
+            ),
+            None
+        );
+        assert_eq!(pg_ctl_to_unregister("", exe), None);
     }
 
     #[test]

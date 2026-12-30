@@ -414,6 +414,63 @@ fn server_that_stops_is_named_with_its_log() {
     assert!(error.contains("sharecraft-2026-12-29.log"), "{error}");
 }
 
+#[test]
+fn unregister_all_nothing_registered() {
+    if !admin("unregister_all_nothing_registered") {
+        return;
+    }
+    // Names never registered: what uninstalling after a failed install or /SETUP=later finds.
+    let names = test_names();
+    unregister_all(&names).unwrap();
+    for name in [&names.server, &names.scanner, &names.postgres] {
+        assert!(service_gone(name), "{name}");
+    }
+}
+
+#[test]
+fn unregister_all_running_service() {
+    if !admin("unregister_all_running_service") {
+        return;
+    }
+    let names = test_names();
+    let _cleanup = Unregister(names.clone());
+    let logs = tempfile::tempdir().unwrap();
+    let port = free_port();
+    register(&scanner_service(&names, &program_folder(), port), false).unwrap();
+    // The scanner alone: start_all runs the scanner, then fails on the server, never made.
+    let _ = start_all(&names, false, logs.path(), Duration::from_secs(120));
+    let answer = icap_options(port);
+    assert!(answer.starts_with("ICAP/1.0 200"), "{answer}");
+
+    unregister_all(&names).unwrap();
+    assert!(service_gone(&names.scanner));
+    // Stopped, not only marked: its port is free again.
+    assert!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
+        "port {port} is still taken"
+    );
+}
+
+#[test]
+fn unregister_all_twice() {
+    if !admin("unregister_all_twice") {
+        return;
+    }
+    let names = test_names();
+    let _cleanup = Unregister(names.clone());
+    register(
+        &scanner_service(&names, &program_folder(), free_port()),
+        false,
+    )
+    .unwrap();
+    register_event_source(&names.server).unwrap();
+    unregister_all(&names).unwrap();
+    assert!(service_gone(&names.scanner));
+    assert!(!output("reg.exe", &["query", &event_source(&names.server)]).0);
+    // The second finds nothing, and is no error.
+    unregister_all(&names).unwrap();
+}
+
 /// Removes the test's firewall rules when dropped, also after a failure.
 struct RemoveRules(Vec<(String, PathBuf)>);
 
