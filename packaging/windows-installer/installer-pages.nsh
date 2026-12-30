@@ -159,6 +159,11 @@ Function RunCheck
   ${ElseIf} $ErrorText == ""
     StrCpy $ErrorText $LastLine
   ${EndIf}
+  ; A check that failed without a word would leave an empty box (final review T10-3).
+  ${If} $R0 <> 0
+  ${AndIf} $ErrorText == ""
+    StrCpy $ErrorText "The check failed (exit code $R0); see the install log."
+  ${EndIf}
   ${NSD_SetText} $UiStatus ""
   !insertmacro Buttons 1
   Push $R0
