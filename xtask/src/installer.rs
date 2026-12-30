@@ -377,47 +377,31 @@ mod tests {
         assert_eq!(makensis_version("3.10"), Some((3, 10)));
         assert_eq!(makensis_version("garbage"), None);
 
+        // Paths without a drive and a path list made by `join_paths`, so this also runs on the
+        // Linux test job (final review I1), where `:` separates the path list.
+        let variable = Path::new("nsis").join("makensis.exe");
+        let on_path = Path::new("on-path");
+        let path_list = std::env::join_paths([on_path, Path::new("other")]).unwrap();
+        let local = Path::new("Users").join("a").join("Local");
         let all = |_: &Path| true;
         let chosen = choose_makensis(
-            Some(PathBuf::from(r"D:\nsis\makensis.exe")),
-            Some(std::ffi::OsStr::new(r"C:\on-path")),
-            Some(PathBuf::from(r"C:\Users\a\AppData\Local")),
+            Some(variable.clone()),
+            Some(&path_list),
+            Some(local.clone()),
             &all,
         );
-        assert_eq!(chosen, Some(PathBuf::from(r"D:\nsis\makensis.exe")));
-        let chosen = choose_makensis(
-            None,
-            Some(std::ffi::OsStr::new(r"C:\on-path")),
-            Some(PathBuf::from(r"C:\Users\a\AppData\Local")),
-            &all,
-        );
-        assert_eq!(chosen, Some(Path::new(r"C:\on-path").join("makensis.exe")));
-        let not_on_path = |path: &Path| !path.starts_with(r"C:\on-path");
-        let chosen = choose_makensis(
-            None,
-            Some(std::ffi::OsStr::new(r"C:\on-path")),
-            Some(PathBuf::from(r"C:\Users\a\AppData\Local")),
-            &not_on_path,
-        );
+        assert_eq!(chosen, Some(variable));
+        let chosen = choose_makensis(None, Some(&path_list), Some(local.clone()), &all);
+        assert_eq!(chosen, Some(on_path.join("makensis.exe")));
+        let not_on_path = |path: &Path| !path.starts_with(on_path) && !path.starts_with("other");
+        let chosen = choose_makensis(None, Some(&path_list), Some(local.clone()), &not_on_path);
+        assert_eq!(chosen, Some(PathBuf::from(NSIS_INSTALLED)));
+        assert_eq!(NSIS_INSTALLED, r"C:\Program Files (x86)\NSIS\makensis.exe");
+        let only_tauri = |path: &Path| path.starts_with("Users");
+        let chosen = choose_makensis(None, None, Some(local.clone()), &only_tauri);
         assert_eq!(
             chosen,
-            Some(PathBuf::from(r"C:\Program Files (x86)\NSIS\makensis.exe"))
-        );
-        let only_tauri = |path: &Path| path.starts_with(r"C:\Users");
-        let chosen = choose_makensis(
-            None,
-            None,
-            Some(PathBuf::from(r"C:\Users\a\AppData\Local")),
-            &only_tauri,
-        );
-        assert_eq!(
-            chosen,
-            Some(
-                Path::new(r"C:\Users\a\AppData\Local")
-                    .join("tauri")
-                    .join("NSIS")
-                    .join("makensis.exe")
-            )
+            Some(local.join("tauri").join("NSIS").join("makensis.exe"))
         );
         assert_eq!(choose_makensis(None, None, None, &|_| false), None);
     }
