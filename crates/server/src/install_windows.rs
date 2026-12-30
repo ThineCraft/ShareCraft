@@ -38,6 +38,10 @@ use time::{Date, OffsetDateTime};
 
 #[cfg(windows)]
 mod acl;
+#[cfg(all(windows, test))]
+pub(crate) use acl::apply as apply_for_tests;
+#[cfg(windows)]
+pub(crate) use acl::create_private_file;
 pub mod bring_over;
 pub mod firewall;
 #[cfg(windows)]
@@ -89,7 +93,7 @@ impl Names {
     pub fn installed() -> Names {
         Names {
             server: "ShareCraft".to_owned(),
-            postgres: "ShareCraftPostgreSQL".to_owned(),
+            postgres: crate::setup::own_postgres::POSTGRES_SERVICE.to_owned(),
             scanner: "ShareCraftScanner".to_owned(),
         }
     }
@@ -130,7 +134,8 @@ impl StatePart {
 ///
 /// The state folder is owned by Administrators and inherits nothing: SYSTEM and Administrators
 /// have full control of everything in it, the server may read the files directly in it (the
-/// settings file) but not the folders below, and PostgreSQL may look into it to reach `db`. The
+/// settings file) but not the folders below, and PostgreSQL may only pass through it to reach
+/// `db` (`FILE_TRAVERSE`; listing it would fail setup's check of the folder, final review C1). The
 /// parts inherit that and add: PostgreSQL full control of `db`, the server change rights on
 /// `data` and `logs`.
 #[must_use]
@@ -143,7 +148,7 @@ pub fn state_sddl(
     match part {
         StatePart::Root => format!(
             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;0x1200a9;;;{server})\
-             (A;;0x1200a9;;;{postgres})"
+             (A;;0x100020;;;{postgres})"
         ),
         StatePart::Db => {
             let mut sddl = format!("O:BAD:(A;OICI;FA;;;{postgres})");
@@ -733,7 +738,7 @@ mod tests {
             assert_eq!(
                 state_sddl(StatePart::Root, SERVER, POSTGRES, installer),
                 "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;0x1200a9;;;S-1-5-80-1)\
-                 (A;;0x1200a9;;;S-1-5-80-2)"
+                 (A;;0x100020;;;S-1-5-80-2)"
             );
             for part in [StatePart::Data, StatePart::Logs] {
                 assert_eq!(
@@ -751,6 +756,19 @@ mod tests {
             state_sddl(StatePart::Db, SERVER, POSTGRES, Some(ADMIN)),
             "O:BAD:(A;OICI;FA;;;S-1-5-80-2)(A;OICI;FA;;;S-1-5-21-1-2-3-500)"
         );
+    }
+
+    // Final review C1: PostgreSQL may pass through the state folder to reach `db`, but neither
+    // list it nor read the settings file, so setup's check of the folder accepts it.
+    #[test]
+    fn install_windows_postgres_only_passes_through_the_state_folder() {
+        let root = state_sddl(StatePart::Root, SERVER, POSTGRES, None);
+        let entry = root
+            .split('(')
+            .find(|entry| entry.ends_with(";S-1-5-80-2)"))
+            .unwrap();
+        // FILE_TRAVERSE and SYNCHRONIZE, no inheritance: nothing that reads.
+        assert_eq!(entry, "A;;0x100020;;;S-1-5-80-2)");
     }
 
     #[test]

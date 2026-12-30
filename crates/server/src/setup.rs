@@ -1059,7 +1059,8 @@ fn check_made_cluster(cluster: &OwnPostgres) -> Result<(), String> {
 /// `judge_readers`), one that holds a database or anything else. Whether it is there already.
 fn check_new_cluster(cluster: &OwnPostgres, judge_readers: bool) -> Result<bool, String> {
     if judge_readers {
-        own_postgres::check_private_folder(&cluster.data)?;
+        // The installer gives PostgreSQL's service full control of the cluster's folder.
+        own_postgres::check_private_folder(&cluster.data, &[own_postgres::POSTGRES_SERVICE])?;
     }
     if cluster.is_made() {
         return Err(format!(

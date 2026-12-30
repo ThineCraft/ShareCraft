@@ -212,7 +212,8 @@ pub fn dacl_entries(path: &amp;Path) -&gt; std::io::Result&lt;Vec&lt;(String, u3
 //   without --final: installer_access = true; --final: false.
 // Every action appends its steps to &lt;state&gt;\logs\install-YYYY-MM-DD.log and prints them; exit 1 with the message last on failure.</pre>
 <p>The exact SDDL (owner Administrators; the root&rsquo;s DACL protected, the parts inherit from it and add):</p>
-<pre>Root  O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;0x1200a9;;;&lt;server&gt;)(A;;0x1200a9;;;&lt;postgres&gt;)
+<pre>Root  O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OINP;0x1200a9;;;&lt;server&gt;)(A;;0x100020;;;&lt;postgres&gt;)
+      (amended by final review C1: PostgreSQL only passes through the root, 0x100020 = traverse + synchronize; listing it failed setup&rsquo;s folder check)
 Db    D:(A;OICI;FA;;;&lt;postgres&gt;)            plus (A;OICI;FA;;;&lt;installer&gt;) while installer_access
 Data  D:(A;OICI;0x1301bf;;;&lt;server&gt;)
 Logs  D:(A;OICI;0x1301bf;;;&lt;server&gt;)</pre>

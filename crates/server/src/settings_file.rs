@@ -152,7 +152,7 @@ fn entries(text: &str) -> impl Iterator<Item = (&str, u32)> {
 #[cfg(windows)]
 pub fn other_reader(path: &Path) -> std::io::Result<Option<String>> {
     let folder = std::fs::metadata(path)?.is_dir();
-    acl_windows::other_reader(path, folder)
+    acl_windows::other_reader(path, folder, &[])
 }
 
 /// Sets the variables of the settings file `path` that are not set already, after

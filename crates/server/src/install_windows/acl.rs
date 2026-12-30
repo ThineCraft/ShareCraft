@@ -11,20 +11,36 @@ use std::path::Path;
 use std::ptr::null_mut;
 
 use crate::settings_file::acl_windows::{Local, account_name, sid_text};
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    SE_FILE_OBJECT,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-    UNPROTECTED_DACL_SECURITY_INFORMATION,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAce, CreatePrivateObjectSecurityEx,
+    DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity, GENERIC_MAPPING,
+    GROUP_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
+    GetTokenInformation, INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT,
+    SEF_DEFAULT_GROUP_FROM_PARENT, SEF_DEFAULT_OWNER_FROM_PARENT, SetKernelObjectSecurity,
+    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorGroup,
+    SetSecurityDescriptorOwner, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+};
+
+/// `SECURITY_DESCRIPTOR_REVISION` (in a part of `windows-sys` not otherwise needed).
+const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// `path` as a NUL-terminated UTF-16 name.
@@ -105,37 +121,148 @@ pub(super) fn owner(path: &Path) -> io::Result<(String, Option<String>)> {
     Ok((sid_text(owner)?, account_name(owner)))
 }
 
-/// Sets the access list of `path`, and its owner when `sddl` names one, to those of `sddl`. A
-/// protected access list (`D:P`) drops what `path` inherited; any other keeps inheriting from
-/// its folder. Windows passes the change on to what `path` holds.
-pub(super) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
+/// Makes the new file `path` (`CREATE_NEW`) with the owner and access list of `sddl` from the
+/// start, open for writing. The handle may write whatever the access list says: Windows grants
+/// the creator what it asked for.
+pub(crate) fn create_private_file(path: &Path, sddl: &str) -> io::Result<std::fs::File> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     let name = wide_path(path)?;
-    let held = descriptor(sddl)?;
-    let descriptor = held.0;
-    let (mut present, mut defaulted) = (0, 0);
-    let mut dacl: *mut ACL = null_mut();
-    // SAFETY: `descriptor` is the live descriptor made above; the out pointers are valid.
+    let descriptor = descriptor(sddl)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: 0,
+    };
+    // SAFETY: `name` is NUL-terminated; `attributes` points to the live descriptor and both live
+    // until the call returns; no template.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &raw const attributes,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the handle was just opened, is valid, and nothing else owns it.
+    Ok(std::fs::File::from(unsafe {
+        OwnedHandle::from_raw_handle(handle)
+    }))
+}
+
+/// A handle Windows opened, closed when dropped.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by `open_own` and is not used after this.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// `error` with `path` in front, so a failure deep in a folder says where.
+fn at(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// Opens `path` itself, never what a junction or link there leads to
+/// (`FILE_FLAG_OPEN_REPARSE_POINT`), for `access`; with `pin`, no one may delete or rename it
+/// while it is open, so a folder cannot be swapped for a junction while what it holds is
+/// changed. Answers the handle and the file's attributes.
+fn open_own(path: &Path, access: u32, pin: bool) -> io::Result<(Handle, u32)> {
+    let name = wide_path(path)?;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | if pin { 0 } else { FILE_SHARE_DELETE };
+    // SAFETY: `name` is NUL-terminated and lives until the call returns; no security attributes
+    // and no template.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = Handle(handle);
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open and `information` is valid for a write.
+    if unsafe { GetFileInformationByHandle(handle.0, &raw mut information) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((handle, information.dwFileAttributes))
+}
+
+/// The owner, group and access list of the open file `handle`, as a self-relative descriptor in
+/// a buffer aligned for it.
+fn read_descriptor(handle: &Handle) -> io::Result<Vec<u64>> {
+    let what = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut needed = 0_u32;
+    // SAFETY: asking for the size alone; nothing is written but `needed`.
+    unsafe { GetKernelObjectSecurity(handle.0, what, null_mut(), 0, &raw mut needed) };
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0_u64; (needed as usize).div_ceil(8)];
+    let length = u32::try_from(buffer.len() * 8).map_err(io::Error::other)?;
+    // SAFETY: the buffer is `length` bytes, valid for writes.
     if unsafe {
-        GetSecurityDescriptorDacl(
-            descriptor,
-            &raw mut present,
-            &raw mut dacl,
-            &raw mut defaulted,
+        GetKernelObjectSecurity(
+            handle.0,
+            what,
+            buffer.as_mut_ptr().cast(),
+            length,
+            &raw mut needed,
         )
     } == 0
     {
         return Err(io::Error::last_os_error());
     }
-    if present == 0 || dacl.is_null() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the permissions name no access list",
-        ));
-    }
-    let mut owner: PSID = null_mut();
-    // SAFETY: as above.
-    if unsafe { GetSecurityDescriptorOwner(descriptor, &raw mut owner, &raw mut defaulted) } == 0 {
+    Ok(buffer)
+}
+
+/// The owner, group and access list of the descriptor `descriptor` (pointers into it, null when
+/// it has none), and whether its access list is protected from inheriting.
+struct Parts {
+    owner: PSID,
+    group: PSID,
+    dacl: *mut ACL,
+    protected: bool,
+}
+
+fn parts(descriptor: PSECURITY_DESCRIPTOR) -> io::Result<Parts> {
+    let (mut present, mut defaulted) = (0, 0);
+    let mut parts = Parts {
+        owner: null_mut(),
+        group: null_mut(),
+        dacl: null_mut(),
+        protected: false,
+    };
+    // SAFETY: `descriptor` is a live descriptor; the out pointers are valid for writes.
+    let read = unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor,
+            &raw mut present,
+            &raw mut parts.dacl,
+            &raw mut defaulted,
+        ) != 0
+            && GetSecurityDescriptorOwner(descriptor, &raw mut parts.owner, &raw mut defaulted) != 0
+            && GetSecurityDescriptorGroup(descriptor, &raw mut parts.group, &raw mut defaulted) != 0
+    };
+    if !read {
         return Err(io::Error::last_os_error());
+    }
+    if present == 0 {
+        parts.dacl = null_mut();
     }
     let (mut control, mut revision) = (0_u16, 0_u32);
     // SAFETY: as above.
@@ -143,30 +270,259 @@ pub(super) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
     {
         return Err(io::Error::last_os_error());
     }
-    let mut what = DACL_SECURITY_INFORMATION
-        | if control & SE_DACL_PROTECTED == 0 {
-            UNPROTECTED_DACL_SECURITY_INFORMATION
-        } else {
-            PROTECTED_DACL_SECURITY_INFORMATION
-        };
-    if !owner.is_null() {
-        what |= OWNER_SECURITY_INFORMATION;
+    parts.protected = control & SE_DACL_PROTECTED != 0;
+    Ok(parts)
+}
+
+/// An absolute descriptor made here, and the access list it points to.
+struct Creator {
+    descriptor: Vec<u64>,
+    _dacl: Vec<u64>,
+}
+
+impl Creator {
+    fn as_ptr(&mut self) -> PSECURITY_DESCRIPTOR {
+        self.descriptor.as_mut_ptr().cast()
     }
-    // SAFETY: `name` is NUL-terminated; `owner` (null or not asked for) and `dacl` point into the
-    // live descriptor; group and audit list are not set.
-    let code = unsafe {
-        SetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            what,
-            owner,
-            null_mut(),
-            dacl,
-            null_mut(),
-        )
+}
+
+/// A descriptor with `owner` and `group` (each may be null) and the entries of `dacl` (none if
+/// it is null), without those it inherited when `explicit_only`, protected when `protected`:
+/// what a file's permissions are made from before what its folder passes on is added.
+fn creator(
+    owner: PSID,
+    group: PSID,
+    dacl: *const ACL,
+    explicit_only: bool,
+    protected: bool,
+) -> io::Result<Creator> {
+    let mut entries: Vec<(*const c_void, u32)> = Vec::new();
+    let mut revision = ACL_REVISION;
+    if !dacl.is_null() {
+        // SAFETY: `dacl` is a live access list.
+        let (count, list_revision) = unsafe { ((*dacl).AceCount, (*dacl).AclRevision) };
+        revision = u32::from(list_revision).max(ACL_REVISION);
+        for index in 0..u32::from(count) {
+            let mut entry: *mut c_void = null_mut();
+            // SAFETY: `dacl` is a valid access list and `entry` is valid for a write.
+            if unsafe { GetAce(dacl, index, &raw mut entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: every entry starts with a header, and `GetAce` returned one of this list.
+            let header = unsafe { *entry.cast::<ACE_HEADER>() };
+            if explicit_only && u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+                continue;
+            }
+            entries.push((entry.cast_const(), u32::from(header.AceSize)));
+        }
+    }
+    let size = size_of::<ACL>()
+        + entries
+            .iter()
+            .map(|(_, size)| *size as usize)
+            .sum::<usize>();
+    let mut list = vec![0_u64; size.div_ceil(8)];
+    let list_size = u32::try_from(list.len() * 8).map_err(io::Error::other)?;
+    let list_ptr: *mut ACL = list.as_mut_ptr().cast();
+    // SAFETY: `list` is `list_size` bytes, aligned for an access list.
+    if unsafe { InitializeAcl(list_ptr, list_size, revision) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for (entry, size) in entries {
+        // SAFETY: `entry` is an entry of `size` bytes in the live `dacl`; the list has room for
+        // all of them; `u32::MAX` adds at the end.
+        if unsafe { AddAce(list_ptr, revision, u32::MAX, entry, size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let mut made = Creator {
+        descriptor: vec![0_u64; size_of::<SECURITY_DESCRIPTOR>().div_ceil(8)],
+        _dacl: list,
     };
-    if code != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    let descriptor = made.as_ptr();
+    // SAFETY: `descriptor` is a buffer large enough for an absolute descriptor; owner, group
+    // and access list point to memory that outlives it (the caller's descriptors and `_dacl`).
+    let built = unsafe {
+        InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) != 0
+            && SetSecurityDescriptorOwner(descriptor, owner, 0) != 0
+            && SetSecurityDescriptorGroup(descriptor, group, 0) != 0
+            && SetSecurityDescriptorDacl(descriptor, 1, list_ptr, 0) != 0
+            && (!protected
+                || SetSecurityDescriptorControl(descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+                    != 0)
+    };
+    if !built {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(made)
+}
+
+/// A descriptor `CreatePrivateObjectSecurityEx` made, freed when dropped.
+struct Private(PSECURITY_DESCRIPTOR);
+
+impl Drop for Private {
+    fn drop(&mut self) {
+        // SAFETY: the descriptor was made by `CreatePrivateObjectSecurityEx` and is not used
+        // after this.
+        unsafe { DestroyPrivateObjectSecurity(&raw const self.0) };
+    }
+}
+
+/// The descriptor of a file (a folder when `folder`) made from `creator` in a folder with the
+/// descriptor `parent`: `creator`'s own entries, then those `parent` passes on (none if
+/// `creator` is protected), marked inherited.
+fn inherited(
+    parent: PSECURITY_DESCRIPTOR,
+    creator: PSECURITY_DESCRIPTOR,
+    folder: bool,
+) -> io::Result<Private> {
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: FILE_ALL_ACCESS,
+    };
+    let flags = SEF_DACL_AUTO_INHERIT
+        | SEF_AVOID_OWNER_CHECK
+        | SEF_AVOID_PRIVILEGE_CHECK
+        | SEF_DEFAULT_OWNER_FROM_PARENT
+        | SEF_DEFAULT_GROUP_FROM_PARENT;
+    let mut made: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: both descriptors are live; `made` and `mapping` are valid; no object type and no
+    // token (owner and group come from `creator` or `parent`).
+    if unsafe {
+        CreatePrivateObjectSecurityEx(
+            parent,
+            creator,
+            &raw mut made,
+            std::ptr::null(),
+            i32::from(folder),
+            flags,
+            null_mut(),
+            &raw const mapping,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Private(made))
+}
+
+/// Sets the access list of the open file `handle`, and its owner when `owner`, to those of
+/// `descriptor`, on that file alone: `SetKernelObjectSecurity` passes nothing on.
+fn set(handle: &Handle, descriptor: PSECURITY_DESCRIPTOR, owner: bool) -> io::Result<()> {
+    let what = DACL_SECURITY_INFORMATION | if owner { OWNER_SECURITY_INFORMATION } else { 0 };
+    // SAFETY: the handle is open with `WRITE_DAC` (and `WRITE_OWNER` when `owner`); the
+    // descriptor is live.
+    if unsafe { SetKernelObjectSecurity(handle.0, what, descriptor) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Sets the access list of `path`, and its owner when `sddl` names one, to those of `sddl`. A
+/// protected access list (`D:P`) drops what `path` inherited; any other keeps inheriting from
+/// its folder. The change is passed on to what `path` holds as Windows would, but never through
+/// a junction or link (final review I3): this walks the folders itself, holding each open so it
+/// cannot be swapped for a junction meanwhile, and leaves every reparse point, and what it leads
+/// to, as it is. A file or folder below that inherits nothing (protected) is left as it is.
+pub(crate) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
+    let wanted = descriptor(sddl)?;
+    let wanted_parts = parts(wanted.0)?;
+    if wanted_parts.dacl.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the permissions name no access list",
+        ));
+    }
+    let set_owner = !wanted_parts.owner.is_null();
+    let access = READ_CONTROL | WRITE_DAC | if set_owner { WRITE_OWNER } else { 0 };
+    let (top, attributes) = open_own(path, access, true).map_err(|e| at(path, &e))?;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a junction or link", path.display()),
+        ));
+    }
+    let mut current = read_descriptor(&top).map_err(|e| at(path, &e))?;
+    let current_parts = parts(current.as_mut_ptr().cast())?;
+    let parent_path = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no folder above it", path.display()),
+        )
+    })?;
+    let (parent, _) =
+        open_own(parent_path, READ_CONTROL, false).map_err(|e| at(parent_path, &e))?;
+    let mut parent = read_descriptor(&parent).map_err(|e| at(parent_path, &e))?;
+    let owner = if set_owner {
+        wanted_parts.owner
+    } else {
+        current_parts.owner
+    };
+    let mut made = creator(
+        owner,
+        current_parts.group,
+        wanted_parts.dacl,
+        false,
+        wanted_parts.protected,
+    )?;
+    let folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let new = inherited(parent.as_mut_ptr().cast(), made.as_ptr(), folder)?;
+    set(&top, new.0, set_owner).map_err(|e| at(path, &e))?;
+    if folder {
+        pass_on(&top, path)?;
+    }
+    Ok(())
+}
+
+/// Passes the access list of the folder `folder`, open as `handle`, on to what it holds, and
+/// on down: every file and folder keeps its own entries and gets those its folder passes on.
+/// Reparse points are neither changed nor entered; protected ones are left as they are.
+fn pass_on(handle: &Handle, folder: &Path) -> io::Result<()> {
+    let mut parent = read_descriptor(handle).map_err(|e| at(folder, &e))?;
+    for entry in std::fs::read_dir(folder).map_err(|e| at(folder, &e))? {
+        let path = entry.map_err(|e| at(folder, &e))?.path();
+        let access = READ_CONTROL | WRITE_DAC;
+        let (child, attributes) = match open_own(&path, access, true) {
+            Ok(opened) => opened,
+            // Gone meanwhile: nothing to set.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // A file another program holds open and lets be deleted (PostgreSQL does): it need
+            // not be pinned, only a folder does.
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()) => {
+                let (child, attributes) =
+                    open_own(&path, access, false).map_err(|e| at(&path, &e))?;
+                if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                    && attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                {
+                    return Err(at(&path, &e));
+                }
+                (child, attributes)
+            }
+            Err(e) => return Err(at(&path, &e)),
+        };
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            continue;
+        }
+        let mut current = read_descriptor(&child).map_err(|e| at(&path, &e))?;
+        let current_parts = parts(current.as_mut_ptr().cast())?;
+        if current_parts.protected {
+            continue;
+        }
+        let mut made = creator(
+            current_parts.owner,
+            current_parts.group,
+            current_parts.dacl,
+            true,
+            false,
+        )?;
+        let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let new = inherited(parent.as_mut_ptr().cast(), made.as_ptr(), is_folder)?;
+        set(&child, new.0, false).map_err(|e| at(&path, &e))?;
+        if is_folder {
+            pass_on(&child, &path)?;
+        }
     }
     Ok(())
 }
@@ -270,5 +626,168 @@ mod tests {
         let tls = super::super::tls_files::tls_sddl(&server);
         assert!(descriptor(&tls).is_ok(), "{tls}");
         assert!(descriptor("D:(A;;XX;;;nonsense)").is_err());
+    }
+
+    /// A folder on NTFS (H: here, the runner's temporary folder elsewhere) for real permissions.
+    fn ntfs_temp() -> tempfile::TempDir {
+        if Path::new(r"H:\").is_dir() {
+            tempfile::tempdir_in(r"H:\").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        }
+    }
+
+    fn protected(path: &Path) -> bool {
+        let (handle, _) = open_own(path, READ_CONTROL, false).unwrap();
+        let mut buffer = read_descriptor(&handle).unwrap();
+        parts(buffer.as_mut_ptr().cast()).unwrap().protected
+    }
+
+    fn mklink_junction(link: &Path, target: &Path) {
+        let done = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    const OTHER: &str = "S-1-5-80-1";
+    const PG: &str = "S-1-5-80-2";
+
+    // Final review I3: the permissions are passed on as Windows would (own entries kept, the
+    // folder's added as inherited), but never through a junction: what it leads to is left as
+    // it was. Only this test's own folders change.
+    #[test]
+    fn install_windows_apply_passes_on_but_never_through_a_junction() {
+        let temp = ntfs_temp();
+        let me = current_user_sid().unwrap();
+        let top = temp.path().join("top");
+        let sub = top.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("file.txt"), "x").unwrap();
+        // An entry of the file's own, which stays.
+        apply(&sub.join("file.txt"), "D:(A;;FR;;;S-1-5-32-545)").unwrap();
+        let target = temp.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("kept.txt"), "kept").unwrap();
+        let link = sub.join("link");
+        mklink_junction(&link, &target);
+        let before = (
+            dacl_entries(&target).unwrap(),
+            dacl_entries(&target.join("kept.txt")).unwrap(),
+        );
+
+        let root = format!(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})(A;OINP;0x1200a9;;;{OTHER})"
+        );
+        for _ in 0..2 {
+            apply(&top, &root).unwrap();
+            apply(&sub, &format!("D:(A;OICI;FA;;;{PG})")).unwrap();
+        }
+        assert!(protected(&top));
+        assert!(!protected(&sub));
+        let entries = dacl_entries(&sub).unwrap();
+        // Its own entry, then those of `top` it inherits (OI|CI|inherited); the OI|NP entry
+        // reaches the files directly in `top` only.
+        assert_eq!(
+            entries,
+            vec![
+                (PG.to_owned(), FILE_ALL_ACCESS, 0x03),
+                ("S-1-5-18".to_owned(), FILE_ALL_ACCESS, 0x13),
+                ("S-1-5-32-544".to_owned(), FILE_ALL_ACCESS, 0x13),
+                (me.clone(), FILE_ALL_ACCESS, 0x13),
+            ]
+        );
+        let file = dacl_entries(&sub.join("file.txt")).unwrap();
+        assert_eq!(
+            file,
+            vec![
+                ("S-1-5-32-545".to_owned(), FILE_GENERIC_READ, 0x00),
+                (PG.to_owned(), FILE_ALL_ACCESS, 0x10),
+                ("S-1-5-18".to_owned(), FILE_ALL_ACCESS, 0x10),
+                ("S-1-5-32-544".to_owned(), FILE_ALL_ACCESS, 0x10),
+                (me.clone(), FILE_ALL_ACCESS, 0x10),
+            ]
+        );
+        let after = (
+            dacl_entries(&target).unwrap(),
+            dacl_entries(&target.join("kept.txt")).unwrap(),
+        );
+        assert_eq!(after, before, "the permissions went through the junction");
+        for (sid, ..) in after.0.iter().chain(&after.1) {
+            assert!(sid != PG && sid != OTHER, "{after:?}");
+        }
+        // A junction at the top is refused.
+        let error = apply(&link, &root).unwrap_err();
+        assert!(error.to_string().contains("junction"), "{error}");
+        assert_eq!(
+            (
+                dacl_entries(&target).unwrap(),
+                dacl_entries(&target.join("kept.txt")).unwrap()
+            ),
+            before
+        );
+        // The junction goes, not what it leads to.
+        std::fs::remove_dir(&link).unwrap();
+        assert!(target.join("kept.txt").is_file());
+    }
+
+    // Final review I3, db's `prepare --final`: an entry taken off a folder goes from what it
+    // holds too.
+    #[test]
+    fn install_windows_apply_takes_an_entry_off_what_the_folder_holds() {
+        let temp = ntfs_temp();
+        let me = current_user_sid().unwrap();
+        let top = temp.path().join("top");
+        let db = top.join("db");
+        std::fs::create_dir_all(db.join("base")).unwrap();
+        std::fs::write(db.join("base").join("1"), "x").unwrap();
+        apply(
+            &top,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"),
+        )
+        .unwrap();
+        apply(&db, &format!("D:(A;OICI;FA;;;{PG})(A;OICI;FA;;;{OTHER})")).unwrap();
+        let file = db.join("base").join("1");
+        assert!(
+            dacl_entries(&file)
+                .unwrap()
+                .iter()
+                .any(|(sid, ..)| sid == OTHER)
+        );
+        apply(&db, &format!("D:(A;OICI;FA;;;{PG})")).unwrap();
+        for path in [db.clone(), db.join("base"), file] {
+            let entries = dacl_entries(&path).unwrap();
+            assert!(entries.iter().all(|(sid, ..)| sid != OTHER), "{entries:?}");
+            assert!(entries.iter().any(|(sid, ..)| sid == PG), "{entries:?}");
+        }
+    }
+
+    // Final review C2: the file is made with exactly the permissions given.
+    #[test]
+    fn install_windows_private_file_has_its_permissions_from_the_start() {
+        use std::io::Write;
+        let temp = ntfs_temp();
+        let me = current_user_sid().unwrap();
+        let path = temp.path().join("secret");
+        let mut file =
+            create_private_file(&path, &format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{me})"))
+                .unwrap();
+        file.write_all(b"written").unwrap();
+        drop(file);
+        assert!(protected(&path));
+        assert_eq!(
+            dacl_entries(&path).unwrap(),
+            vec![
+                ("S-1-5-18".to_owned(), FILE_ALL_ACCESS, 0),
+                ("S-1-5-32-544".to_owned(), FILE_ALL_ACCESS, 0),
+                (me, FILE_GENERIC_READ, 0),
+            ]
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"written");
+        // Never over a file that is there.
+        assert!(create_private_file(&path, "D:P(A;;FA;;;SY)").is_err());
     }
 }

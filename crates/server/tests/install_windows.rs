@@ -338,6 +338,142 @@ fn prepare_twice_same() {
     assert_eq!(all_entries(&state), first);
 }
 
+/// Stops the test's PostgreSQL cluster in `data` if it still runs when dropped, also after a
+/// failure, so the temporary folder can go.
+struct StopCluster {
+    pg_ctl: PathBuf,
+    data: PathBuf,
+}
+
+impl Drop for StopCluster {
+    fn drop(&mut self) {
+        if self.data.join("postmaster.pid").exists() {
+            let _ = std::process::Command::new(&self.pg_ctl)
+                .args(["stop", "-m", "immediate", "-w", "-D"])
+                .arg(&self.data)
+                .output();
+        }
+    }
+}
+
+// Final review C1 and C2: setup with ShareCraft's own PostgreSQL accepts the state folder
+// prepare made (PostgreSQL may only pass through its root, and owns db), and initdb, which runs
+// with a restricted token, can read the password file. Then prepare --final as the installer
+// runs it. No service is made: the accounts are only named in permissions.
+#[test]
+fn setup_own_in_prepared_state() {
+    if !admin("setup_own_in_prepared_state") {
+        return;
+    }
+    let pg_root = std::env::var_os("PGROOT").expect("PGROOT must name the runner's PostgreSQL");
+    let bin = PathBuf::from(pg_root).join("bin");
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("ShareCraft");
+    // Setup's checks know the installed services' accounts.
+    let installed = Names::installed();
+    let names = Names {
+        server: installed.server,
+        postgres: installed.postgres,
+        ..test_names()
+    };
+    prepare(&state, &names, true).unwrap();
+    let db = state.join("db");
+    let _stop = StopCluster {
+        pg_ctl: bin.join("pg_ctl.exe"),
+        data: db.clone(),
+    };
+    let settings = state.join("sharecraft.env");
+    let port = free_port().to_string();
+    let done = std::process::Command::new(env!("CARGO_BIN_EXE_sharecraft-server"))
+        .arg("setup")
+        .arg("--settings")
+        .arg(&settings)
+        .args(["--database", "own", "--pg-bin"])
+        .arg(&bin)
+        .arg("--pg-data")
+        .arg(&db)
+        .arg("--data")
+        .arg(state.join("data"))
+        .args(["--pg-port", &port, "--no-admin"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    // Setup prints no password and no database address.
+    assert!(
+        done.status.success(),
+        "setup failed:\n{}\n{}",
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
+    );
+    assert!(db.join("PG_VERSION").is_file());
+    server::settings_file::check_private(&settings).unwrap();
+    // The password file went.
+    let left: Vec<String> = std::fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".initdb-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    prepare(&state, &names, false).unwrap();
+    let me = current_user_sid();
+    for path in [db.clone(), db.join("PG_VERSION"), db.join("base")] {
+        let entries = dacl_entries(&path).unwrap();
+        assert!(entries.iter().all(|(sid, ..)| *sid != me), "{entries:?}");
+    }
+}
+
+// Final review I3: every install and upgrade runs prepare --final again, which sets the
+// permissions of the state folder and what it holds. A junction the server's account made in
+// data must not carry them to where it leads.
+#[test]
+fn rerun_never_follows_a_junction_in_data() {
+    if !admin("rerun_never_follows_a_junction_in_data") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("ShareCraft");
+    let names = test_names();
+    prepare(&state, &names, true).unwrap();
+    // A folder elsewhere with permissions of its own: an entry for Users besides what it
+    // inherits.
+    let target = temp.path().join("elsewhere");
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("kept.txt"), "kept").unwrap();
+    run(
+        "icacls.exe",
+        &[
+            target.to_str().unwrap(),
+            "/grant",
+            "*S-1-5-32-545:(OI)(CI)R",
+        ],
+    );
+    let link = state.join("data").join("link");
+    run(
+        "cmd.exe",
+        &[
+            "/c",
+            "mklink",
+            "/J",
+            link.to_str().unwrap(),
+            target.to_str().unwrap(),
+        ],
+    );
+    let before = (
+        dacl_entries(&target).unwrap(),
+        dacl_entries(&target.join("kept.txt")).unwrap(),
+    );
+    prepare(&state, &names, false).unwrap();
+    prepare(&state, &names, false).unwrap();
+    let after = (
+        dacl_entries(&target).unwrap(),
+        dacl_entries(&target.join("kept.txt")).unwrap(),
+    );
+    // The junction goes, not what it leads to.
+    std::fs::remove_dir(&link).unwrap();
+    assert_eq!(after, before, "the permissions went through the junction");
+}
+
 /// Runs `program` with `args`: whether it succeeded, and what it printed.
 fn output(program: &str, args: &[&str]) -> (bool, String) {
     let done = std::process::Command::new(program)
