@@ -54,11 +54,18 @@ From an elevated PowerShell, run `setup` with the option to change, for example:
 & "C:\Program Files\ShareCraft\sharecraft-server.exe" --settings "C:\ProgramData\ShareCraft\sharecraft.env" setup --public-address https://share.example.com
 ```
 
+`--public-address` on its own changes the address and leaves HTTPS as it was. On an install that was only on this computer, that means HTTPS from a proxy or tunnel in front. For HTTPS by ShareCraft itself with Let's Encrypt, add `--https acme`.
+
 Then run the installer again, which restarts the services and sets the firewall rules to match.
+
+To switch to your own certificate, do these two steps in this order:
+
+1. Run `setup` with `--https files --tls-cert "C:\path\certificate.pem" --tls-key "C:\path\key.pem"`.
+2. Run the installer with `/CERT="C:\path\certificate.pem" /KEY="C:\path\key.pem"`. It copies the files into `C:\ProgramData\ShareCraft\tls`, where the service can read them. The installer refuses these files until step 1 has been done.
 
 #### Upgrading
 
-Run the newer installer. It asks no questions about the database or address, stops the services, replaces the program and starts them again. Your settings and data are not touched. If the upgrade fails early, the old version is started again; if it fails later, the message says to run the installer again. An older installer refuses to install over a newer ShareCraft. Back up `C:\ProgramData\ShareCraft` (with the services stopped), or your own database and the `data` folder, before upgrading.
+Run the newer installer. It asks no questions about the database or address, stops the services, replaces the program and starts them again. The new version updates the database when it starts. If the upgrade fails early, the old version is started again; if it fails later, the message says to run the installer again. An older installer refuses to install over a newer ShareCraft. Back up `C:\ProgramData\ShareCraft` (with the services stopped), or your own database and the `data` folder, before upgrading.
 
 #### Removing
 
@@ -88,13 +95,15 @@ $p.ExitCode   # 0 done, 2 failed or refused, 3 a newer ShareCraft is installed
 | `/BRINGOVER=` | The folder of a zip install to bring over |
 | `/BRINGOVERUSER=` | The Windows account of that install, checked against yours |
 
+`/DATABASE`, `/ADDRESS`, `/PUBLIC`, `/PROXIES`, `/TLS`, `/EMAIL` and `/LIVEEDITORS` apply to a first setup only. On an upgrade, or a reinstall over kept data, they are ignored: only `/CERT` and `/KEY` act then.
+
 A silent install takes no passwords, so it makes no administrator. Add one afterwards from an elevated PowerShell (it asks for the password):
 
 ```powershell
 & "C:\Program Files\ShareCraft\sharecraft-server.exe" --settings "C:\ProgramData\ShareCraft\sharecraft.env" add-user --email you@example.com --name "Your Name" --admin
 ```
 
-`/SETUP=later` copies the program, adds the Apps & features entry and prepares `C:\ProgramData\ShareCraft`, but installs no services and starts nothing. Run the installer again to finish. A silent install that uses a database you already have must use `/SETUP=later`, and you finish it by running the installer without `/S`, which asks for the database password.
+`/SETUP=later` copies the program, adds the Apps & features entry and prepares `C:\ProgramData\ShareCraft`, but installs no services and starts nothing. Run the installer again to finish. A silent install that uses a database you already have must use `/SETUP=later`, and you finish it by running the installer without `/S`: choose **A PostgreSQL I already have** (or pass `/DATABASE=existing` again), and it asks for the database password.
 
 #### Bringing over a zip install
 
@@ -104,12 +113,13 @@ The installer can take over a ShareCraft that you installed from the zip package
 - The old ShareCraft is stopped and its database and files are **copied**, not moved. The old folders are kept; delete them once you have checked the new install. Allow disk space for the copy.
 - Its start-at-sign-in shortcut and Start-menu entry are moved aside (renamed to `.lnk.off`).
 - The database must be from the same PostgreSQL major version as the installer carries.
-- If bringing over fails, nothing is brought over and the old ShareCraft is left stopped: start it again from the Start menu.
+- If the installer refuses at its checks, the old ShareCraft is left running as it was. If bringing over fails after stopping it has begun, nothing is brought over and it stays stopped: start it again from the Start menu.
 - File-share libraries that have no stored share login are listed. They stop working until each has one.
 
 ### Linux
 
 To be written; there is no Linux installer yet.
+
 ## Planned scope
 
 ShareCraft is intended to bring together the core capabilities commonly associated with SharePoint:

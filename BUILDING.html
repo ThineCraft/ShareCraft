@@ -3550,7 +3550,7 @@ cargo xtask test -j 3 -p server --test sync_changes</code></pre>
 <ul class="band">
 <li><strong>Needs.</strong> NSIS 3.08 or later: <code>SHARECRAFT_MAKENSIS</code>, else the first <code>makensis</code> on <code>PATH</code>, else <code>C:\Program Files (x86)\NSIS</code>, else <code>%LOCALAPPDATA%\tauri\NSIS</code>. PostgreSQL's files from <code>SHARECRAFT_PG_DIR</code>, else <code>C:\Program Files\PostgreSQL\18</code>.</li>
 <li><strong>What it does.</strong> Builds <code>sharecraft-server</code> in release mode and the browser packages, and stages the program folder under <code>installer-stage</code> in the Cargo target folder. It refuses unless every editor in <code>editors.toml</code> is installed and matches it (section 13).</li>
-<li><strong>Output.</strong> <code>ShareCraft-Setup-&lt;version&gt;.exe</code> and <code>.sha256</code> beside it, in <code>--out</code> (default <code>J:\sharecraft-installer</code>).</li>
+<li><strong>Output.</strong> <code>ShareCraft-Setup-&lt;version&gt;.exe</code> and <code>.sha256</code> beside it, in <code>--out</code> (default: the folder <code>installer</code> in the Cargo target folder, so <code>CARGO_TARGET_DIR</code> moves it).</li>
 <li><strong><code>--without-editors</code></strong> makes a test build, named <code>&hellip;-test.exe</code>. Only a test build takes <code>/DELETEDATA=yes</code> when uninstalling.</li>
 <li><strong><code>--prebuilt-web</code></strong> uses the packages already in <code>web\pkg</code> and builds none.</li>
 <li>The installer is not code-signed.</li>
@@ -3578,7 +3578,7 @@ cargo xtask test -j 3 -p server --test sync_changes</code></pre>
 </tbody></table></div>
 <p>They start automatically and are restarted after a failure (after 10, 10 and then 60 seconds; the count resets after a day). ShareCraft has 30 seconds at Windows shutdown. An upgrade disables the services while the program is replaced.</p>
 <h3>Limits of ShareCraft's own HTTPS</h3>
-<p>The HTTPS listener and the plain-HTTP redirect beside it each take 256 TLS handshakes in progress at once in all, 16 from one address, and 128 open connections from one address. A connection over a limit is closed at once. A connection with no bytes either way for 300 seconds is closed.</p>
+<p>The HTTPS listener takes 256 TLS handshakes in progress at once in all and 16 from one address, and 128 open connections from one address. The plain-HTTP redirect beside it has no handshakes: only its own limit of 128 open connections from one address applies. A connection over a limit is closed at once. On both, a connection with no bytes either way for 300 seconds is closed.</p>
 <h3>Checks on GitHub</h3>
 <ul class="band">
 <li><strong>Job <code>windows</code></strong> runs the unit and admin tests of <code>install-windows</code> and the scanner. The admin tests run only when the process is elevated and <code>SHARECRAFT_ADMIN_TESTS=1</code>.</li>

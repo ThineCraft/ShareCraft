@@ -1,6 +1,7 @@
 //! `cargo xtask installer [--out DIR] [--without-editors] [--prebuilt-web]`: the Windows
 //! installer of ShareCraft,
-//! `ShareCraft-Setup-<version>.exe`, with its SHA-256 beside it in `<name>.sha256`.
+//! `ShareCraft-Setup-<version>.exe`, with its SHA-256 beside it in `<name>.sha256`, in `--out` or
+//! else the `installer` folder of the cargo target folder.
 //!
 //! It builds `sharecraft-server` in release mode and the browser packages (as `cargo xtask web`
 //! does; with `--prebuilt-web` it uses the packages already in `web\pkg`, as CI does with the
@@ -23,8 +24,8 @@ use sha2::{Digest, Sha256};
 use crate::package::{self, Layout, Sources};
 use crate::{Result, WEB_PACKAGES, cargo, editors, run, target_dir, web, workspace_root};
 
-/// Where the installer goes when `--out` is not given.
-const DEFAULT_OUT: &str = r"J:\sharecraft-installer";
+/// The folder under the cargo target folder where the installer goes when `--out` is not given.
+const DEFAULT_OUT: &str = "installer";
 /// The variable naming the `makensis` to use.
 const MAKENSIS_VARIABLE: &str = "SHARECRAFT_MAKENSIS";
 /// Where NSIS's own installer puts `makensis`.
@@ -38,7 +39,7 @@ const USAGE: &str = "usage: cargo xtask installer [--out DIR] [--without-editors
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
 struct Args {
-    out: PathBuf,
+    out: Option<PathBuf>,
     with_editors: bool,
     prebuilt_web: bool,
 }
@@ -78,6 +79,7 @@ pub fn run_installer(args: &[String]) -> Result<()> {
         web()?;
     }
     let target = target_dir(&root)?;
+    let out = out_dir(out, &target);
     let server = target.join("release").join("sharecraft-server.exe");
 
     let test_build = !with_editors;
@@ -179,10 +181,15 @@ fn parse_args(args: &[String]) -> Result<Args> {
         }
     }
     Ok(Args {
-        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
+        out,
         with_editors,
         prebuilt_web,
     })
+}
+
+/// Where the installer goes: `--out`, else [`DEFAULT_OUT`] under the cargo target folder.
+fn out_dir(out: Option<PathBuf>, target: &Path) -> PathBuf {
+    out.unwrap_or_else(|| target.join(DEFAULT_OUT))
 }
 
 /// The Apps & features `VersionNumber` of a version (ruling Q9): `0.2.0` → `0.2.0.0`, and a
@@ -419,20 +426,29 @@ mod tests {
     fn installer_arguments() {
         let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let parsed = |list: &[&str]| parse_args(&args(list)).unwrap();
-        let wanted = |out: &str, with_editors, prebuilt_web| Args {
-            out: PathBuf::from(out),
+        let wanted = |out: Option<&str>, with_editors, prebuilt_web| Args {
+            out: out.map(PathBuf::from),
             with_editors,
             prebuilt_web,
         };
-        assert_eq!(parsed(&[]), wanted(r"J:\sharecraft-installer", true, false));
+        assert_eq!(parsed(&[]), wanted(None, true, false));
+        let target = Path::new(r"J:\t\target");
+        assert_eq!(out_dir(None, target), target.join("installer"));
+        assert_eq!(
+            out_dir(Some(PathBuf::from(r"D:\i")), target),
+            PathBuf::from(r"D:\i")
+        );
         assert_eq!(
             parsed(&["--without-editors", "--out", r"D:\i"]),
-            wanted(r"D:\i", false, false)
+            wanted(Some(r"D:\i"), false, false)
         );
-        assert_eq!(parsed(&["--out", r"D:\i"]), wanted(r"D:\i", true, false));
+        assert_eq!(
+            parsed(&["--out", r"D:\i"]),
+            wanted(Some(r"D:\i"), true, false)
+        );
         assert_eq!(
             parsed(&["--prebuilt-web", "--out", r"D:\i", "--without-editors"]),
-            wanted(r"D:\i", false, true)
+            wanted(Some(r"D:\i"), false, true)
         );
         for bad in [
             &["--out"][..],
