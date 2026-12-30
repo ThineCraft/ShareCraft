@@ -771,16 +771,38 @@ Function PutBackStartTypes
   ${EndIf}
 FunctionEnd
 
-; Removes the old program's exe and folders. A service Windows started again in the meantime
-; holds its files, so it is stopped again, at most twice.
+!insertmacro REMOVE_TREE_PARTS ""
+
+; Refuses (Fail) when a link stands where the program folder NAME should be: what it leads to is
+; not ShareCraft's to replace.
+!macro RefuseLinkedFolder NAME
+  Push "$INSTDIR\${NAME}"
+  Call IsLink
+  Pop $0
+  ${If} $0 = 1
+    StrCpy $StepName "Removing the old program"
+    StrCpy $LastLine "$INSTDIR\${NAME} is a link to another folder, not the folder ShareCraft put there; it was left alone. Remove the link, then run this installer again."
+    Call Fail
+  ${EndIf}
+!macroend
+
+; Removes the old program's exe and folders, never going into a link (RemoveTree: NSIS's own
+; RMDir /r follows junctions). A service Windows started again in the meantime holds its files,
+; so it is stopped again, at most twice.
 Function RemoveOldProgram
+  !insertmacro RefuseLinkedFolder "web"
+  !insertmacro RefuseLinkedFolder "editors"
+  !insertmacro RefuseLinkedFolder "pgsql"
   StrCpy $R5 0
   ${Do}
     ClearErrors
     Delete "$INSTDIR\${SERVER_EXE}"
-    RMDir /r "$INSTDIR\web"
-    RMDir /r "$INSTDIR\editors"
-    RMDir /r "$INSTDIR\pgsql"
+    Push "$INSTDIR\web"
+    Call RemoveTree
+    Push "$INSTDIR\editors"
+    Call RemoveTree
+    Push "$INSTDIR\pgsql"
+    Call RemoveTree
     ${IfNot} ${FileExists} "$INSTDIR\${SERVER_EXE}"
     ${AndIfNot} ${FileExists} "$INSTDIR\pgsql\*.*"
     ${AndIfNot} ${FileExists} "$INSTDIR\web\*.*"
@@ -969,7 +991,18 @@ Function un.StopService
     ; Running or paused takes Stop; starting or stopping is waited for and asked again.
     ${If} $6 = 4
     ${OrIf} $6 = 7
-      System::Call 'advapi32::ControlService(p r4, i 1, p r7) i .r6'
+      ; $1 (the program) is no longer needed, and is put back at the end.
+      System::Call 'advapi32::ControlService(p r4, i 1, p r7) i .r6 ?e'
+      Pop $1
+      ; Refused, unless it stopped meanwhile (1062, ERROR_SERVICE_NOT_ACTIVE) or is between
+      ; states (1061, ERROR_SERVICE_CANNOT_ACCEPT_CTRL), which are asked again.
+      ${If} $6 = 0
+      ${AndIf} $1 <> 1062
+      ${AndIf} $1 <> 1061
+        StrCpy $2 4
+        StrCpy $LastLine "Service $0 could not be stopped (Windows error $1), so nothing was removed."
+        ${Break}
+      ${EndIf}
     ${EndIf}
     ${If} $5 >= 120
       StrCpy $2 3
@@ -1003,15 +1036,17 @@ Function un.DeleteService
   Push $1
   Push $2
   Push $3
+  Push $4
   System::Call 'advapi32::OpenSCManagerW(p 0, p 0, i 1) p .r1'
   ; DELETE
   System::Call 'advapi32::OpenServiceW(p r1, w r0, i 0x10000) p .r2 ?e'
   Pop $3
   ${If} $2 <> 0
-    System::Call 'advapi32::DeleteService(p r2) i .r3 ?e'
+    ; Judged by what DeleteService returns: Windows leaves the last error as it was on success.
+    System::Call 'advapi32::DeleteService(p r2) i .r4 ?e'
     Pop $3
     System::Call 'advapi32::CloseServiceHandle(p r2)'
-    ${If} $3 = 0
+    ${If} $4 <> 0
     ${OrIf} $3 = 1072   ; ERROR_SERVICE_MARKED_FOR_DELETE
       DetailPrint "Removed service $0."
     ${Else}
@@ -1027,6 +1062,7 @@ Function un.DeleteService
     Call un.Fail
   ${EndIf}
   System::Call 'advapi32::CloseServiceHandle(p r1)'
+  Pop $4
   Pop $3
   Pop $2
   Pop $1
@@ -1159,8 +1195,8 @@ Function un.Log
     Pop $2
     ${If} $1 = 0
     ${AndIf} $2 = 0
-      ; UTC, as the install log's days and times are.
-      ${GetTime} "" "LS" $1 $2 $3 $4 $5 $6 $7
+      ; Local time, as install-windows writes the install log's days and times.
+      ${GetTime} "" "L" $1 $2 $3 $4 $5 $6 $7
       ClearErrors
       FileOpen $8 "$StateDir\logs\install-$3-$2-$1.log" a
       ${IfNot} ${Errors}

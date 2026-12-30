@@ -1,8 +1,11 @@
-; The uninstaller's file parts, which change nothing but files: whether a path is a link,
-; removing a folder without ever going into a link, naming what is left in a folder, and the
-; program file of a service command line. Inserted with the prefix "un." by sharecraft.nsi and
-; "" by tests\uninstall-parts.nsi, which tries them.
+; The file parts of replacing and removing the program, which change nothing but files: whether
+; a path is a link, removing a folder without ever going into a link (NSIS's own RMDir /r
+; follows junctions), naming what is left in a folder, and the program file of a service
+; command line. sharecraft.nsi inserts REMOVE_TREE_PARTS "" for upgrades and UNINSTALL_PARTS
+; "un." (which holds both) for the uninstaller; tests\uninstall-parts.nsi inserts
+; UNINSTALL_PARTS "" and tries them.
 ;
+;   !insertmacro REMOVE_TREE_PARTS ""
 ;   !insertmacro UNINSTALL_PARTS "un."
 
 !ifndef UNINSTALL_PARTS_NSH
@@ -13,7 +16,7 @@
 ; What a removal left, named for the administrator.
 Var Left
 
-!macro UNINSTALL_PARTS PREFIX
+!macro REMOVE_TREE_PARTS PREFIX
 ; Whether the path on the stack is a link (junction or symbolic link): 1 or 0 on the stack.
 Function ${PREFIX}IsLink
   Exch $0
@@ -78,6 +81,10 @@ Function ${PREFIX}RemoveTree
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+
+!macro UNINSTALL_PARTS PREFIX
+!insertmacro REMOVE_TREE_PARTS "${PREFIX}"
 
 ; Sets $Left to what is in the folder on the stack, one level, joined with ", ".
 Function ${PREFIX}ListLeft
