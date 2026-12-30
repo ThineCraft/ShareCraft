@@ -11,7 +11,11 @@
 //!    under the service's account; this never stops the bringing over;
 //! 4. stop the old ShareCraft with its own `stop.ps1` and wait for its database to stop;
 //! 5. copy `db\` and `data\` into the state folder and compare the copies;
-//! 6. write the settings file, checked by the server's own rules first (ruling R1);
+//! 6. copy the certificate and key the settings name, when they use certificate files, into the
+//!    state folder's `tls` folder (ruling S12c, as `tls-files` does: the service cannot read
+//!    them in the user's profile), then write the settings file pointing at the copies, checked
+//!    by the server's own rules first (ruling R1). Both files are read in step 1, so one that
+//!    cannot be read refuses before anything changes;
 //! 7. move the user's start-at-sign-in shortcut into the old folder, as
 //!    `ShareCraft-startup.lnk.off` (Q10).
 //!
@@ -34,6 +38,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::tls_files::{self, Copies, Wiped};
 use super::{Folders, SETTINGS_FILE, StatePart, Steps, USAGE, is_reparse_point, plain_folder};
 use crate::config::Config;
 use crate::settings_file::{self, value_of};
@@ -449,6 +454,10 @@ pub(crate) trait Host {
     fn owner(&self, path: &Path) -> Result<(String, Option<String>), String>;
     /// What `pg_ctl --version` prints.
     fn pg_ctl_version(&self, pg_ctl: &Path) -> Result<String, String>;
+    /// Makes the folder `folder` for the copies of the certificate and key, which only SYSTEM,
+    /// Administrators and the server's service may read, or sets those permissions again on the
+    /// one there (see [`tls_files::private_folder`]): whether this made it.
+    fn private_tls_folder(&self, folder: &Path) -> Result<bool, String>;
     /// See [`share_libraries_without_login`].
     async fn libraries_without_login(&self, database_url: &str) -> Result<Vec<String>, String>;
     /// Runs the old install's PowerShell script `script` with `args`, for the account whose
@@ -497,12 +506,51 @@ fn plain_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
+/// The certificate and key the old settings name, read, and where they are copied to.
+struct TlsCopy {
+    cert: PathBuf,
+    key: PathBuf,
+    cert_bytes: Wiped,
+    key_bytes: Wiped,
+    copies: Copies,
+}
+
 /// What is known once the checks have passed.
 struct Checked {
     local: PathBuf,
     roaming: PathBuf,
     shortcut: PathBuf,
+    /// The settings to write; with certificate files, naming the copies.
     settings: Vec<(String, String)>,
+    tls: Option<TlsCopy>,
+}
+
+/// The certificate and key `settings` name when they use certificate files, read now so that
+/// one that cannot be read refuses before anything changes (ruling S12c); `settings` then name
+/// the copies in the state folder `state`.
+fn tls_copy(settings: &mut [(String, String)], state: &Path) -> Result<Option<TlsCopy>, String> {
+    use crate::setup::{TLS_CERT, TLS_KEY};
+    let Some((cert, key)) = tls_files::sources(settings)? else {
+        return Ok(None);
+    };
+    let cert_bytes = Wiped(tls_files::read_source(&cert, "certificate")?);
+    let key_bytes = Wiped(tls_files::read_source(&key, "key")?);
+    let copies = tls_files::copies(state);
+    for (name, value) in settings.iter_mut() {
+        let copy = match name.as_str() {
+            TLS_CERT => &copies.cert,
+            TLS_KEY => &copies.key,
+            _ => continue,
+        };
+        *value = copy.display().to_string();
+    }
+    Ok(Some(TlsCopy {
+        cert,
+        key,
+        cert_bytes,
+        key_bytes,
+        copies,
+    }))
 }
 
 /// Steps 1 to 3: everything is checked, nothing is changed.
@@ -705,7 +753,16 @@ async fn check(
             ));
         }
     }
-    let settings = carried_settings(&old, &user.variables, &database_url, program, state);
+    let mut settings = carried_settings(&old, &user.variables, &database_url, program, state);
+    let tls = tls_copy(&mut settings, state)?;
+    if let Some(tls) = &tls {
+        steps.note(&format!(
+            "the certificate {} and the key {} are copied into {}",
+            tls.cert.display(),
+            tls.key.display(),
+            tls.copies.folder.display()
+        ));
+    }
     for (name, value) in &settings {
         let from_user = value_of(&old, name).is_none()
             && user
@@ -782,6 +839,7 @@ async fn check(
             roaming,
             shortcut,
             settings,
+            tls,
         },
         said,
     ))
@@ -928,6 +986,25 @@ async fn switch(
             target.display()
         ));
         counts.push((files, bytes));
+    }
+
+    if let Some(tls) = &checked.tls {
+        let folder = &tls.copies.folder;
+        if host.private_tls_folder(folder)? {
+            done.made.push(folder.clone());
+        }
+        for (what, source, copy, bytes) in [
+            ("certificate", &tls.cert, &tls.copies.cert, &tls.cert_bytes),
+            ("key", &tls.key, &tls.copies.key, &tls.key_bytes),
+        ] {
+            tls_files::write_copy(copy, &bytes.0)?;
+            done.made.push(copy.clone());
+            steps.note(&format!(
+                "copied the {what} {} to {}",
+                source.display(),
+                copy.display()
+            ));
+        }
     }
 
     let settings = state.join(SETTINGS_FILE);
@@ -1109,6 +1186,13 @@ mod windows {
         fn owner(&self, path: &Path) -> Result<(String, Option<String>), String> {
             crate::install_windows::acl::owner(path)
                 .map_err(|e| format!("cannot read the owner of {}: {e}", path.display()))
+        }
+
+        fn private_tls_folder(&self, folder: &Path) -> Result<bool, String> {
+            crate::install_windows::tls_files::private_folder(
+                folder,
+                &crate::install_windows::Names::installed().server,
+            )
         }
 
         fn pg_ctl_version(&self, pg_ctl: &Path) -> Result<String, String> {
@@ -1382,6 +1466,13 @@ shortcut reads them;\r\n\
         fn pg_ctl_version(&self, _pg_ctl: &Path) -> Result<String, String> {
             Ok(self.pg_ctl.clone())
         }
+        fn private_tls_folder(&self, folder: &Path) -> Result<bool, String> {
+            if folder.is_dir() {
+                return Ok(false);
+            }
+            std::fs::create_dir(folder).map_err(|e| e.to_string())?;
+            Ok(true)
+        }
         async fn libraries_without_login(&self, _url: &str) -> Result<Vec<String>, String> {
             self.libraries.clone()
         }
@@ -1416,6 +1507,24 @@ shortcut reads them;\r\n\
         write(&scripts.join("common.ps1"), "");
         write(&shortcut(root), "link");
         from
+    }
+
+    /// Gives the zip install `from` HTTPS with certificate files kept in the user's profile
+    /// under `root`, as the zip's settings.cmd names them: the certificate and the key.
+    fn with_tls_files(root: &Path, from: &Path) -> (PathBuf, PathBuf) {
+        let certs = under(root, r"Profile\certs");
+        let (cert, key) = (certs.join("cert.pem"), certs.join("key.pem"));
+        write(&cert, "certificate");
+        write(&key, "private key");
+        let mut text = std::fs::read_to_string(from.join("settings.cmd")).unwrap();
+        text.push_str(&format!(
+            "@set \"SHARECRAFT_TLS=files\"\r\n@set \"SHARECRAFT_TLS_CERT={}\"\r\n\
+             @set \"SHARECRAFT_TLS_KEY={}\"\r\n",
+            cert.display(),
+            key.display()
+        ));
+        write(&from.join("settings.cmd"), &text);
+        (cert, key)
     }
 
     fn shortcut(root: &Path) -> PathBuf {
@@ -1541,6 +1650,50 @@ shortcut reads them;\r\n\
     }
 
     #[tokio::test]
+    async fn bring_over_refuses_tls_files_it_cannot_read_before_any_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = zip_install(temp.path(), "18\n");
+        let host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let state = temp.path().join("State");
+        let (cert, key) = with_tls_files(temp.path(), &from);
+        // Both readable: check-only says it can be done.
+        let said = run(&host, &from, &state, true).await.unwrap();
+        assert!(!said.contains("private key"), "{said}");
+        for (gone, what) in [(&cert, "certificate"), (&key, "key")] {
+            std::fs::rename(gone, gone.with_extension("away")).unwrap();
+            for check_only in [true, false] {
+                let error = run(&host, &from, &state, check_only).await.unwrap_err();
+                assert!(
+                    error.starts_with(&format!("cannot read the {what} file {}", gone.display())),
+                    "{error}"
+                );
+            }
+            std::fs::rename(gone.with_extension("away"), gone).unwrap();
+        }
+        assert!(ran(&host).is_empty());
+        assert!(shortcut(temp.path()).exists());
+        assert!(!state.exists());
+    }
+
+    #[tokio::test]
+    async fn bring_over_a_refusal_names_tls_paths_that_are_not_full() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = zip_install(temp.path(), "18\n");
+        let host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let mut text = std::fs::read_to_string(from.join("settings.cmd")).unwrap();
+        text.push_str(
+            "@set \"SHARECRAFT_TLS=files\"\r\n@set \"SHARECRAFT_TLS_CERT=cert.pem\"\r\n\
+             @set \"SHARECRAFT_TLS_KEY=key.pem\"\r\n",
+        );
+        write(&from.join("settings.cmd"), &text);
+        let error = run(&host, &from, &temp.path().join("State"), true)
+            .await
+            .unwrap_err();
+        assert!(error.contains("not a full path"), "{error}");
+        assert!(ran(&host).is_empty());
+    }
+
+    #[tokio::test]
     async fn bring_over_refuses_a_folder_that_is_not_a_zip_install() {
         let temp = tempfile::tempdir().unwrap();
         let from = zip_install(temp.path(), "18\n");
@@ -1618,6 +1771,48 @@ shortcut reads them;\r\n\
         // The old folders are kept (D565).
         assert!(under(&from, r"db\PG_VERSION").exists());
         assert!(under(&from, r"data\blobs\ab\cd").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bring_over_copies_tls_files_and_points_the_settings_at_them() {
+        let temp = ntfs_temp();
+        let from = zip_install(temp.path(), "18\n");
+        let host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let state = prepared_state(temp.path());
+        let (cert, key) = with_tls_files(temp.path(), &from);
+        let said = run(&host, &from, &state, false).await.unwrap();
+        assert!(!said.contains("private key"), "{said}");
+        let copies = tls_files::copies(&state);
+        assert_eq!(std::fs::read(&copies.cert).unwrap(), b"certificate");
+        assert_eq!(std::fs::read(&copies.key).unwrap(), b"private key");
+        let values = super::super::read_settings(&state).unwrap();
+        assert_eq!(value_of(&values, "SHARECRAFT_TLS"), Some("files"));
+        assert_eq!(
+            value_of(&values, "SHARECRAFT_TLS_CERT"),
+            Some(copies.cert.display().to_string().as_str())
+        );
+        assert_eq!(
+            value_of(&values, "SHARECRAFT_TLS_KEY"),
+            Some(copies.key.display().to_string().as_str())
+        );
+        // The user's own files are kept.
+        assert!(cert.exists() && key.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bring_over_a_failure_after_stopping_removes_the_tls_copies() {
+        let temp = ntfs_temp();
+        let from = zip_install(temp.path(), "18\n");
+        let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let state = prepared_state(temp.path());
+        with_tls_files(temp.path(), &from);
+        let blocker = state.join(super::super::SETTINGS_FILE);
+        host.on_stop = Box::new(move || std::fs::create_dir(&blocker).unwrap());
+        let error = run(&host, &from, &state, false).await.unwrap_err();
+        assert!(error.contains("what was copied was removed"), "{error}");
+        assert!(!tls_files::copies(&state).folder.exists());
     }
 
     #[cfg(windows)]

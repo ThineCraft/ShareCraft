@@ -105,10 +105,8 @@ pub(super) fn parse_args(args: &[String]) -> Result<Args, String> {
 }
 
 /// Bytes that are overwritten with zeros when dropped: the key, read into memory.
-#[cfg(windows)]
-struct Wiped(Vec<u8>);
+pub(super) struct Wiped(pub(super) Vec<u8>);
 
-#[cfg(windows)]
 impl Drop for Wiped {
     fn drop(&mut self) {
         self.0.fill(0);
@@ -238,6 +236,66 @@ pub fn copy_tls_files(
     Err(super::NOT_WINDOWS.to_owned())
 }
 
+/// Makes the copies' folder `folder` with the permissions of [`tls_sddl`] for the service
+/// `server`, or sets them again on the one there: whether this made it. One that is there is
+/// refused if it is a junction or link, or is owned by anyone but Administrators, SYSTEM or
+/// TrustedInstaller.
+///
+/// # Errors
+/// If the folder is refused, cannot be made or its permissions set.
+#[cfg(windows)]
+pub(super) fn private_folder(folder: &Path, server: &str) -> Result<bool, String> {
+    use super::{acl, check_folder};
+    let account = crate::settings_file::acl_windows::service_sid(server)
+        .map_err(|e| format!("cannot work out the account of service {server}: {e}"))?;
+    let there = check_folder(folder, &[])?;
+    let sddl = tls_sddl(&account);
+    if !there {
+        // Made with its permissions, never open to more for a moment.
+        acl::create(folder, &sddl)
+            .map_err(|e| format!("cannot make folder {}: {e}", folder.display()))?;
+    }
+    acl::apply(folder, &sddl).map_err(|e| {
+        format!(
+            "cannot set the permissions of folder {}: {e}",
+            folder.display()
+        )
+    })?;
+    Ok(!there)
+}
+
+/// Where the settings `values` keep the certificate and key when they use certificate files
+/// (`SHARECRAFT_TLS=files`): none when they do not.
+///
+/// # Errors
+/// Settings that use certificate files but lack either path, or give one that is not a full
+/// path (from where the server ran, which is not known here).
+pub fn sources(values: &[(String, String)]) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    use crate::setup::{TLS, TLS_CERT, TLS_KEY};
+    let value = |name: &'static str| {
+        crate::settings_file::value_of(values, name)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    if !value(TLS).is_some_and(|mode| mode.eq_ignore_ascii_case("files")) {
+        return Ok(None);
+    }
+    let path = |name: &'static str| {
+        let path = value(name)
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("{TLS}=files needs {name}, which is not set"))?;
+        if path.is_absolute() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "{name} is not a full path ({}), so the file cannot be found",
+                path.display()
+            ))
+        }
+    };
+    Ok(Some((path(TLS_CERT)?, path(TLS_KEY)?)))
+}
+
 #[cfg(windows)]
 fn copy_steps(
     cert: &Path,
@@ -246,8 +304,8 @@ fn copy_steps(
     names: &super::Names,
     steps: &mut super::Steps,
 ) -> Result<Copies, String> {
-    use super::{SETTINGS_FILE, acl, check_folder, plain_folder, read_settings};
-    use crate::settings_file::{self, acl_windows::service_sid};
+    use super::{SETTINGS_FILE, plain_folder, read_settings};
+    use crate::settings_file;
     // Everything is read and checked before anything changes.
     let cert_bytes = Wiped(read_source(cert, "certificate")?);
     let key_bytes = Wiped(read_source(key, "key")?);
@@ -268,31 +326,14 @@ fn copy_steps(
     } else {
         None
     };
-    let server = service_sid(&names.server).map_err(|e| {
-        format!(
-            "cannot work out the account of service {}: {e}",
-            names.server
-        )
-    })?;
-    let there = check_folder(&copies.folder, &[])?;
-    let sddl = tls_sddl(&server);
-    if there {
+    if private_folder(&copies.folder, &names.server)? {
+        steps.note(&format!("made folder {}", copies.folder.display()));
+    } else {
         steps.note(&format!(
             "folder {} is there already",
             copies.folder.display()
         ));
-    } else {
-        // Made with its permissions, never open to more for a moment.
-        acl::create(&copies.folder, &sddl)
-            .map_err(|e| format!("cannot make folder {}: {e}", copies.folder.display()))?;
-        steps.note(&format!("made folder {}", copies.folder.display()));
     }
-    acl::apply(&copies.folder, &sddl).map_err(|e| {
-        format!(
-            "cannot set the permissions of folder {}: {e}",
-            copies.folder.display()
-        )
-    })?;
     steps.note(&format!(
         "set the permissions of folder {}: SYSTEM and Administrators; {} reads the files in it",
         copies.folder.display(),
@@ -460,6 +501,35 @@ mod tests {
             assert!(error.contains("do not use certificate files"), "{error}");
             assert!(error.contains("sharecraft.env"), "{error}");
         }
+    }
+
+    #[test]
+    fn tls_files_sources_are_the_full_paths_of_files_settings() {
+        let dir = std::env::temp_dir();
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let (cert_text, key_text) = (cert.display().to_string(), key.display().to_string());
+        let files = |cert: &str, key: &str| {
+            pairs(&[
+                ("SHARECRAFT_TLS", "Files"),
+                ("SHARECRAFT_TLS_CERT", cert),
+                ("SHARECRAFT_TLS_KEY", key),
+            ])
+        };
+        assert_eq!(
+            sources(&files(&cert_text, &key_text)),
+            Ok(Some((cert.clone(), key.clone())))
+        );
+        for values in [
+            pairs(&[("SHARECRAFT_TLS", "acme")]),
+            pairs(&[("SHARECRAFT_TLS_CERT", cert_text.as_str())]),
+            Vec::new(),
+        ] {
+            assert_eq!(sources(&values), Ok(None), "{values:?}");
+        }
+        let error = sources(&files(&cert_text, "")).unwrap_err();
+        assert!(error.contains("SHARECRAFT_TLS_KEY"), "{error}");
+        let error = sources(&files("cert.pem", &key_text)).unwrap_err();
+        assert!(error.contains("not a full path"), "{error}");
     }
 
     #[test]
