@@ -17,8 +17,14 @@
 //!
 //! The data is copied, never moved, and the old folders are kept (D565): copying lets a failure
 //! go back without touching anything of the old install. A failure from step 4 on removes only
-//! what this run copied or wrote, moves the shortcut back and starts the old ShareCraft again with
-//! its `start.ps1`, so it runs as before; the message says what could not be put back.
+//! what this run copied or wrote and moves the shortcut back, so the old install can run as
+//! before. It is never started from here, which would give it this process's administrator
+//! rights (ruling S8); the message says what could not be put back, and to start ShareCraft from
+//! the Start menu if it was running.
+//!
+//! Only the account running this brings its own ShareCraft over (ruling S8): another account's
+//! scripts never run with this process's rights, and its files are narrowed to it anyway.
+//! `--user`, if given, must name that same account.
 //!
 //! No value of `.env`, `settings.cmd` or the user's variables is printed or logged, only names.
 
@@ -307,8 +313,8 @@ pub async fn share_libraries_without_login(database_url: &str) -> Result<Vec<Str
     Ok(names)
 }
 
-/// Brings the zip install in `from` (`%LOCALAPPDATA%\ShareCraft` of the account `user`, by
-/// default the one running this) over into the state folder `state`, for the program in
+/// Brings the zip install in `from` (`%LOCALAPPDATA%\ShareCraft` of the account running this,
+/// which `user`, if given, must name) over into the state folder `state`, for the program in
 /// `program`; with `check_only`, only checks that it can (see the module's steps). Logs its steps
 /// in `<state>\logs` when that folder is there.
 ///
@@ -412,7 +418,8 @@ pub(super) fn parse_args(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// The account whose zip install is brought over, as the registry and Windows know it.
+/// The account running this, whose zip install is brought over (ruling S8), as the registry and
+/// Windows know it.
 #[derive(Debug, Clone)]
 pub(crate) struct UserPlace {
     /// The account's name, for messages.
@@ -425,11 +432,18 @@ pub(crate) struct UserPlace {
     pub(crate) roaming: Option<PathBuf>,
 }
 
+/// Administrators and SYSTEM: owners of a folder that name no account of their own.
+const NO_ONES_OWN: [&str; 2] = ["S-1-5-32-544", "S-1-5-18"];
+
 /// What bringing over needs from outside the folders: Windows, the old install's scripts and
 /// its database. Tests stand in for it.
 pub(crate) trait Host {
-    /// The account `account` (by default the one running this).
-    fn user(&self, account: Option<&str>) -> Result<UserPlace, String>;
+    /// The account running this.
+    fn user(&self) -> Result<UserPlace, String>;
+    /// The identifier of the account `name`.
+    fn account_sid(&self, name: &str) -> Result<String, String>;
+    /// The owner of `path`: its identifier and, if Windows knows it, its name.
+    fn owner(&self, path: &Path) -> Result<(String, Option<String>), String>;
     /// What `pg_ctl --version` prints.
     fn pg_ctl_version(&self, pg_ctl: &Path) -> Result<String, String>;
     /// See [`share_libraries_without_login`].
@@ -550,20 +564,25 @@ async fn check(
             return Err(holds());
         }
     }
-    // The account, and that the folder is its own.
-    let user = host.user(account)?;
-    #[cfg(windows)]
+    // Only the account running this may bring its own ShareCraft over (ruling S8): another
+    // account's scripts are never run with this process's administrator rights, and its files
+    // are narrowed to it anyway.
+    let user = host.user()?;
+    let belongs = |account: &str| {
+        format!(
+            "the ShareCraft in {} belongs to {account}. Sign in to Windows as {account} (an \
+             administrator) and run the installer there.",
+            from.display()
+        )
+    };
+    if let Some(account) = account
+        && host.account_sid(account)? != user.sid
     {
-        let (owner, owner_name) = super::acl::owner(from)
-            .map_err(|e| format!("cannot read the owner of {}: {e}", from.display()))?;
-        if owner != user.sid && !["S-1-5-32-544", "S-1-5-18"].contains(&owner.as_str()) {
-            return Err(format!(
-                "refusing {}: it is owned by {}, not by {}; give --user the account that owns it",
-                from.display(),
-                owner_name.unwrap_or(owner),
-                user.account
-            ));
-        }
+        return Err(belongs(account));
+    }
+    let (owner, owner_name) = host.owner(from)?;
+    if owner != user.sid && !NO_ONES_OWN.contains(&owner.as_str()) {
+        return Err(belongs(&owner_name.unwrap_or(owner)));
     }
     let local = from
         .parent()
@@ -577,13 +596,11 @@ async fn check(
             .ok_or_else(|| format!("cannot tell the APPDATA folder of {}", user.account))?,
     };
     let scripts = under(&local, r"Programs\ShareCraft\scripts");
-    for script in ["stop.ps1", "start.ps1"] {
-        if !plain_file(&scripts.join(script)) {
-            return Err(format!(
-                "cannot find {}, which stops and starts the old ShareCraft",
-                scripts.join(script).display()
-            ));
-        }
+    if !plain_file(&scripts.join("stop.ps1")) {
+        return Err(format!(
+            "cannot find {}, which stops the old ShareCraft",
+            scripts.join("stop.ps1").display()
+        ));
     }
     let shortcut = under(
         &roaming,
@@ -683,7 +700,7 @@ async fn check(
         Ok(names) => {
             for name in names {
                 let line = format!("{WITHOUT_LOGIN}{name}");
-                steps.note(&line);
+                steps.keep(&line);
                 said.push_str(&format!("\n{line}"));
             }
         }
@@ -692,7 +709,7 @@ async fn check(
                 "could not check the file-share libraries for share logins: {e}; any that has \
                  none stops working until it has one"
             );
-            steps.note(&line);
+            steps.keep(&line);
             said.push_str(&format!("\n{line}"));
         }
     }
@@ -741,6 +758,37 @@ struct Done {
     settings: Option<PathBuf>,
     /// Where the shortcut was moved from and to.
     shortcut: Option<(PathBuf, PathBuf)>,
+    /// Whether the old ShareCraft was running when this run stopped it.
+    was_running: bool,
+}
+
+/// Moves the file `from` to `to` with `rename`, or, where that fails (another volume, a share,
+/// a redirected folder), by copying it and deleting the original; a copy whose original cannot
+/// be deleted is taken away again.
+fn move_file(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let Err(renaming) = rename(from, to) else {
+        return Ok(());
+    };
+    let failed = |e: &dyn std::fmt::Display| {
+        format!(
+            "cannot move {} to {}: {renaming}; nor copy it: {e}",
+            from.display(),
+            to.display()
+        )
+    };
+    if there(to) {
+        return Err(failed(&"the place it goes to is taken"));
+    }
+    std::fs::copy(from, to).map_err(|e| failed(&e))?;
+    if let Err(e) = std::fs::remove_file(from) {
+        let _ = std::fs::remove_file(to);
+        return Err(failed(&e));
+    }
+    Ok(())
 }
 
 /// Copies the tree `from` into the empty folder `to`, noting each file and folder made in
@@ -790,20 +838,25 @@ async fn switch(
     steps: &mut Steps,
 ) -> Result<String, String> {
     let scripts = under(&checked.local, r"Programs\ShareCraft\scripts");
+    let pid = under(from, r"db\postmaster.pid");
+    done.was_running = there(&pid) || there(&under(from, r"run\server.pid"));
     host.run_script(
         &scripts.join("stop.ps1"),
         &checked.local,
         &checked.roaming,
         &[],
     )?;
-    let pid = under(from, r"db\postmaster.pid");
     let started = Instant::now();
     while there(&pid) {
         if started.elapsed() >= stop_wait {
             return Err(format!(
-                "the old database did not stop within {} s: {} is still there",
+                "the old database did not stop within {} s: {} is still there. The old database \
+                 may have stopped unexpectedly earlier and left it behind: start ShareCraft and \
+                 then stop it from the Start menu (start.ps1, then stop.ps1 in {}), and bring it \
+                 over again",
                 stop_wait.as_secs(),
-                pid.display()
+                pid.display(),
+                scripts.display()
             ));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -840,13 +893,7 @@ async fn switch(
 
     let off = from.join(SHORTCUT_OFF);
     if there(&checked.shortcut) {
-        std::fs::rename(&checked.shortcut, &off).map_err(|e| {
-            format!(
-                "cannot move {} to {}: {e}",
-                checked.shortcut.display(),
-                off.display()
-            )
-        })?;
+        move_file(&checked.shortcut, &off, |a, b| std::fs::rename(a, b))?;
         done.shortcut = Some((checked.shortcut.clone(), off.clone()));
         steps.note(&format!(
             "moved the start-at-sign-in shortcut {} to {}",
@@ -875,9 +922,9 @@ async fn switch(
     ))
 }
 
-/// Puts back what `done` lists and starts the old ShareCraft again: what could not be put back,
-/// for the message.
-fn put_back(host: &impl Host, checked: &Checked, done: &Done, steps: &mut Steps) -> Vec<String> {
+/// Puts back what `done` lists: what could not be put back, for the message. The old ShareCraft
+/// is never started from here: this process's administrator rights would go with it (ruling S8).
+fn put_back(done: &Done, steps: &mut Steps) -> Vec<String> {
     let mut left = Vec::new();
     if let Some(settings) = &done.settings
         && let Err(e) = std::fs::remove_file(settings)
@@ -898,25 +945,13 @@ fn put_back(host: &impl Host, checked: &Checked, done: &Done, steps: &mut Steps)
         steps.note("removed what was copied and written");
     }
     if let Some((shortcut, off)) = &done.shortcut {
-        match std::fs::rename(off, shortcut) {
+        match move_file(off, shortcut, |a, b| std::fs::rename(a, b)) {
             Ok(()) => steps.note(&format!(
                 "moved the start-at-sign-in shortcut back to {}",
                 shortcut.display()
             )),
-            Err(e) => left.push(format!(
-                "cannot move {} back to {}: {e}",
-                off.display(),
-                shortcut.display()
-            )),
+            Err(e) => left.push(e),
         }
-    }
-    let start = under(&checked.local, r"Programs\ShareCraft\scripts\start.ps1");
-    match host.run_script(&start, &checked.local, &checked.roaming, &["-NoBrowser"]) {
-        Ok(()) => steps.note("started the old ShareCraft again"),
-        Err(e) => left.push(format!(
-            "the old ShareCraft could not be started again ({e}); start it from the Start menu \
-             as its user"
-        )),
     }
     left
 }
@@ -946,18 +981,22 @@ async fn bring_over_with(
     match switch(host, from, state, &checked, stop_wait, &mut done, steps).await {
         Ok(summary) => Ok(format!("{summary}{said}")),
         Err(failure) => {
-            let left = put_back(host, &checked, &done, steps);
-            if left.is_empty() {
-                Err(format!(
+            let left = put_back(&done, steps);
+            let mut message = if left.is_empty() {
+                format!(
                     "{failure}. Nothing was brought over: what was copied was removed, and the \
-                     old ShareCraft was started again as it was"
-                ))
+                     old folders are as they were."
+                )
             } else {
-                Err(format!(
-                    "{failure}. Nothing was brought over, but not all could be put back: {}",
+                format!(
+                    "{failure}. Nothing was brought over, but not all could be put back: {}.",
                     left.join("; ")
-                ))
+                )
+            };
+            if done.was_running {
+                message.push_str(" Start ShareCraft again from the Start menu.");
             }
+            Err(message)
         }
     }
 }
@@ -976,18 +1015,9 @@ mod windows {
     pub(super) struct System;
 
     impl Host for System {
-        fn user(&self, account: Option<&str>) -> Result<UserPlace, String> {
-            let (account, sid) = match account {
-                Some(account) => (
-                    account.to_owned(),
-                    registry::account_sid(account)
-                        .map_err(|e| format!("cannot find the account {account}: {e}"))?,
-                ),
-                None => (
-                    std::env::var("USERNAME").unwrap_or_else(|_| "this user".to_owned()),
-                    current_user_sid().map_err(|e| format!("cannot tell who runs this: {e}"))?,
-                ),
-            };
+        fn user(&self) -> Result<UserPlace, String> {
+            let account = std::env::var("USERNAME").unwrap_or_else(|_| "this user".to_owned());
+            let sid = current_user_sid().map_err(|e| format!("cannot tell who runs this: {e}"))?;
             let unreadable = |e: std::io::Error| {
                 format!("cannot read the settings of {account} in the registry: {e}")
             };
@@ -1014,6 +1044,15 @@ mod windows {
                 variables,
                 roaming,
             })
+        }
+
+        fn account_sid(&self, name: &str) -> Result<String, String> {
+            registry::account_sid(name).map_err(|e| format!("cannot find the account {name}: {e}"))
+        }
+
+        fn owner(&self, path: &Path) -> Result<(String, Option<String>), String> {
+            crate::install_windows::acl::owner(path)
+                .map_err(|e| format!("cannot read the owner of {}: {e}", path.display()))
         }
 
         fn pg_ctl_version(&self, pg_ctl: &Path) -> Result<String, String> {
@@ -1230,8 +1269,15 @@ shortcut reads them;\r\n\
         write(&under(&b, r"base\1\1259"), "01234");
         let error = compare_trees(&a, &b).unwrap_err();
         let shown = Path::new("base").join("1").join("1259");
-        assert!(error.contains(&shown.display().to_string()), "{error}");
-        assert!(error.contains("10") && error.contains('5'), "{error}");
+        assert_eq!(
+            error,
+            format!(
+                "{} is 10 bytes in {} but 5 bytes in {}",
+                shown.display(),
+                a.display(),
+                b.display()
+            )
+        );
         write(&under(&b, r"base\1\1259"), "0123456789");
         write(&b.join("extra"), "");
         assert!(compare_trees(&a, &b).unwrap_err().contains("extra"));
@@ -1249,11 +1295,27 @@ shortcut reads them;\r\n\
         ran: Mutex<Vec<String>>,
         /// Done when the old ShareCraft is stopped.
         on_stop: Box<dyn Fn() + Send + Sync>,
+        /// The owner of the old folder.
+        owner: (String, Option<String>),
     }
 
+    /// The account running the tests' bringing over, and another.
+    const ANN: &str = "S-1-5-21-1-2-3-1001";
+    const BOB: &str = "S-1-5-21-1-2-3-1002";
+
     impl Host for Fake {
-        fn user(&self, _account: Option<&str>) -> Result<UserPlace, String> {
+        fn user(&self) -> Result<UserPlace, String> {
             Ok(self.user.clone())
+        }
+        fn account_sid(&self, name: &str) -> Result<String, String> {
+            match name {
+                "ann" => Ok(ANN.to_owned()),
+                "bob" => Ok(BOB.to_owned()),
+                other => Err(format!("cannot find the account {other}")),
+            }
+        }
+        fn owner(&self, _path: &Path) -> Result<(String, Option<String>), String> {
+            Ok(self.owner.clone())
         }
         fn pg_ctl_version(&self, _pg_ctl: &Path) -> Result<String, String> {
             Ok(self.pg_ctl.clone())
@@ -1301,14 +1363,10 @@ shortcut reads them;\r\n\
     }
 
     fn fake(root: &Path, pg_ctl: &str) -> Fake {
-        #[cfg(windows)]
-        let sid = crate::settings_file::acl_windows::current_user_sid().unwrap();
-        #[cfg(not(windows))]
-        let sid = "S-1-5-21-1-2-3-1001".to_owned();
         Fake {
             user: UserPlace {
                 account: "ann".to_owned(),
-                sid,
+                sid: ANN.to_owned(),
                 variables: pairs(&[("SHARECRAFT_ZZ_NOTE", r"%USERPROFILE%\x")]),
                 roaming: Some(root.join("Roaming")),
             },
@@ -1316,6 +1374,7 @@ shortcut reads them;\r\n\
             libraries: Ok(vec!["Team files".to_owned()]),
             ran: Mutex::new(Vec::new()),
             on_stop: Box::new(|| {}),
+            owner: (ANN.to_owned(), Some(r"PC\ann".to_owned())),
         }
     }
 
@@ -1329,12 +1388,22 @@ shortcut reads them;\r\n\
         state: &Path,
         check_only: bool,
     ) -> Result<String, String> {
+        run_as(host, from, None, state, check_only).await
+    }
+
+    async fn run_as(
+        host: &Fake,
+        from: &Path,
+        user: Option<&str>,
+        state: &Path,
+        check_only: bool,
+    ) -> Result<String, String> {
         let program = from.parent().unwrap().join("NewProgram");
         let mut steps = Steps::new("bring-over");
         bring_over_with(
             host,
             from,
-            None,
+            user,
             &program,
             state,
             check_only,
@@ -1390,14 +1459,17 @@ shortcut reads them;\r\n\
         let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
         let state = temp.path().join("State");
         let said = run(&host, &from, &state, true).await.unwrap();
-        assert!(
-            said.contains("file-share library without a share login: Team files"),
+        // Each line once, at the start of a line (NSIS looks for it there).
+        assert_eq!(
+            said.matches("\nfile-share library without a share login: Team files")
+                .count(),
+            1,
             "{said}"
         );
         assert!(!said.contains("pa%25ss"), "{said}");
         host.libraries = Err("the old database could not be reached".to_owned());
         let said = run(&host, &from, &state, true).await.unwrap();
-        assert!(said.contains("could not check"), "{said}");
+        assert_eq!(said.matches("\ncould not check").count(), 1, "{said}");
         assert!(ran(&host).is_empty());
         assert!(shortcut(temp.path()).exists());
         assert!(!state.exists());
@@ -1486,17 +1558,38 @@ shortcut reads them;\r\n\
     #[cfg(windows)]
     #[tokio::test]
     async fn bring_over_a_failure_after_stopping_puts_the_old_back() {
+        for was_running in [false, true] {
+            failure_after_stopping(was_running).await;
+        }
+    }
+
+    #[cfg(windows)]
+    async fn failure_after_stopping(was_running: bool) {
         let temp = ntfs_temp();
         let from = zip_install(temp.path(), "18\n");
         let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
         let state = prepared_state(temp.path());
+        let server_pid = under(&from, r"run\server.pid");
+        if was_running {
+            write(&server_pid, "1");
+        }
         // Something else takes the settings file's place while the old ShareCraft stops: the
         // settings cannot be written after the copy.
         let blocker = state.join(super::super::SETTINGS_FILE);
-        host.on_stop = Box::new(move || std::fs::create_dir(&blocker).unwrap());
+        host.on_stop = Box::new(move || {
+            let _ = std::fs::remove_file(&server_pid);
+            std::fs::create_dir(&blocker).unwrap();
+        });
         let error = run(&host, &from, &state, false).await.unwrap_err();
-        assert!(error.contains("started again"), "{error}");
-        assert_eq!(ran(&host), ["stop.ps1", "start.ps1"]);
+        assert!(error.contains("Nothing was brought over"), "{error}");
+        assert_eq!(
+            error.ends_with(" Start ShareCraft again from the Start menu."),
+            was_running,
+            "{error}"
+        );
+        assert!(!error.contains("Start menu") || was_running, "{error}");
+        // The old ShareCraft is never started from here (ruling S8).
+        assert_eq!(ran(&host), ["stop.ps1"]);
         // Only what this run made is gone: the copies, not the folder it did not make.
         for part in ["db", "data"] {
             assert_eq!(
@@ -1525,9 +1618,72 @@ shortcut reads them;\r\n\
         host.on_stop = Box::new(move || std::fs::write(&pid, "1").unwrap());
         let error = run(&host, &from, &state, false).await.unwrap_err();
         assert!(error.contains("postmaster.pid"), "{error}");
-        assert_eq!(ran(&host), ["stop.ps1", "start.ps1"]);
+        assert!(error.contains("stopped unexpectedly"), "{error}");
+        assert_eq!(ran(&host), ["stop.ps1"]);
         assert_eq!(std::fs::read_dir(state.join("db")).unwrap().count(), 0);
         assert!(shortcut(temp.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn bring_over_refuses_another_accounts_install() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = zip_install(temp.path(), "18\n");
+        let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let state = temp.path().join("State");
+        let belongs = |account: &str| {
+            format!(
+                "the ShareCraft in {} belongs to {account}. Sign in to Windows as {account} (an \
+                 administrator) and run the installer there.",
+                from.display()
+            )
+        };
+        for check_only in [true, false] {
+            // --user naming someone else.
+            assert_eq!(
+                run_as(&host, &from, Some("bob"), &state, check_only).await,
+                Err(belongs("bob"))
+            );
+        }
+        // --user naming the account running this is fine.
+        assert!(
+            run_as(&host, &from, Some("ann"), &state, true)
+                .await
+                .is_ok()
+        );
+        // The folder owned by someone else (a standard user's install, an administrator's
+        // name typed at the UAC prompt).
+        host.owner = (BOB.to_owned(), Some(r"PC\bob".to_owned()));
+        for check_only in [true, false] {
+            assert_eq!(
+                run(&host, &from, &state, check_only).await,
+                Err(belongs(r"PC\bob"))
+            );
+        }
+        // Owned by Administrators (made elevated): the account running this brings it over.
+        host.owner = ("S-1-5-32-544".to_owned(), None);
+        assert!(run(&host, &from, &state, true).await.is_ok());
+        assert!(ran(&host).is_empty());
+        assert!(shortcut(temp.path()).exists());
+    }
+
+    #[test]
+    fn bring_over_moves_the_shortcut_by_copying_when_renaming_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let (a, b) = (temp.path().join("a.lnk"), temp.path().join("b.lnk.off"));
+        write(&a, "link");
+        let cannot = |_: &Path, _: &Path| Err(std::io::Error::other("another volume"));
+        move_file(&a, &b, cannot).unwrap();
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "link");
+        // And back, the same way.
+        move_file(&b, &a, cannot).unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "link");
+        assert!(!b.exists());
+        // Nothing is overwritten.
+        write(&b, "other");
+        assert!(move_file(&a, &b, cannot).is_err());
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "other");
+        assert!(a.exists());
     }
 
     #[cfg(windows)]

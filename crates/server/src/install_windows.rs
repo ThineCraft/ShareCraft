@@ -494,6 +494,12 @@ impl Steps {
         self.lines.push(line);
     }
 
+    /// Keeps `step` for the log without printing it: for a line the action prints itself at the
+    /// end, so that it is printed once.
+    fn keep(&mut self, step: &str) {
+        self.lines.push(format!("{}: {step}", self.action));
+    }
+
     /// Appends the steps, and `failure` if the action failed, to the install log in the state
     /// folder `state`'s `logs` folder, if that folder is there. The failure is not printed here:
     /// `main` prints it last.
