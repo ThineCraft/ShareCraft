@@ -25,8 +25,9 @@ use windows_sys::Win32::Security::{
     GROUP_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
     GetTokenInformation, INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor,
-    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_AUTO_INHERIT_REQ,
+    SE_DACL_AUTO_INHERITED, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    SEF_AVOID_OWNER_CHECK, SEF_AVOID_PRIVILEGE_CHECK, SEF_DACL_AUTO_INHERIT,
     SEF_DEFAULT_GROUP_FROM_PARENT, SEF_DEFAULT_OWNER_FROM_PARENT, SetKernelObjectSecurity,
     SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorGroup,
     SetSecurityDescriptorOwner, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -439,9 +440,16 @@ fn inherited(
 /// `descriptor`, on that file alone: `SetKernelObjectSecurity` passes nothing on.
 fn set(handle: &Handle, descriptor: PSECURITY_DESCRIPTOR, owner: bool) -> io::Result<()> {
     let what = DACL_SECURITY_INFORMATION | if owner { OWNER_SECURITY_INFORMATION } else { 0 };
+    // Kept marked as taking part in inheritance (`SE_DACL_AUTO_INHERITED`), as
+    // `SetNamedSecurityInfoW` leaves it: without the mark, what is made in the folder later gets
+    // the folder's entries as its own, not as inherited ones, and an entry later taken off the
+    // folder stays on them (CI round 2: `prepare --final` left the installer on db's files).
+    let mark = SE_DACL_AUTO_INHERIT_REQ | SE_DACL_AUTO_INHERITED;
     // SAFETY: the handle is open with `WRITE_DAC` (and `WRITE_OWNER` when `owner`); the
-    // descriptor is live.
-    if unsafe { SetKernelObjectSecurity(handle.0, what, descriptor) } == 0 {
+    // descriptor is live and only its inheritance marks change.
+    if unsafe { SetSecurityDescriptorControl(descriptor, mark, mark) } == 0
+        || unsafe { SetKernelObjectSecurity(handle.0, what, descriptor) } == 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -805,6 +813,38 @@ mod tests {
         );
         apply(&db, &format!("D:(A;OICI;FA;;;{PG})")).unwrap();
         for path in [db.clone(), db.join("base"), file] {
+            let entries = dacl_entries(&path).unwrap();
+            assert!(entries.iter().all(|(sid, ..)| sid != OTHER), "{entries:?}");
+            assert!(entries.iter().any(|(sid, ..)| sid == PG), "{entries:?}");
+        }
+    }
+
+    // CI round 2: a file made in a folder `create` made gets its entries as inherited ones, so
+    // an entry taken off the folder later goes from the file too (db's `prepare --final`).
+    #[test]
+    fn install_windows_what_a_created_folder_gets_later_follows_it() {
+        let temp = ntfs_temp();
+        let me = current_user_sid().unwrap();
+        let top = temp.path().join("top");
+        std::fs::create_dir(&top).unwrap();
+        apply(
+            &top,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})"),
+        )
+        .unwrap();
+        let db = top.join("db");
+        let sddl = format!("O:{me}D:(A;OICI;FA;;;{PG})(A;OICI;FA;;;{OTHER})");
+        create(&db, &sddl).unwrap();
+        apply(&db, &sddl).unwrap();
+        let file = db.join("PG_VERSION");
+        std::fs::write(&file, "18\n").unwrap();
+        let made = dacl_entries(&file).unwrap();
+        assert!(
+            made.iter().all(|(_, _, flags)| flags & 0x10 != 0),
+            "{made:?}"
+        );
+        apply(&db, &format!("O:{me}D:(A;OICI;FA;;;{PG})")).unwrap();
+        for path in [db.clone(), file] {
             let entries = dacl_entries(&path).unwrap();
             assert!(entries.iter().all(|(sid, ..)| sid != OTHER), "{entries:?}");
             assert!(entries.iter().any(|(sid, ..)| sid == PG), "{entries:?}");

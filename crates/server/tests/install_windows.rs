@@ -395,6 +395,8 @@ fn setup_own_in_prepared_state() {
         .arg("--data")
         .arg(state.join("data"))
         .args(["--pg-port", &port, "--no-admin"])
+        // As the installer's "this computer only" page gives it (sharecraft.nsi).
+        .args(["--public-address", "local"])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
