@@ -532,6 +532,18 @@ export function warnOnLeave(state) {
   return Number.isSafeInteger(state?.waiting) && state.waiting > 0;
 }
 
+/**
+ * Whether leaving the page loses something, for its leave warning. `live` says the document is
+ * in a live room; `editorDirty` the editor's own unsaved flag; `kept` a copy the server has not
+ * stored; `mine` the person's own copy; `liveState` the editor's last live state. In a live room
+ * the editor never saves, so its own flag stays set while the room holds every change: only
+ * changes still waiting count there, as the status ("Saved") does.
+ */
+export function leaveLoses({ live, editorDirty, kept, mine, liveState }) {
+  if (kept || mine) return true;
+  return live ? warnOnLeave(liveState) : editorDirty === true;
+}
+
 const integerHeader = (response, name, max) => {
   const text = response.headers.get(name);
   if (text === null || !/^-?\d{1,16}$/.test(text)) return null;

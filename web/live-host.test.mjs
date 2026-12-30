@@ -13,6 +13,7 @@ import {
   shownBanner,
   trackUnsaved,
   warnOnLeave,
+  leaveLoses,
 } from './live-host.js';
 
 const ORIGIN = 'https://share.test';
@@ -727,6 +728,20 @@ test('leaving_warns_while_live_changes_wait', () => {
   assert.equal(warnOnLeave({ phase: 'live', waiting: 0, canEdit: true }), false);
   assert.equal(warnOnLeave({ phase: 'offline', waiting: 3, canEdit: true }), true);
   assert.equal(warnOnLeave({ phase: 'live', waiting: 1, canEdit: true }), true);
+});
+
+test('a_live_page_ignores_the_editors_own_unsaved_flag_when_leaving', () => {
+  const saved = { phase: 'live', waiting: 0, canEdit: true };
+  // Live: the editor never saves, so its own flag stays set; only changes still waiting count.
+  assert.equal(leaveLoses({ live: true, editorDirty: true, kept: null, mine: null, liveState: saved }), false);
+  assert.equal(leaveLoses({ live: true, editorDirty: true, kept: null, mine: null, liveState: { ...saved, waiting: 2 } }), true);
+  assert.equal(leaveLoses({ live: true, editorDirty: false, kept: null, mine: null, liveState: null }), false);
+  // A copy the server has not stored, or the person's own copy, is lost either way.
+  assert.equal(leaveLoses({ live: true, editorDirty: false, kept: {}, mine: null, liveState: saved }), true);
+  assert.equal(leaveLoses({ live: true, editorDirty: false, kept: null, mine: {}, liveState: saved }), true);
+  // A file session keeps trusting the editor's flag.
+  assert.equal(leaveLoses({ live: false, editorDirty: true, kept: null, mine: null, liveState: null }), true);
+  assert.equal(leaveLoses({ live: false, editorDirty: false, kept: null, mine: null, liveState: null }), false);
 });
 
 // ---- notices (Task 13) ----
