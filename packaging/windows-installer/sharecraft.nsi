@@ -15,6 +15,9 @@
 ;   /PROXIES=<list> (127.0.0.1,::1)   /TLS=acme|files (acme)   /EMAIL=<acme email>
 ;   /CERT=<file>   /KEY=<file>   /LIVEEDITORS=<list>   /SETUP=later
 ;   /BRINGOVER=<old ShareCraft state folder>   /BRINGOVERUSER=<account>
+; A value with a "/" in it goes in quotes (/PUBLIC="https://share.example.com"): without them
+; it is cut at the "/", and the installer refuses it (options.nsh). /SETUP=later copies the
+; program and prepares the state folder only; running the installer again finishes it.
 ;
 ; Exit codes (ruling Q9): 0 done, 2 failed or refused, 3 a newer ShareCraft is installed.
 ; Passwords reach setup only on its standard input (ExecWithInput, ruling Q2); a silent install
@@ -45,6 +48,7 @@ AllowSkipFiles off
 !include WordFunc.nsh
 !include x64.nsh
 !include "${__FILEDIR__}\exec-with-input.nsh"
+!include "${__FILEDIR__}\options.nsh"
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareCraft"
 !define SERVER_EXE "sharecraft-server.exe"
@@ -107,6 +111,8 @@ Var StepName          ; what the running step is called in messages
 Var Command           ; its command line
 Var Input             ; its standard input (passwords); emptied after use
 Var LastLine          ; the last line it printed
+Var UpgradeStage      ; 0, or in an upgrade 1 services held, 2 old program removed, 3 registered
+Var BroughtOver       ; 1 once bringing over has finished
 ; The libraries bringing over found without a share login, one a line, for the finish page.
 Var NoLoginLibraries
 
@@ -128,14 +134,10 @@ Var NoLoginLibraries
   Quit
 !macroend
 
-; Reads option NAME (/NAME=value) into VAR, or DEFAULT when it is not given. $R0 holds the
-; command line.
-!macro ReadOption NAME VAR DEFAULT
-  ClearErrors
-  ${GetOptions} $R0 "/${NAME}=" ${VAR}
-  ${If} ${Errors}
-    StrCpy ${VAR} "${DEFAULT}"
-  ${EndIf}
+; Refuses option NAME, whose value REASON. A value with a "/" that is not in quotes is cut
+; there by GetOptions, so the message asks for quotes.
+!macro RefuseOption NAME REASON
+  !insertmacro Refuse 2 "/${NAME} ${REASON}. If the value has a $\"/$\", put the value in quotes, for example /PUBLIC=$\"https://share.example.com$\". Nothing was changed."
 !macroend
 
 Function .onInit
@@ -163,6 +165,10 @@ FunctionEnd
 ; The options into their variables, each checked.
 Function ReadOptions
   Push $R0
+  Push $R1
+  Push $R8
+  Push $R9
+  StrCpy $OptionsCut ""
   ${GetParameters} $R0
   !insertmacro ReadOption DATABASE $Database "own"
   !insertmacro ReadOption ADDRESS $Address "local"
@@ -176,6 +182,47 @@ Function ReadOptions
   !insertmacro ReadOption SETUP $SetupLater ""
   !insertmacro ReadOption BRINGOVER $BringOver ""
   !insertmacro ReadOption BRINGOVERUSER $BringOverUser ""
+  ; Every value is checked before anything changes (ruling S10).
+  ${If} $OptionsCut != ""
+    !insertmacro Refuse 2 "The value of $OptionsCut was cut at a $\"/$\": put the value in quotes, for example /PUBLIC=$\"https://share.example.com$\". Nothing was changed."
+  ${EndIf}
+  ${If} $Public != ""
+    Push $Public
+    Call IsWebAddress
+    Pop $R1
+    ${If} $R1 <> 1
+      !insertmacro RefuseOption PUBLIC "is not http:// or https:// followed by a host"
+    ${EndIf}
+  ${EndIf}
+  Push $Proxies
+  Call IsProxyList
+  Pop $R1
+  ${If} $R1 <> 1
+    !insertmacro RefuseOption PROXIES "must list IP addresses or ranges (address/bits), joined by commas"
+  ${EndIf}
+  ${If} $Cert != ""
+    ${IfNot} ${FileExists} "$Cert"
+    ${OrIf} ${FileExists} "$Cert\*.*"
+      !insertmacro RefuseOption CERT "is not a file that exists"
+    ${EndIf}
+  ${EndIf}
+  ${If} $Key != ""
+    ${IfNot} ${FileExists} "$Key"
+    ${OrIf} ${FileExists} "$Key\*.*"
+      !insertmacro RefuseOption KEY "is not a file that exists"
+    ${EndIf}
+  ${EndIf}
+  ${If} $AcmeEmail != ""
+    Push $AcmeEmail
+    Call IsEmail
+    Pop $R1
+    ${If} $R1 <> 1
+      !insertmacro RefuseOption EMAIL "is not an email address"
+    ${EndIf}
+  ${EndIf}
+  Pop $R9
+  Pop $R8
+  Pop $R1
   Pop $R0
   ; NSIS compares without case; each value is set again in the case setup takes.
   ${If} $Database == "own"
@@ -219,6 +266,8 @@ Function ReadOptions
   StrCpy $AdminName ""
   StrCpy $AdminPassword ""
   StrCpy $NoLoginLibraries ""
+  StrCpy $UpgradeStage 0
+  StrCpy $BroughtOver 0
 FunctionEnd
 
 ; A newer ShareCraft refuses (exit 3); one this installer put there, with its settings, is
@@ -272,13 +321,67 @@ FunctionEnd
 ; ---------------------------------------------------------------------------------------------
 ; Running the server's commands
 
-; Fails the install: the message names the step, what it said last and the logs, and the
-; exit code is 2. Nothing is deleted from the state folder.
+; Fails the install: the message names the step, what it said last, what state ShareCraft is
+; left in, and the logs; the exit code is 2. Nothing is deleted from the state folder.
+;
+; An upgrade that fails before the old program is removed ($UpgradeStage 1) puts the services'
+; start types back and starts the old ShareCraft again: its program is still whole. One that
+; fails after that ($UpgradeStage 2) leaves the services stopped and disabled, and says so.
 Function Fail
   DetailPrint "$StepName failed."
-  MessageBox MB_ICONSTOP|MB_OK "ShareCraft could not be installed: $StepName failed.$\r$\n$\r$\n$LastLine$\r$\n$\r$\nThe details are in the log files in $StateDir\logs. Nothing was deleted from $StateDir." /SD IDOK
+  StrCpy $1 "installed"
+  ${If} $Upgrade = 1
+    StrCpy $1 "upgraded"
+  ${EndIf}
+  StrCpy $2 ""
+  ${If} $UpgradeStage = 1
+    ; Put back first, so a failure while putting back does not come here again.
+    StrCpy $UpgradeStage 0
+    StrCpy $3 $LastLine
+    Call StartOldServices
+    Pop $2
+    StrCpy $LastLine $3
+  ${ElseIf} $UpgradeStage = 2
+    StrCpy $2 "The ShareCraft services are stopped and disabled. Run this installer again to finish the upgrade."
+  ${ElseIf} $BroughtOver = 1
+    StrCpy $2 "The old ShareCraft was brought over: it is stopped and its Start-menu entry was moved. Run this installer again to finish installing ShareCraft."
+  ${EndIf}
+  ${If} $2 != ""
+    DetailPrint "$2"
+    StrCpy $2 "$2$\r$\n$\r$\n"
+  ${EndIf}
+  MessageBox MB_ICONSTOP|MB_OK "ShareCraft could not be $1: $StepName failed.$\r$\n$\r$\n$LastLine$\r$\n$\r$\n$2The details are in the log files in $StateDir\logs. Nothing was deleted from $StateDir." /SD IDOK
   SetErrorLevel 2
   Abort "$StepName failed. The details are in the log files in $StateDir\logs."
+FunctionEnd
+
+; After an upgrade failed before the old program was removed: the services that are there are
+; set back to start automatically, as register and pg_ctl register made them, and the old
+; program starts them. Leaves on the stack what to tell the administrator.
+!macro StartAutomatically NAME
+  nsExec::Exec `"$SYSDIR\sc.exe" query ${NAME}`
+  Pop $0
+  ${If} $0 = 0
+    nsExec::Exec `"$SYSDIR\sc.exe" config ${NAME} start= auto`
+    Pop $0
+  ${EndIf}
+!macroend
+
+Function StartOldServices
+  DetailPrint "Starting the old ShareCraft again..."
+  !insertmacro StartAutomatically ShareCraft
+  !insertmacro StartAutomatically ShareCraftScanner
+  !insertmacro StartAutomatically ShareCraftPostgreSQL
+  Delete "$Output"
+  StrCpy $Input ""
+  !insertmacro ExecWithInput `"$Exe" install-windows start` "$Input" "$Output"
+  Pop $0
+  Call ShowOutput
+  ${If} $0 = 0
+    Push "The old ShareCraft $InstalledVersion was started again; nothing was changed."
+  ${Else}
+    Push "The old ShareCraft $InstalledVersion could not be started again ($LastLine). Run this installer again, or start the ShareCraft services in Services."
+  ${EndIf}
 FunctionEnd
 
 ; Runs $Command with $Input on its standard input, shows what it printed, and fails the
@@ -443,8 +546,23 @@ FunctionEnd
 Function CopyProgram
   DetailPrint "Copying the program to $INSTDIR..."
   SetOutPath "$INSTDIR"
+  ; "try": a file that cannot be written sets the error flag instead of asking, so it fails
+  ; the install through Fail like every other step.
+  SetOverwrite try
+  ClearErrors
   File /r "${STAGE}\*.*"
+  ${If} ${Errors}
+    StrCpy $StepName "Copying the program to $INSTDIR"
+    StrCpy $LastLine "Some of its files could not be written; another program may be using them."
+    Call Fail
+  ${EndIf}
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    StrCpy $StepName "Writing $INSTDIR\uninstall.exe"
+    StrCpy $LastLine "The uninstaller could not be written."
+    Call Fail
+  ${EndIf}
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "ShareCraft"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "VersionNumber" "${VERSION_NUMBER}"
@@ -516,10 +634,12 @@ Function RunSetup
       StrCpy $Command "$Command --admin-name"
       !insertmacro Argument $AdminName
     ${EndIf}
-    ${If} $Input == ""
-      StrCpy $Input $AdminPassword
+    ; setup reads the database password first, so with an existing database its line comes
+    ; first even when it is empty.
+    ${If} $Database == "existing"
+      StrCpy $Input "$DbPassword$\n$AdminPassword"
     ${Else}
-      StrCpy $Input "$Input$\n$AdminPassword"
+      StrCpy $Input $AdminPassword
     ${EndIf}
   ${EndIf}
   StrCpy $Command "$Command --scanner-port auto"
@@ -541,6 +661,7 @@ Function RunBringOver
   StrCpy $Command `$Command --program "$INSTDIR" --state "$StateDir"`
   StrCpy $Input ""
   Call RunStep
+  StrCpy $BroughtOver 1
   Call TurnOffOldStartMenu
 FunctionEnd
 
@@ -573,6 +694,10 @@ Function FinishServices
   !insertmacro InstallWindows "Closing the database folder to the installer" prepare `--state "$StateDir" --final`
   !insertmacro InstallWindows "Registering the services" register `--program "$INSTDIR" --state "$StateDir"`
   Call PutBackStartTypes
+  ${If} $UpgradeStage = 2
+    ; The services start automatically again.
+    StrCpy $UpgradeStage 3
+  ${EndIf}
   !insertmacro InstallWindows "Setting the firewall rules" firewall `--state "$StateDir"`
   !insertmacro InstallWindows "Starting ShareCraft" start ""
 FunctionEnd
@@ -599,9 +724,10 @@ Function FirstInstall
   ${If} ${FileExists} "$StateDir\${SETTINGS_FILE}"
     Call FinishServices
   ${Else}
-    ; Without settings there is nothing to register or start (ruling Q7).
+    ; /SETUP=later (ruling Q7 as amended by S10): no services, nothing started. Run again with
+    ; no settings file, the installer is a first install, which finishes it.
     !insertmacro InstallWindows "Closing the database folder to the installer" prepare `--state "$StateDir" --final`
-    DetailPrint "ShareCraft is not set up yet. Run sharecraft-server setup as an administrator, then this installer again to register and start the services."
+    DetailPrint "Run this installer again to finish setting up ShareCraft."
   ${EndIf}
 FunctionEnd
 
@@ -673,8 +799,11 @@ Function Upgrade
   ${If} $BringOver != ""
     DetailPrint "/BRINGOVER is ignored: ShareCraft is installed already."
   ${EndIf}
+  ; Until the old program is removed, a failure starts the old ShareCraft again (Fail).
+  StrCpy $UpgradeStage 1
   Call HoldServices
   !insertmacro InstallWindows "Stopping ShareCraft" stop ""
+  StrCpy $UpgradeStage 2
   Call RemoveOldProgram
   Call CopyProgram
   Call FinishServices

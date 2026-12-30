@@ -73,8 +73,8 @@ pub fn run_installer(args: &[String]) -> Result<()> {
     let number = version_number(&version.name);
     let sources = Sources {
         root,
-        xtask: server.clone(),
         server,
+        xtask: None,
         postgres,
         editors,
         version,
@@ -436,6 +436,17 @@ mod tests {
             assert_eq!(licences.contains("editors\\gridcraft"), editors);
             assert!(licences.contains("sharecraft-server.exe"), "{licences}");
         }
+        // The installer needs no xtask.exe; the zip refuses to go without one.
+        let mut sources = sources;
+        sources.xtask = None;
+        stage(
+            &sources,
+            &base.join("no-xtask-installer"),
+            Layout::Installer { editors: false },
+        )
+        .unwrap();
+        let error = stage(&sources, &base.join("no-xtask-zip"), Layout::Zip).unwrap_err();
+        assert!(error.contains("xtask.exe"), "{error}");
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

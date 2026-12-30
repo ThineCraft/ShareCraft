@@ -83,7 +83,7 @@ pub fn run_package(args: &[String]) -> Result<()> {
     let sources = Sources {
         root,
         server: release.join("sharecraft-server.exe"),
-        xtask: release.join("xtask.exe"),
+        xtask: Some(release.join("xtask.exe")),
         postgres,
         editors,
         version,
@@ -419,9 +419,9 @@ fn forbidden_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 pub(crate) struct Sources {
     /// The workspace root: `web`, `editors`, `packaging\windows` and the licence texts.
     pub(crate) root: PathBuf,
-    /// The release builds. `xtask` is used only by [`Layout::Zip`].
+    /// The release builds. [`Layout::Zip`] needs `xtask`; the installer has none (ruling Q3).
     pub(crate) server: PathBuf,
-    pub(crate) xtask: PathBuf,
+    pub(crate) xtask: Option<PathBuf>,
     /// The PostgreSQL installation to copy.
     pub(crate) postgres: PathBuf,
     /// The ids of the editors to copy, all checked against `editors.toml`.
@@ -448,13 +448,19 @@ pub(crate) fn stage(sources: &Sources, folder: &Path, layout: Layout) -> Result<
         return Err(format!("{} already exists", folder.display()));
     }
     let (programs, editors): (Vec<(&PathBuf, &str)>, &[String]) = match layout {
-        Layout::Zip => (
-            vec![
-                (&sources.server, "bin\\sharecraft-server.exe"),
-                (&sources.xtask, "bin\\xtask.exe"),
-            ],
-            &sources.editors,
-        ),
+        Layout::Zip => {
+            let xtask = sources
+                .xtask
+                .as_ref()
+                .ok_or("the zip needs xtask.exe, and none was built")?;
+            (
+                vec![
+                    (&sources.server, "bin\\sharecraft-server.exe"),
+                    (xtask, "bin\\xtask.exe"),
+                ],
+                &sources.editors,
+            )
+        }
         Layout::Installer { editors } => (
             vec![(&sources.server, "sharecraft-server.exe")],
             if editors { &sources.editors } else { &[] },
@@ -922,7 +928,7 @@ pub(crate) mod tests {
         Sources {
             root,
             server: base.join("release").join("sharecraft-server.exe"),
-            xtask: base.join("release").join("xtask.exe"),
+            xtask: Some(base.join("release").join("xtask.exe")),
             postgres,
             editors: vec!["gridcraft".to_owned()],
             version: Version {
