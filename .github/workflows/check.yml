@@ -254,8 +254,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows
+      # A throwaway cluster of the runner's PostgreSQL (its service is not running) on
+      # 127.0.0.1:5432 for the setup tests, and its programs for setup --database own.
+      - name: PostgreSQL
+        shell: pwsh
+        run: |
+          if (-not $env:PGROOT) { Write-Error "the runner has no PGROOT"; exit 1 }
+          $data = "$env:RUNNER_TEMP\pgdata"
+          $pw = "$env:RUNNER_TEMP\pgpw"
+          Set-Content -Path $pw -Value "ci-only-throwaway" -NoNewline
+          & "$env:PGROOT\bin\initdb.exe" -D $data -U sharecraft --pwfile $pw --auth=scram-sha-256 --encoding=UTF8 --locale=C
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item $pw
+          & "$env:PGROOT\bin\pg_ctl.exe" start -w -D $data -l "$env:RUNNER_TEMP\pg.log" -o "-p 5432 -c listen_addresses=127.0.0.1 -c max_connections=300"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP\pg.log"; exit 1 }
+          $env:PGPASSWORD = "ci-only-throwaway"
+          & "$env:PGROOT\bin\createdb.exe" -h 127.0.0.1 -p 5432 -U sharecraft sharecraft_test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "TEST_DATABASE_URL=postgres://sharecraft:ci-only-throwaway@127.0.0.1:5432/sharecraft_test" >> $env:GITHUB_ENV
+          "TEST_PG_BIN=$env:PGROOT\bin" >> $env:GITHUB_ENV
       - name: Unit tests
-        run: cargo test -p server --lib -- install_windows standin_scanner
+        run: cargo test -p server --lib
+      - name: Setup, TLS files and settings file tests
+        run: cargo test -p server --test setup --test tls_files --test settings_file
       - name: Admin tests
         run: cargo test -p server --test install_windows -- --nocapture
 
