@@ -39,6 +39,7 @@ mod fake_github;
 #[allow(dead_code)]
 mod fake_graph;
 mod fake_secret_provider;
+mod installer;
 mod package;
 mod tls_proxy;
 
@@ -110,9 +111,10 @@ fn main() -> ExitCode {
             fake_secret_provider::run(&std::env::args().skip(2).collect::<Vec<_>>())
         }
         Some("package") => package::run_package(&std::env::args().skip(2).collect::<Vec<_>>()),
+        Some("installer") => installer::run_installer(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("tls-proxy") => tls_proxy::run(&std::env::args().skip(2).collect::<Vec<_>>()),
         _ => Err(
-            "usage: cargo xtask <web|check|licences|wasm|pages|test|scale|editors|fake-icap|fake-graph|fake-github|fake-secret-provider|package|tls-proxy>"
+            "usage: cargo xtask <web|check|licences|wasm|pages|test|scale|editors|fake-icap|fake-graph|fake-github|fake-secret-provider|package|installer|tls-proxy>"
                 .to_owned(),
         ),
     };
