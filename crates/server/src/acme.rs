@@ -11,8 +11,8 @@
 //!
 //! An account that was made but cannot be saved is kept in memory and saved by a later attempt,
 //! rather than another being made. An account the authority refuses as gone (deactivated,
-//! revoked or unknown) is replaced, at most once an attempt; the old file is kept as
-//! `account.json.old`.
+//! revoked or unknown) is replaced, at most once an attempt, and a replacement not again until
+//! an order on it has been accepted; the old file is kept as `account.json.old`.
 //!
 //! While there is no certificate the listener answers only the challenge: every other handshake
 //! is refused (see [`tls::Resolver`]). Nothing is ever served over plain HTTP.
@@ -230,6 +230,7 @@ pub fn spawn_acme_with_log(
         connect: Arc::new(move || https_client(extra_roots.as_deref())),
         account: None,
         unsaved: None,
+        replaced_unproven: false,
         log: Arc::clone(&log),
     };
     let clock: Clock = Arc::new(OffsetDateTime::now_utc);
@@ -612,6 +613,10 @@ struct Client {
     account: Option<Account>,
     /// An account made but not yet saved.
     unsaved: Option<(Account, StoredAccount)>,
+    /// A refused account was replaced and no order has been accepted since: the replacement is
+    /// not replaced in turn, or an authority refusing every order would get a new account each
+    /// attempt.
+    replaced_unproven: bool,
     log: Log,
 }
 
@@ -720,18 +725,21 @@ impl Client {
         let request = NewOrder::new(&identifiers);
         let placed = match account.new_order(&request).await {
             // Once: the replacement's order is not looked at again. An account made just now
-            // is not replaced, or each attempt would make two.
-            Err(e) if !made_now && account_gone(&e) => {
+            // is not replaced, or each attempt would make two; nor is a replacement before an
+            // order on it has been accepted.
+            Err(e) if !made_now && !self.replaced_unproven && account_gone(&e) => {
                 (self.log)(
                     LogLevel::Problem,
                     "HTTPS: the Let's Encrypt account was refused; making a new one",
                 );
                 self.account = None;
+                self.replaced_unproven = true;
                 self.make_account().await?.new_order(&request).await
             }
             placed => placed,
         };
         let mut order = placed.map_err(|e| format!("cannot place the order: {}", reason(&e)))?;
+        self.replaced_unproven = false;
         let mut authorizations = order.authorizations();
         while let Some(authorization) = authorizations.next().await {
             let mut authorization = authorization
@@ -1429,6 +1437,7 @@ mod tests {
             connect: Arc::new(move || Ok(Box::new(StandIn(Arc::clone(&authority))))),
             account: None,
             unsaved: None,
+            replaced_unproven: false,
             log,
         };
         (client, lines)
@@ -1532,22 +1541,30 @@ mod tests {
         assert_eq!(account_id(&dir, "account.json.old"), account(2));
     }
 
-    // An account made in this attempt is not replaced, and a replacement is not replaced again
-    // in the same attempt.
+    // An account made in this attempt is not replaced, and a replacement is not replaced again,
+    // in this attempt or a later one, until an order on it has been accepted (final review,
+    // Task 4 minor 1): an authority that refuses every order does not get an account an attempt.
     #[tokio::test]
-    async fn an_account_is_replaced_at_most_once_an_attempt() {
+    async fn an_account_is_replaced_at_most_once_until_an_order_is_accepted() {
         let data = tempfile::tempdir().unwrap();
         let dir = tls_dir(data.path());
         let authority = Arc::new(Mutex::new(Authority::default()));
         authority.lock().unwrap().refuses_all = true;
         let (mut client, _lines) = client(&dir, &authority);
-        for made in [1, 2] {
+        for made in [1, 2, 2, 2] {
             let error = client.attempt().await.unwrap_err();
             assert!(error.starts_with("cannot place the order: "), "{error}");
             assert_eq!(authority.lock().unwrap().accounts_made, made);
         }
-        // One order in the first attempt, two (the account and its replacement) in the second.
-        assert_eq!(authority.lock().unwrap().ordered_by.len(), 3);
+        // One order in the first attempt, two (the account and its replacement) in the second,
+        // one in each after.
+        assert_eq!(authority.lock().unwrap().ordered_by.len(), 5);
+        // Once an order on the replacement is accepted, it may be replaced again.
+        authority.lock().unwrap().refuses_all = false;
+        attempt_reaches_the_order(&mut client).await;
+        authority.lock().unwrap().gone.push(format!("{CA}/acct/2"));
+        attempt_reaches_the_order(&mut client).await;
+        assert_eq!(authority.lock().unwrap().accounts_made, 3);
     }
 
     // A certificate that is already expired when it arrives is not ordered again and again:
