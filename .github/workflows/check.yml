@@ -320,6 +320,10 @@ jobs:
           $configuration.Run.Path = "packaging\windows-installer\tests\installer.Tests.ps1"
           $configuration.Run.PassThru = $true
           $configuration.Output.Verbosity = "Detailed"
+          # The tests build on each other: after a failure the rest of the block is skipped.
+          if ($configuration.Run.PSObject.Properties.Name -contains "SkipRemainingOnFailure") {
+            $configuration.Run.SkipRemainingOnFailure = "Block"
+          }
           $result = Invoke-Pester -Configuration $configuration
           # Skipped tests would pass without a sign that nothing ran.
           if ($result.Result -ne "Passed" -or $result.PassedCount -eq 0 -or $result.SkippedCount -ne 0) { exit 1 }

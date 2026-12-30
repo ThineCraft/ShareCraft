@@ -470,6 +470,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&base).unwrap();
     }
+
     #[test]
     fn installer_stage_has_the_program_at_the_root() {
         let base = scratch("installer-stage");

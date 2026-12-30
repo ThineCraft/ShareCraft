@@ -5,6 +5,9 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File make-zip-install.ps1 -PgRoot <folder>
 #
+# With -StartDatabase it makes nothing: it starts the database of the install made before, as
+# the zip's start script does.
+#
 # Only for GitHub's runners: it writes into this account's real profile. Run it in Windows
 # PowerShell 5.1, which the zip's scripts are written for. It needs an empty profile (no
 # ShareCraft installed for this account) and changes nothing otherwise. It adds no
@@ -12,7 +15,8 @@
 #
 # This file is kept ASCII so that Windows PowerShell reads it the same on every code page.
 param(
-    [Parameter(Mandatory)][string]$PgRoot,
+    [string]$PgRoot,
+    [switch]$StartDatabase,
     [int]$AppPort = 8790,
     [int]$PgPort = 5440,
     [int]$IcapPort = 1344
@@ -25,6 +29,13 @@ $scripts = Join-Path $PSScriptRoot '..\..\windows\scripts'
 $scripts = [System.IO.Path]::GetFullPath($scripts)
 . (Join-Path $scripts 'common.ps1')
 Clear-DatabaseEnvironment
+
+if ($StartDatabase) {
+    $paths = Get-ShareCraftPaths
+    Start-Postgres -Paths $paths -PgBin $paths.PgBin
+    exit 0
+}
+if (-not $PgRoot) { throw '-PgRoot is needed' }
 
 # The cluster is made with install.ps1's own functions. The script itself would install, so
 # only these functions are taken from it.

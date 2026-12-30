@@ -460,8 +460,7 @@ Describe 'The Windows installer' -Skip:$Skip {
         }
         # A silent installer prints nothing: the install log is where it names the logs.
         $said = @(Get-InstallLog | Select-Object -Skip $before) -join "`n"
-        $said | Should -Match 'start: failed: '
-        $said | Should -Match ([regex]::Escape((Join-Path $script:State 'logs')))
+        $said | Should -Match "start: failed: .*$([regex]::Escape((Join-Path $script:State 'logs')))"
         @(Get-Service -Name $script:Services).Count | Should -Be 3
         (Get-FileHash -LiteralPath $script:Settings).Hash | Should -Be $settings
         (Get-Item -LiteralPath (Join-Path $script:State 'db\PG_VERSION')).LastWriteTimeUtc | Should -Be $cluster
@@ -495,10 +494,13 @@ Describe 'The Windows installer' -Skip:$Skip {
         $permissions = (& sc.exe sdshow ShareCraftScanner | Where-Object { $_ }) -join ''
         $permissions | Should -Match '^D:'
         $mark = Get-ProgramMark
+        $before = @(Get-InstallLog).Count
         & sc.exe sdset ShareCraftScanner ($permissions -replace '^D:(P|AI|AR)*', '$0(D;;WP;;;BA)') | Out-Null
         $LASTEXITCODE | Should -Be 0
         try {
             Install | Should -Be 2
+            # ShareCraft itself was stopped before the scanner refused: it was started again.
+            (@(Get-InstallLog | Select-Object -Skip $before) -join "`n") | Should -Match '(?m)stop: stopped service ShareCraft$'
             Assert-Running
             Get-ProgramMark | Should -Be $mark
             Wait-Answer "$($script:Local)/healthz" | Should -Be 200
@@ -527,6 +529,10 @@ Describe 'The Windows installer' -Skip:$Skip {
         $script:KeptUninstaller = Join-Path $script:Work 'kept-uninstall.exe'
         Copy-Item -LiteralPath (Join-Path $script:Program 'uninstall.exe') -Destination $script:KeptUninstaller
         $settings = (Get-FileHash -LiteralPath $script:Settings).Hash
+        # A file of the data, so that a listing of nothing cannot pass for one that was kept.
+        $marker = Join-Path $script:State 'data\kept-marker.txt'
+        Set-Content -LiteralPath $marker -Value 'kept through uninstall'
+        $markerHash = (Get-FileHash -LiteralPath $marker).Hash
         $data = Get-Files (Join-Path $script:State 'data')
         $cluster = Get-ClusterFiles (Join-Path $script:State 'db')
         $cluster.Count | Should -BeGreaterThan 100
@@ -539,7 +545,11 @@ Describe 'The Windows installer' -Skip:$Skip {
         Test-Path -LiteralPath $script:UninstallKey | Should -BeFalse
         @(Get-ChildItem -LiteralPath $script:Program -Force).Name | Should -Be 'note.txt'
         (Get-FileHash -LiteralPath $script:Settings).Hash | Should -Be $settings
-        Get-Files (Join-Path $script:State 'data') | Should -Be $data
+        Test-Path -LiteralPath (Join-Path $script:State 'data') -PathType Container | Should -BeTrue
+        $kept = @(Get-Files (Join-Path $script:State 'data'))
+        $kept.Count | Should -BeGreaterThan 0
+        $kept | Should -Be $data
+        (Get-FileHash -LiteralPath $marker).Hash | Should -Be $markerHash
         Assert-ClusterKept $cluster (Join-Path $script:State 'db')
     }
 
@@ -642,7 +652,7 @@ Describe 'The Windows installer' -Skip:$Skip {
         Test-OldDatabaseRuns | Should -BeTrue
     }
 
-    It '17 leaves the old ShareCraft running when bringing over is refused (review focus 4)' {
+    It '17 leaves the old ShareCraft running when bringing over is refused before anything changes' {
         # Another PostgreSQL major version, on the install itself: the installer brings over only
         # from the account's own Local AppData, with the data where settings.cmd says.
         $version = Join-Path $script:OldRoot 'db\PG_VERSION'
@@ -661,6 +671,41 @@ Describe 'The Windows installer' -Skip:$Skip {
         Get-Files (Join-Path $script:State 'db') | Should -BeNullOrEmpty
         Get-Files (Join-Path $script:State 'data') | Should -BeNullOrEmpty
         @(Get-Service -Name $script:Services -ErrorAction SilentlyContinue).Count | Should -Be 0
+    }
+
+    It '17b puts everything back when bringing over fails after stopping the old ShareCraft' {
+        # A file of the old data that cannot be read: the copy fails after stop.ps1 has run
+        # and the database has been copied.
+        $data = Get-Files (Join-Path $script:OldRoot 'data')
+        $before = @(Get-InstallLog).Count
+        $held = [System.IO.File]::Open((Join-Path $script:OldRoot 'data\from-the-zip.txt'), 'Open', 'Read', 'None')
+        try {
+            Install "/BRINGOVER=`"$($script:OldRoot)`"" | Should -Be 2
+        } finally {
+            $held.Dispose()
+        }
+
+        $said = @(Get-InstallLog | Select-Object -Skip $before) -join "`n"
+        $said | Should -Match 'bring-over: stopped the old ShareCraft'
+        $said | Should -Match 'Nothing was brought over'
+        $said | Should -Match 'Start ShareCraft again'
+        foreach ($name in 'db', 'data', 'tls') {
+            Get-Files (Join-Path $script:State $name) | Should -BeNullOrEmpty -Because "nothing may stay in $name"
+        }
+        Test-Path -LiteralPath $script:Settings | Should -BeFalse
+        Test-Path -LiteralPath $script:StartupLink | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $script:StartMenu 'ShareCraft.lnk') | Should -BeTrue
+        @(Get-ChildItem -LiteralPath $script:OldRoot -Filter '*.lnk.off') | Should -BeNullOrEmpty
+        @(Get-Service -Name $script:Services -ErrorAction SilentlyContinue).Count | Should -Be 0
+        Get-Files (Join-Path $script:OldRoot 'data') | Should -Be $data
+
+        # The installer never starts the old ShareCraft again (rulings S8, S12a): it is left
+        # stopped, with the instruction above. Its database is started here for the next test.
+        Test-OldDatabaseRuns | Should -BeFalse
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass `
+            -File (Join-Path $script:Tests 'make-zip-install.ps1') -StartDatabase | Out-Host
+        $LASTEXITCODE | Should -Be 0
+        Test-OldDatabaseRuns | Should -BeTrue
     }
 
     It '18 brings the zip install over' {
