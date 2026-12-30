@@ -3578,7 +3578,7 @@ cargo xtask test -j 3 -p server --test sync_changes</code></pre>
 </tbody></table></div>
 <p>They start automatically and are restarted after a failure (after 10, 10 and then 60 seconds; the count resets after a day). ShareCraft has 30 seconds at Windows shutdown. An upgrade disables the services while the program is replaced.</p>
 <h3>Limits of ShareCraft's own HTTPS</h3>
-<p>The HTTPS listener takes 256 TLS handshakes in progress at once in all and 16 from one address, and 128 open connections from one address. The plain-HTTP redirect beside it has no handshakes: only its own limit of 128 open connections from one address applies. A connection over a limit is closed at once. On both, a connection with no bytes either way for 300 seconds is closed.</p>
+<p>The HTTPS listener takes 256 TLS handshakes in progress at once in all and 16 from one address, and 128 open connections from one address. The plain-HTTP redirect beside it has no handshakes: only its own limit of 128 open connections from one address applies. A connection over a limit is closed at once. An IPv6 address counts by its network of 64 bits (one host is often given all of it). Refusals are printed at most once a minute per address; past 4096 addresses remembered, the rest are counted together in one line. On both, a connection with no bytes either way for 300 seconds is closed.</p>
 <h3>Checks on GitHub</h3>
 <ul class="band">
 <li><strong>Job <code>windows</code></strong> runs the unit and admin tests of <code>install-windows</code> and the scanner. The admin tests run only when the process is elevated and <code>SHARECRAFT_ADMIN_TESTS=1</code>.</li>

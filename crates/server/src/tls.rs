@@ -27,8 +27,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
-use crate::limits::{Gate, HandshakePermit};
-pub use crate::limits::{Limited, Limits};
+use crate::limits::{Gate, HandshakePermit, Limited, Limits};
 
 /// How long a client has to finish the TLS handshake before its connection is closed.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
