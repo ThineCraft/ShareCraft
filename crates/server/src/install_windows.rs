@@ -22,6 +22,9 @@
 //! - `bring-over --from <folder> [--user <account>] [--check-only] [--program <dir>]
 //!   [--state <dir>]` brings a ShareCraft installed from the zip over into the state folder
 //!   (see [`bring_over`]).
+//! - `tls-files --cert <file> --key <file> [--state <dir>]` copies the certificate and key into
+//!   the state folder's `tls` folder, which only SYSTEM, Administrators and the server may read,
+//!   and points the settings at the copies (see [`tls_files`]).
 //!
 //! The permissions are worked out as text (SDDL) on every system, so they are tested on every
 //! system; setting and reading them is Windows only. The same holds for the services' command
@@ -42,6 +45,7 @@ mod registry;
 #[cfg(windows)]
 mod scm;
 pub mod services;
+pub mod tls_files;
 
 pub use firewall::{firewall_rules, open_address};
 pub use services::{
@@ -53,7 +57,8 @@ pub use services::{
 pub const USAGE: &str = "usage: sharecraft-server install-windows prepare [--state <dir>] \
      [--final] | register [--program <dir>] [--state <dir>] | start | stop | unregister \
      | firewall [--state <dir>] | open-address [--state <dir>] | bring-over --from <folder> \
-     [--user <account>] [--check-only] [--program <dir>] [--state <dir>]";
+     [--user <account>] [--check-only] [--program <dir>] [--state <dir>] | tls-files \
+     --cert <file> --key <file> [--state <dir>]";
 
 /// The error of every action off Windows.
 #[cfg(not(windows))]
@@ -221,6 +226,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "bring-over" => bring_over_action(bring_over::parse_args(rest)?),
+        "tls-files" => {
+            let args = tls_files::parse_args(rest)?;
+            let state = args.folders.state_or_default()?;
+            tls_files::copy_tls_files(&args.cert, &args.key, &state, &Names::installed())
+                .map(|_| ())
+        }
         other => Err(format!(
             "unknown install-windows action{}; {USAGE}",
             crate::cli::shown_argument(other)
@@ -582,32 +593,9 @@ fn prepare_steps(
     // the services (ruling S6).
     let mut there = Vec::new();
     for part in parts() {
-        let folder = part.folder(state);
-        let metadata = match std::fs::symlink_metadata(&folder) {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("cannot read folder {}: {e}", folder.display())),
-        };
-        if is_reparse_point(&metadata) {
-            return Err(format!(
-                "refusing {}: it is a junction or link, not a folder",
-                folder.display()
-            ));
+        if check_folder(&part.folder(state), &[&server, &postgres, &scanner])? {
+            there.push(part);
         }
-        if !metadata.is_dir() {
-            return Err(format!("refusing {}: it is not a folder", folder.display()));
-        }
-        let (owner, owner_name) = acl::owner(&folder)
-            .map_err(|e| format!("cannot read the owner of folder {}: {e}", folder.display()))?;
-        if !trusted_owner(&owner, &[&server, &postgres, &scanner]) {
-            return Err(format!(
-                "refusing {}: it is owned by {}, not by Administrators, SYSTEM or ShareCraft's \
-                 services; remove it or give it to Administrators first",
-                folder.display(),
-                owner_name.unwrap_or(owner)
-            ));
-        }
-        there.push(part);
     }
     for part in parts() {
         let folder = part.folder(state);
@@ -633,6 +621,38 @@ fn prepare_steps(
         ));
     }
     Ok(())
+}
+
+/// Whether the folder `folder` is there, refusing one that is a junction or link, is not a
+/// folder, or is owned by anyone but Windows, Administrators or the `services`' accounts
+/// (ruling S6).
+#[cfg(windows)]
+fn check_folder(folder: &Path, services: &[&str]) -> Result<bool, String> {
+    let metadata = match std::fs::symlink_metadata(folder) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot read folder {}: {e}", folder.display())),
+    };
+    if is_reparse_point(&metadata) {
+        return Err(format!(
+            "refusing {}: it is a junction or link, not a folder",
+            folder.display()
+        ));
+    }
+    if !metadata.is_dir() {
+        return Err(format!("refusing {}: it is not a folder", folder.display()));
+    }
+    let (owner, owner_name) = acl::owner(folder)
+        .map_err(|e| format!("cannot read the owner of folder {}: {e}", folder.display()))?;
+    if !trusted_owner(&owner, services) {
+        return Err(format!(
+            "refusing {}: it is owned by {}, not by Administrators, SYSTEM or ShareCraft's \
+             services; remove it or give it to Administrators first",
+            folder.display(),
+            owner_name.unwrap_or(owner)
+        ));
+    }
+    Ok(true)
 }
 
 #[cfg(not(windows))]

@@ -267,6 +267,8 @@ mod tests {
                 assert!(descriptor(&sddl).is_ok(), "{sddl}");
             }
         }
+        let tls = super::super::tls_files::tls_sddl(&server);
+        assert!(descriptor(&tls).is_ok(), "{tls}");
         assert!(descriptor("D:(A;;XX;;;nonsense)").is_err());
     }
 }

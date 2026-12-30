@@ -83,6 +83,10 @@ Section
   !insertmacro Expect IsExistingFile "$EXEDIR" 0
   !insertmacro Expect IsExistingFile "$EXEDIR\not-there.pem" 0
   !insertmacro Expect IsExistingFile "" 0
+  !insertmacro Expect IsReadableFile "$EXEPATH" 1
+  !insertmacro Expect IsReadableFile "$EXEDIR" 0
+  !insertmacro Expect IsReadableFile "$EXEDIR\not-there.pem" 0
+  !insertmacro Expect IsReadableFile "" 0
 
   !insertmacro Expect2 ListHasName "gridcraft,wordcraft" "wordcraft" 1
   !insertmacro Expect2 ListHasName "gridcraft, pdfcraft" "pdfcraft" 1

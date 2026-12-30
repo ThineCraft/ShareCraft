@@ -643,17 +643,18 @@ Function AddressLeave
   ${ElseIf} $Address == "https"
     !insertmacro RefuseQuote $Cert "The certificate file"
     !insertmacro RefuseQuote $Key "The key file"
+    ; The installer copies them into the state folder (ruling S12b): it must be able to read them.
     Push $Cert
-    Call IsExistingFile
+    Call IsReadableFile
     Pop $0
     ${If} $0 <> 1
-      !insertmacro PageError "The certificate file is not there: $Cert"
+      !insertmacro PageError "The certificate file is not there, or the installer cannot read it: $Cert"
     ${EndIf}
     Push $Key
-    Call IsExistingFile
+    Call IsReadableFile
     Pop $0
     ${If} $0 <> 1
-      !insertmacro PageError "The key file is not there: $Key"
+      !insertmacro PageError "The key file is not there, or the installer cannot read it: $Key"
     ${EndIf}
   ${EndIf}
 

@@ -457,6 +457,30 @@ Function IsExistingFile
   Exch $0
 FunctionEnd
 
+; Stack in: a path. Out: 1 when it is a file that exists and this process may open for reading
+; (ruling S12b: the installer copies it, so it must be able to read it), 0 otherwise.
+Function IsReadableFile
+  Exch $0
+  Push $1
+  Push $0
+  Call IsExistingFile
+  Pop $1
+  ${If} $1 = 1
+    ClearErrors
+    FileOpen $1 "$0" r
+    ${If} ${Errors}
+      StrCpy $0 0
+    ${Else}
+      FileClose $1
+      StrCpy $0 1
+    ${EndIf}
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
 ; Stack in: a list joined by ",", a name (top). Out: 1 when an entry of the list, without the
 ; spaces around it, is the name, 0 otherwise.
 Function ListHasName

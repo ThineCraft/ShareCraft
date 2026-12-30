@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use server::install_windows::firewall::{HTTPS_RULE, remove_firewall, set_firewall};
+use server::install_windows::tls_files::copy_tls_files;
 use server::install_windows::{
-    Names, ServicePlan, StatePart, dacl_entries, is_elevated, prepare, register,
+    Names, ServicePlan, StatePart, dacl_entries, is_elevated, prepare, read_settings, register,
     register_event_source, scanner_service, start_all, unregister_all,
 };
 
@@ -233,6 +234,94 @@ fn final_removes_installer() {
         let entries = dacl_entries(&path).unwrap();
         assert!(entries.iter().all(|(sid, ..)| *sid != me), "{entries:?}");
     }
+}
+
+#[test]
+fn tls_files_copied_private() {
+    if !admin("tls_files_copied_private") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("ShareCraft");
+    // The settings file check knows the installed server's account only.
+    let names = Names {
+        server: Names::installed().server,
+        ..test_names()
+    };
+    prepare(&state, &names, false).unwrap();
+    // The administrator keeps the files where only Administrators and SYSTEM may read them.
+    let private = temp.path().join("admin");
+    std::fs::create_dir(&private).unwrap();
+    run(
+        "icacls.exe",
+        &[
+            private.to_str().unwrap(),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F",
+            "*S-1-5-18:(OI)(CI)F",
+        ],
+    );
+    let (cert, key) = (private.join("cert.pem"), private.join("key.pem"));
+    std::fs::write(&cert, "certificate one").unwrap();
+    std::fs::write(&key, "key one").unwrap();
+    let settings = state.join("sharecraft.env");
+    let first = format!(
+        "SHARECRAFT_TLS=files\nSHARECRAFT_TLS_CERT='{}'\nSHARECRAFT_TLS_KEY='{}'\n",
+        cert.display(),
+        key.display()
+    );
+    std::fs::write(&settings, &first).unwrap();
+
+    let copies = copy_tls_files(&cert, &key, &state, &names).unwrap();
+    assert_eq!(copies.folder, state.join("tls"));
+    assert_eq!(std::fs::read(&copies.key).unwrap(), b"key one");
+    assert_eq!(std::fs::read(&copies.cert).unwrap(), b"certificate one");
+    let server = service_sid(&names.server);
+    let mut allowed = vec!["S-1-5-18".to_owned(), "S-1-5-32-544".to_owned(), server];
+    allowed.sort();
+    for path in [&copies.folder, &copies.cert, &copies.key] {
+        let mut sids: Vec<String> = dacl_entries(path)
+            .unwrap()
+            .into_iter()
+            .map(|(sid, ..)| sid)
+            .collect();
+        sids.sort();
+        sids.dedup();
+        assert_eq!(sids, allowed, "{}", path.display());
+    }
+    let values = read_settings(&state).unwrap();
+    let value = |name| server::settings_file::value_of(&values, name).map(str::to_owned);
+    assert_eq!(
+        value("SHARECRAFT_TLS_CERT"),
+        Some(copies.cert.display().to_string())
+    );
+    assert_eq!(
+        value("SHARECRAFT_TLS_KEY"),
+        Some(copies.key.display().to_string())
+    );
+
+    // Renewed: new files replace the copies.
+    std::fs::write(&key, "key two").unwrap();
+    copy_tls_files(&cert, &key, &state, &names).unwrap();
+    assert_eq!(std::fs::read(&copies.key).unwrap(), b"key two");
+
+    // A file that cannot be read, or settings without certificate files, change nothing.
+    let settled = std::fs::read(&settings).unwrap();
+    let error = copy_tls_files(&private.join("missing.pem"), &key, &state, &names).unwrap_err();
+    assert!(
+        error.contains("cannot read the certificate file"),
+        "{error}"
+    );
+    std::fs::write(&key, "key three").unwrap();
+    let error = copy_tls_files(&cert, &private.join("missing.pem"), &state, &names).unwrap_err();
+    assert!(error.contains("cannot read the key file"), "{error}");
+    assert_eq!(std::fs::read(&copies.key).unwrap(), b"key two");
+    assert_eq!(std::fs::read(&settings).unwrap(), settled);
+    std::fs::write(&settings, "SHARECRAFT_TLS=acme\n").unwrap();
+    let error = copy_tls_files(&cert, &key, &state, &names).unwrap_err();
+    assert!(error.contains("do not use certificate files"), "{error}");
+    assert_eq!(std::fs::read(&copies.key).unwrap(), b"key two");
 }
 
 #[test]

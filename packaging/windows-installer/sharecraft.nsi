@@ -55,6 +55,10 @@ AllowSkipFiles off
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\ShareCraft"
 !define SERVER_EXE "sharecraft-server.exe"
 !define SETTINGS_FILE "sharecraft.env"
+; Where install-windows tls-files puts the copies of the certificate and key (ruling S12b).
+!define TLS_FOLDER "tls"
+!define TLS_CERT_FILE "certificate.pem"
+!define TLS_KEY_FILE "key.pem"
 ; What bring-over prints before each library that has no share login (bring_over::WITHOUT_LOGIN).
 !define WITHOUT_LOGIN "file-share library without a share login: "
 ; Where the old Start-menu entry is put when bringing over, beside the startup shortcut (Q10).
@@ -228,20 +232,29 @@ Function ReadOptions
   ${If} $R1 <> 1
     !insertmacro RefuseOption PROXIES "must list IP addresses or ranges (address/bits), joined by commas"
   ${EndIf}
+  ; The installer copies the certificate and key into $StateDir\tls (ruling S12b), so it
+  ; must be able to read them; they come as a pair.
   ${If} $Cert != ""
     Push $Cert
-    Call IsExistingFile
+    Call IsReadableFile
     Pop $R1
     ${If} $R1 <> 1
-      !insertmacro RefuseOption CERT "is not a file that exists"
+      !insertmacro RefuseOption CERT "is not a file that exists and the installer can read"
     ${EndIf}
   ${EndIf}
   ${If} $Key != ""
     Push $Key
-    Call IsExistingFile
+    Call IsReadableFile
     Pop $R1
     ${If} $R1 <> 1
-      !insertmacro RefuseOption KEY "is not a file that exists"
+      !insertmacro RefuseOption KEY "is not a file that exists and the installer can read"
+    ${EndIf}
+  ${EndIf}
+  ${If} $Cert != ""
+  ${OrIf} $Key != ""
+    ${If} $Cert == ""
+    ${OrIf} $Key == ""
+      !insertmacro Refuse 2 "/CERT= and /KEY= go together: give both or neither. Nothing was changed."
     ${EndIf}
   ${EndIf}
   ${If} $AcmeEmail != ""
@@ -744,6 +757,34 @@ Function RunSetup
   Call RunStep
 FunctionEnd
 
+; Copies the certificate and key in $Cert and $Key into $StateDir\tls, which only SYSTEM,
+; Administrators and ShareCraft's service may read, and points the settings at the copies when
+; the settings are there (ruling S12b): the service cannot read a key kept somewhere private,
+; and one it could read elsewhere under ProgramData every user could read. Runs $ToolExe,
+; which refuses before anything changes if a file cannot be read. Afterwards $Cert and $Key
+; name the copies, for setup.
+Function CopyTlsFiles
+  StrCpy $StepName "Copying the certificate and key into $StateDir\${TLS_FOLDER}"
+  StrCpy $Command `"$ToolExe" install-windows tls-files --cert`
+  !insertmacro Argument $Cert
+  StrCpy $Command "$Command --key"
+  !insertmacro Argument $Key
+  StrCpy $Command `$Command --state "$StateDir"`
+  StrCpy $Input ""
+  Call RunStep
+  StrCpy $Cert "$StateDir\${TLS_FOLDER}\${TLS_CERT_FILE}"
+  StrCpy $Key "$StateDir\${TLS_FOLDER}\${TLS_KEY_FILE}"
+FunctionEnd
+
+; CopyTlsFiles when the options gave a certificate and key, for settings that are there already
+; (brought over, kept from an earlier install, or upgraded): a renewal.
+Function CopyGivenTlsFiles
+  ${If} $Cert != ""
+  ${AndIf} $Key != ""
+    Call CopyTlsFiles
+  ${EndIf}
+FunctionEnd
+
 ; Brings the zip install in $BringOver over (between prepare and prepare --final, which it
 ; relies on), then turns off its Start-menu entry.
 Function RunBringOver
@@ -799,13 +840,18 @@ FunctionEnd
 ; A first install, or one whose settings are not there yet.
 Function FirstInstall
   Call CopyProgram
+  ; The installed program runs the steps (the pages ran the extracted copy).
+  StrCpy $ToolExe $Exe
+  StrCpy $ToolProgram $INSTDIR
   !insertmacro InstallWindows "Preparing $StateDir" prepare `--state "$StateDir"`
   ${If} $BringOver != ""
     Call RunBringOver
+    Call CopyGivenTlsFiles
   ${ElseIf} ${FileExists} "$StateDir\${SETTINGS_FILE}"
     ; Installed again after an uninstall that kept the data (Review focus 2): the settings,
     ; the database and the administrator are used as they are.
     DetailPrint "Using the ShareCraft settings and database already in $StateDir."
+    Call CopyGivenTlsFiles
     StrCpy $StepName "Checking the existing ShareCraft settings"
     StrCpy $Command `"$Exe" setup --settings "$StateDir\${SETTINGS_FILE}"`
     StrCpy $Input ""
@@ -813,6 +859,10 @@ Function FirstInstall
   ${ElseIf} $SetupLater = 1
     DetailPrint "Setting up is left for later (/SETUP=later)."
   ${Else}
+    ${If} $Address == "https"
+    ${AndIf} $Tls == "files"
+      Call CopyTlsFiles
+    ${EndIf}
     Call RunSetup
   ${EndIf}
   ${If} ${FileExists} "$StateDir\${SETTINGS_FILE}"
@@ -914,6 +964,15 @@ Function Upgrade
   DetailPrint "Upgrading ShareCraft $InstalledVersion to ${VERSION}."
   ${If} $BringOver != ""
     DetailPrint "/BRINGOVER is ignored: ShareCraft is installed already."
+  ${EndIf}
+  ${If} $Cert != ""
+  ${AndIf} $Key != ""
+    ; New certificate files, copied before anything else changes, by the new program: one
+    ; that cannot be read, or settings that do not use certificate files, stop the upgrade
+    ; with ShareCraft as it was (ruling S12b). The old services read the settings only when
+    ; they start, and the copies are where they can read them.
+    Call ExtractCheckTools
+    Call CopyTlsFiles
   ${EndIf}
   ; Until the old program is removed, a failure starts the old ShareCraft again (Fail).
   StrCpy $UpgradeStage 1

@@ -320,9 +320,13 @@ Describe 'The Windows installer' -Skip:$Skip {
         }
 
         function New-Certificate {
-            # A self-signed certificate for localhost and its key, as PEM files the service's
-            # account can read (ProgramData lets every account read).
+            # A self-signed certificate for localhost and its key, as PEM files kept where only
+            # Administrators and SYSTEM may read them, as an administrator keeps a key: the
+            # service's account cannot read them there, so the installer must copy them
+            # (ruling S12b).
             New-Item -ItemType Directory -Force -Path $script:CertFolder | Out-Null
+            & icacls.exe $script:CertFolder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+            $LASTEXITCODE | Should -Be 0
             $key = [System.Security.Cryptography.RSA]::Create(2048)
             $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
                 'CN=localhost', $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
@@ -576,6 +580,22 @@ Describe 'The Windows installer' -Skip:$Skip {
         Assert-Running
         Assert-HttpsRule
         Assert-Private
+        # The copies in the state folder's tls folder, which no ordinary user may read, are
+        # what the settings name (ruling S12b).
+        $tls = Join-Path $script:State 'tls'
+        foreach ($name in 'certificate.pem', 'key.pem') {
+            Test-Path -LiteralPath (Join-Path $tls $name) | Should -BeTrue
+        }
+        (Get-FileHash -LiteralPath (Join-Path $tls 'key.pem')).Hash | Should -Be (Get-FileHash -LiteralPath $key).Hash
+        $settingsText = Get-Content -LiteralPath $script:Settings -Raw
+        $settingsText | Should -Match ([regex]::Escape((Join-Path $tls 'certificate.pem')))
+        $settingsText | Should -Match ([regex]::Escape((Join-Path $tls 'key.pem')))
+        $settingsText | Should -Not -Match ([regex]::Escape($script:CertFolder))
+        foreach ($path in $tls, (Join-Path $tls 'key.pem')) {
+            $others = (Get-Acl -LiteralPath $path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) |
+                Where-Object { $_.IdentityReference.Value -in 'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545' }
+            @($others) | Should -BeNullOrEmpty
+        }
         $status = Wait-Answer 'https://127.0.0.1/'
         $status | Should -BeGreaterThan 0
         $status | Should -BeLessThan 500

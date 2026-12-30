@@ -72,11 +72,11 @@ const DATA: &str = "SHARECRAFT_DATA";
 const PUBLIC_URL: &str = "SHARECRAFT_PUBLIC_URL";
 const PROXIES: &str = "SHARECRAFT_TRUSTED_PROXIES";
 const LIVE_EDITORS: &str = "SHARECRAFT_LIVE_EDITORS";
-const TLS: &str = "SHARECRAFT_TLS";
+pub(crate) const TLS: &str = "SHARECRAFT_TLS";
 const ACME_EMAIL: &str = "SHARECRAFT_ACME_EMAIL";
 const ACME_DIRECTORY: &str = "SHARECRAFT_ACME_DIRECTORY";
-const TLS_CERT: &str = "SHARECRAFT_TLS_CERT";
-const TLS_KEY: &str = "SHARECRAFT_TLS_KEY";
+pub(crate) const TLS_CERT: &str = "SHARECRAFT_TLS_CERT";
+pub(crate) const TLS_KEY: &str = "SHARECRAFT_TLS_KEY";
 const REDIRECT_ADDR: &str = "SHARECRAFT_REDIRECT_ADDR";
 /// The PostgreSQL programs of ShareCraft's own database; only setup and the service read it.
 pub const PG_BIN: &str = "SHARECRAFT_PG_BIN";
