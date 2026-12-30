@@ -127,6 +127,13 @@ Describe 'The Windows installer' -Skip:$Skip {
 
         function Show-Logs {
             # The end of the newest install and server logs, for reading a failure on GitHub.
+            $logs = Join-Path $script:State 'logs'
+            if (-not (Test-Path -LiteralPath $logs)) {
+                # prepare failed before it made the logs folder: what is there says how far it got.
+                Write-Host "----- no $logs; the state folder holds:"
+                Get-ChildItem -LiteralPath $script:State -Force -ErrorAction SilentlyContinue |
+                    ForEach-Object { Write-Host "  $($_.Name)" }
+            }
             foreach ($filter in 'install-*.log', 'sharecraft-*.log') {
                 $newest = Get-ChildItem -Path (Join-Path $script:State 'logs') -Filter $filter -ErrorAction SilentlyContinue |
                     Sort-Object LastWriteTime | Select-Object -Last 1

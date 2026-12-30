@@ -1,4 +1,4 @@
-//! Setting a folder's permissions from SDDL text (`SetNamedSecurityInfoW`), reading its access
+//! Setting a folder's permissions from SDDL text (`SetKernelObjectSecurity`), reading its access
 //! list back, and whether this process is elevated. Calling Windows takes unsafe code, which the
 //! crate denies everywhere else.
 
@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAce, CreatePrivateObjectSecurityEx,
-    DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity, GENERIC_MAPPING,
+    DACL_SECURITY_INFORMATION, DestroyPrivateObjectSecurity, EqualSid, GENERIC_MAPPING,
     GROUP_SECURITY_INFORMATION, GetAce, GetKernelObjectSecurity, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetSecurityDescriptorGroup, GetSecurityDescriptorOwner,
     GetTokenInformation, INHERITED_ACE, InitializeAcl, InitializeSecurityDescriptor,
@@ -35,8 +35,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+    WRITE_DAC, WRITE_OWNER,
 };
 
 /// `SECURITY_DESCRIPTOR_REVISION` (in a part of `windows-sys` not otherwise needed).
@@ -73,13 +74,37 @@ fn descriptor(sddl: &str) -> io::Result<Local> {
 }
 
 /// Makes the folder `path` (its parent must be there) with the owner and access list of `sddl`
-/// from the start, so it is never open to more. [`apply`] afterwards adds what it inherits.
+/// from the start, so it is never open to more. An access list that is not protected is made
+/// with what the parent passes on already added: given an access list, Windows makes it the
+/// whole of the folder's, protected, and Administrators, the owner of a part made for a service
+/// alone, could then not even open it to set it (CI round 1). [`apply`] afterwards sets it
+/// again.
 pub(super) fn create(path: &Path, sddl: &str) -> io::Result<()> {
     let name = wide_path(path)?;
     let descriptor = descriptor(sddl)?;
+    let wanted = parts(descriptor.0)?;
+    // Kept alive while `made` points into them.
+    let full;
+    let mut made;
+    let security: PSECURITY_DESCRIPTOR = if wanted.protected || wanted.dacl.is_null() {
+        descriptor.0
+    } else {
+        let parent_path = path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no folder above it"))?;
+        let (parent, _) =
+            open_own(parent_path, READ_CONTROL, false).map_err(|e| at(parent_path, &e))?;
+        let mut parent = read_descriptor(&parent).map_err(|e| at(parent_path, &e))?;
+        let group = parts(parent.as_mut_ptr().cast())?.group;
+        let mut creator_of = creator(wanted.owner, group, wanted.dacl, false, false)?;
+        full = inherited(parent.as_mut_ptr().cast(), creator_of.as_ptr(), true)?;
+        let full_parts = parts(full.0)?;
+        made = creator(wanted.owner, null_mut(), full_parts.dacl, false, false)?;
+        made.as_ptr()
+    };
     let attributes = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
-        lpSecurityDescriptor: descriptor.0,
+        lpSecurityDescriptor: security,
         bInheritHandle: 0,
     };
     // SAFETY: `name` is NUL-terminated; `attributes` points to the live descriptor and both live
@@ -182,7 +207,9 @@ fn open_own(path: &Path, access: u32, pin: bool) -> io::Result<(Handle, u32)> {
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
-            access,
+            // Reading the attributes too, for the check below; NTFS grants it to whoever may
+            // list the folder above.
+            access | FILE_READ_ATTRIBUTES,
             share,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -435,9 +462,11 @@ pub(crate) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
             "the permissions name no access list",
         ));
     }
-    let set_owner = !wanted_parts.owner.is_null();
-    let access = READ_CONTROL | WRITE_DAC | if set_owner { WRITE_OWNER } else { 0 };
-    let (top, attributes) = open_own(path, access, true).map_err(|e| at(path, &e))?;
+    // Only what the owner's own rights allow (reading and changing the access list), unless
+    // the owner must change: a folder `create` made for a service alone gives Administrators,
+    // its owner, nothing more (CI round 1).
+    let (mut top, mut attributes) =
+        open_own(path, READ_CONTROL | WRITE_DAC, true).map_err(|e| at(path, &e))?;
     if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -445,7 +474,24 @@ pub(crate) fn apply(path: &Path, sddl: &str) -> io::Result<()> {
         ));
     }
     let mut current = read_descriptor(&top).map_err(|e| at(path, &e))?;
-    let current_parts = parts(current.as_mut_ptr().cast())?;
+    let mut current_parts = parts(current.as_mut_ptr().cast())?;
+    // SAFETY: both identifiers are null or point into live descriptors.
+    let set_owner = !wanted_parts.owner.is_null()
+        && (current_parts.owner.is_null()
+            || unsafe { EqualSid(wanted_parts.owner, current_parts.owner) } == 0);
+    if set_owner {
+        drop(top);
+        (top, attributes) = open_own(path, READ_CONTROL | WRITE_DAC | WRITE_OWNER, true)
+            .map_err(|e| at(path, &e))?;
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is a junction or link", path.display()),
+            ));
+        }
+        current = read_descriptor(&top).map_err(|e| at(path, &e))?;
+        current_parts = parts(current.as_mut_ptr().cast())?;
+    }
     let parent_path = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -763,6 +809,38 @@ mod tests {
             assert!(entries.iter().all(|(sid, ..)| sid != OTHER), "{entries:?}");
             assert!(entries.iter().any(|(sid, ..)| sid == PG), "{entries:?}");
         }
+    }
+
+    // CI round 1: a folder `create` made with an access list for a service alone (as data and
+    // logs are) leaves its owner only the owner's rights, which hold no `WRITE_OWNER`; setting
+    // the same owner again must not need it.
+    #[test]
+    fn install_windows_apply_on_a_folder_only_its_owner_may_change() {
+        let temp = ntfs_temp();
+        let me = current_user_sid().unwrap();
+        let folder = temp.path().join("data");
+        let sddl = format!("O:{me}D:(A;OICI;0x1301bf;;;{OTHER})");
+        create(&folder, &sddl).unwrap();
+        // Made with what its folder passes on, not protected.
+        assert!(!protected(&folder));
+        let made = dacl_entries(&folder).unwrap();
+        assert!(
+            made.iter().any(|(_, _, flags)| flags & 0x10 != 0),
+            "{made:?}"
+        );
+        apply(&folder, &sddl).unwrap();
+        let entries = dacl_entries(&folder).unwrap();
+        assert_eq!(
+            entries.first(),
+            Some(&(OTHER.to_owned(), 0x0013_01bf, 0x03))
+        );
+        // What it inherits came on too.
+        assert!(
+            entries.iter().any(|(_, _, flags)| flags & 0x10 != 0),
+            "{entries:?}"
+        );
+        // Given back to this user so the folder can go.
+        apply(&folder, &format!("O:{me}D:(A;OICI;FA;;;{me})")).unwrap();
     }
 
     // Final review C2: the file is made with exactly the permissions given.
