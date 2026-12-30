@@ -36,7 +36,17 @@ Var Wrong
   Call ${FUNCTION}
   Pop $0
   ${If} $0 <> ${EXPECTED}
-    StrCpy $Wrong "$Wrong${FUNCTION}(${VALUE}) gave $0; "
+    StrCpy $Wrong `$Wrong${FUNCTION}(${VALUE}) gave $0; `
+  ${EndIf}
+!macroend
+
+!macro Expect2 FUNCTION FIRST SECOND EXPECTED
+  Push `${FIRST}`
+  Push `${SECOND}`
+  Call ${FUNCTION}
+  Pop $0
+  ${If} $0 <> ${EXPECTED}
+    StrCpy $Wrong `$Wrong${FUNCTION}(${FIRST}, ${SECOND}) gave $0; `
   ${EndIf}
 !macroend
 
@@ -62,6 +72,37 @@ Section
   !insertmacro Expect IsEmail "admin" 0
   !insertmacro Expect IsEmail "@example.com" 0
 
+  !insertmacro Expect IsHttpsAddress "https://share.example.com" 1
+  !insertmacro Expect IsHttpsAddress "HTTPS://share.example.com" 1
+  !insertmacro Expect IsHttpsAddress "http://share.example.com" 0
+  !insertmacro Expect IsHttpsAddress "https://" 0
+  !insertmacro Expect HasQuote `a"b` 1
+  !insertmacro Expect HasQuote `C:\a b\x.pem` 0
+  !insertmacro Expect HasQuote "" 0
+  !insertmacro Expect IsExistingFile "$EXEPATH" 1
+  !insertmacro Expect IsExistingFile "$EXEDIR" 0
+  !insertmacro Expect IsExistingFile "$EXEDIR\not-there.pem" 0
+  !insertmacro Expect IsExistingFile "" 0
+
+  !insertmacro Expect2 ListHasName "gridcraft,wordcraft" "wordcraft" 1
+  !insertmacro Expect2 ListHasName "gridcraft, pdfcraft" "pdfcraft" 1
+  !insertmacro Expect2 ListHasName "gridcraft" "wordcraft" 0
+  !insertmacro Expect2 ListHasName "" "wordcraft" 0
+  ; A list kept short enough to show: a line that would go over the limit sets the flag and
+  ; is left out.
+  StrCpy $1 ""
+  StrCpy $2 0
+  !insertmacro AppendCapped $1 "Finance" $2 20
+  !insertmacro AppendCapped $1 "Staff" $2 20
+  ${If} $1 != "Finance$\r$\nStaff$\r$\n"
+  ${OrIf} $2 <> 0
+    StrCpy $Wrong "$WrongAppendCapped short list; "
+  ${EndIf}
+  !insertmacro AppendCapped $1 "A library with a long name" $2 20
+  ${If} $1 != "Finance$\r$\nStaff$\r$\n"
+  ${OrIf} $2 <> 1
+    StrCpy $Wrong "$WrongAppendCapped long list; "
+  ${EndIf}
   ${GetParameters} $R0
   StrCpy $OptionsCut ""
   !insertmacro ReadOption PUBLIC $Public ""

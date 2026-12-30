@@ -10,7 +10,7 @@
 ; Every one of them runs from the installed $INSTDIR\sharecraft-server.exe, because the
 ; firewall rules and the services are tied to that program.
 ;
-; Options (also what the pages of task 10 fill in):
+; Options (also what the pages, installer-pages.nsh, fill in):
 ;   /DATABASE=own|existing (own)   /ADDRESS=local|proxy|https (local)   /PUBLIC=<url>
 ;   /PROXIES=<list> (127.0.0.1,::1)   /TLS=acme|files (acme)   /EMAIL=<acme email>
 ;   /CERT=<file>   /KEY=<file>   /LIVEEDITORS=<list>   /SETUP=later
@@ -80,7 +80,7 @@ VIAddVersionKey "FileVersion" "${VERSION_NUMBER}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "ThineCraft; MIT or Apache-2.0"
 
-; The answers: the options, or what the pages of task 10 fill in.
+; The answers: the options, or what the pages fill in.
 Var Database          ; own | existing
 Var Address           ; local | proxy | https
 Var Public            ; https://...
@@ -115,12 +115,36 @@ Var Input             ; its standard input (passwords); emptied after use
 Var LastLine          ; the last line it printed
 Var UpgradeStage      ; 0, or in an upgrade 1 services held, 2 old program removed, 3 registered
 Var BroughtOver       ; 1 once bringing over has finished
-; The libraries bringing over found without a share login, one a line, for the finish page.
+; The libraries bringing over found without a share login, one a line, for the Welcome and
+; finish pages; NoLoginMore is 1 when the list was cut short (NSIS strings hold 1023 characters).
 Var NoLoginLibraries
+Var NoLoginMore
+Var LoginCheckFailed  ; bring-over's line when it could not look for share logins
+Var ErrorText         ; what the last command printed from "sharecraft-server: " on
+Var ToolExe           ; BringOverCommand: the program, and the folder of its pgsql
+Var ToolProgram
+
+; The most characters of library names kept, so that a page's text around them still fits.
+!define LIBRARIES_LIMIT 600
+!define LOGIN_CHECK_FAILED "could not check the file-share libraries for share logins: "
+; What the server prints its errors after (main.rs).
+!define ERROR_PREFIX "sharecraft-server: "
+
+!macro ForgetLibraries
+  StrCpy $NoLoginLibraries ""
+  StrCpy $NoLoginMore 0
+  StrCpy $LoginCheckFailed ""
+!macroend
 
 !define MUI_ABORTWARNING
-; Task 10: the pages (pages.nsh) go here, before the progress page.
+; The questions and the finish page (installer-pages.nsh). Not shown by a silent install.
+Page custom WelcomeCreate WelcomeLeave
+Page custom DatabaseCreate DatabaseLeave
+Page custom ExistingCreate ExistingLeave
+Page custom AddressCreate AddressLeave
+Page custom AdminCreate AdminLeave
 !insertmacro MUI_PAGE_INSTFILES
+Page custom FinishCreate FinishLeave
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -163,6 +187,7 @@ Function .onInit
   Call CheckSilentAnswers
   InitPluginsDir
   StrCpy $Output "$PLUGINSDIR\output.txt"
+  Call StartPages
 FunctionEnd
 
 ; The options into their variables, each checked.
@@ -204,14 +229,18 @@ Function ReadOptions
     !insertmacro RefuseOption PROXIES "must list IP addresses or ranges (address/bits), joined by commas"
   ${EndIf}
   ${If} $Cert != ""
-    ${IfNot} ${FileExists} "$Cert"
-    ${OrIf} ${FileExists} "$Cert\*.*"
+    Push $Cert
+    Call IsExistingFile
+    Pop $R1
+    ${If} $R1 <> 1
       !insertmacro RefuseOption CERT "is not a file that exists"
     ${EndIf}
   ${EndIf}
   ${If} $Key != ""
-    ${IfNot} ${FileExists} "$Key"
-    ${OrIf} ${FileExists} "$Key\*.*"
+    Push $Key
+    Call IsExistingFile
+    Pop $R1
+    ${If} $R1 <> 1
       !insertmacro RefuseOption KEY "is not a file that exists"
     ${EndIf}
   ${EndIf}
@@ -268,7 +297,8 @@ Function ReadOptions
   StrCpy $AdminEmail ""
   StrCpy $AdminName ""
   StrCpy $AdminPassword ""
-  StrCpy $NoLoginLibraries ""
+  !insertmacro ForgetLibraries
+  StrCpy $ErrorText ""
   StrCpy $UpgradeStage 0
   StrCpy $BroughtOver 0
 FunctionEnd
@@ -308,17 +338,32 @@ Function CheckSilentAnswers
   ${If} $Database == "existing"
     !insertmacro Refuse 2 "A silent install with /DATABASE=existing needs /SETUP=later: it cannot take the database password. Nothing was changed."
   ${EndIf}
+  Call AddressAnswerMissing
+  Pop $0
+  ${If} $0 == "public"
+    !insertmacro Refuse 2 "/ADDRESS=$Address needs /PUBLIC=https://... Nothing was changed."
+  ${ElseIf} $0 == "files"
+    !insertmacro Refuse 2 "/TLS=files needs /CERT= and /KEY=. Nothing was changed."
+  ${EndIf}
+FunctionEnd
+
+; What the address answers lack, for the silent options and the Address page alike: "public"
+; (an address for proxy or https), "files" (certificate and key for /TLS=files) or "".
+Function AddressAnswerMissing
   ${If} $Address != "local"
   ${AndIf} $Public == ""
-    !insertmacro Refuse 2 "/ADDRESS=$Address needs /PUBLIC=https://... Nothing was changed."
+    Push "public"
+    Return
   ${EndIf}
   ${If} $Address == "https"
   ${AndIf} $Tls == "files"
     ${If} $Cert == ""
     ${OrIf} $Key == ""
-      !insertmacro Refuse 2 "/TLS=files needs /CERT= and /KEY=. Nothing was changed."
+      Push "files"
+      Return
     ${EndIf}
   ${EndIf}
+  Push ""
 FunctionEnd
 
 ; ---------------------------------------------------------------------------------------------
@@ -420,6 +465,7 @@ Function ${PREFIX}ShowOutput
   Push $8
   Push $9
   StrCpy $LastLine ""
+  StrCpy $ErrorText ""
   StrCpy $1 "$Output"
   ; GENERIC_READ, shared, OPEN_EXISTING.
   System::Call 'kernel32::CreateFileW(w r1, i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p .r0'
@@ -476,7 +522,22 @@ Function ${PREFIX}ShowOutput
       StrCpy $0 $9 $1
       ${If} $0 == "${WITHOUT_LOGIN}"
         StrCpy $0 $9 "" $1
-        StrCpy $NoLoginLibraries "$NoLoginLibraries$0$\r$\n"
+        !insertmacro AppendCapped $NoLoginLibraries $0 $NoLoginMore ${LIBRARIES_LIMIT}
+      ${EndIf}
+      StrLen $1 "${LOGIN_CHECK_FAILED}"
+      StrCpy $0 $9 $1
+      ${If} $0 == "${LOGIN_CHECK_FAILED}"
+        StrCpy $LoginCheckFailed $9 ${LIBRARIES_LIMIT}
+      ${EndIf}
+      ; An error message and the lines that follow it, for a page to show.
+      ${If} $ErrorText != ""
+        StrCpy $ErrorText "$ErrorText$\r$\n$9" ${LIBRARIES_LIMIT}
+      ${Else}
+        StrLen $1 "${ERROR_PREFIX}"
+        StrCpy $0 $9 $1
+        ${If} $0 == "${ERROR_PREFIX}"
+          StrCpy $ErrorText $9 ${LIBRARIES_LIMIT} $1
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     IntOp $5 $8 + 1
@@ -537,6 +598,10 @@ FunctionEnd
   Call AddArgument
 !macroend
 
+; The pages: their functions come before CopyProgram, so the files they extract are at the start
+; of the compressed data.
+!include "${__FILEDIR__}\installer-pages.nsh"
+
 ; Runs `install-windows ACTION ARGUMENTS` as the step NAME.
 !macro InstallWindows NAME ACTION ARGUMENTS
   StrCpy $StepName "${NAME}"
@@ -583,26 +648,25 @@ Function CopyProgram
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "EstimatedSize" $0
 FunctionEnd
 
-; `setup` for a first install, with the answers as options and the passwords on its standard
-; input. The scanner gets the first free port (Q4); later runs keep it.
-Function RunSetup
-  StrCpy $StepName "Setting up ShareCraft"
-  StrCpy $Command `"$Exe" setup --settings "$StateDir\${SETTINGS_FILE}" --database $Database`
-  StrCpy $Input ""
-  ${If} $Database == "existing"
-    StrCpy $Command "$Command --db-host"
-    !insertmacro Argument $DbHost
-    StrCpy $Command "$Command --db-port"
-    !insertmacro Argument $DbPort
-    StrCpy $Command "$Command --db-name"
-    !insertmacro Argument $DbName
-    StrCpy $Command "$Command --db-user"
-    !insertmacro Argument $DbUser
-    ${If} $DbTls = 1
-      StrCpy $Command "$Command --db-tls"
-    ${EndIf}
-    StrCpy $Input $DbPassword
+; The existing database's options, added to $Command: for setup and for the page that checks
+; them.
+Function AddDatabaseArguments
+  StrCpy $Command "$Command --db-host"
+  !insertmacro Argument $DbHost
+  StrCpy $Command "$Command --db-port"
+  !insertmacro Argument $DbPort
+  StrCpy $Command "$Command --db-name"
+  !insertmacro Argument $DbName
+  StrCpy $Command "$Command --db-user"
+  !insertmacro Argument $DbUser
+  ${If} $DbTls = 1
+    StrCpy $Command "$Command --db-tls"
   ${EndIf}
+FunctionEnd
+
+; The address, HTTPS and live-editor options, added to $Command: for setup and for the page
+; that checks them.
+Function AddAddressArguments
   ${If} $Address == "local"
     StrCpy $Command "$Command --public-address local"
   ${Else}
@@ -630,6 +694,31 @@ Function RunSetup
     StrCpy $Command "$Command --live-editors"
     !insertmacro Argument $LiveEditors
   ${EndIf}
+FunctionEnd
+
+; The command that brings the zip install in $BringOver over, run from $ToolExe with its
+; programs in $ToolProgram.
+Function BringOverCommand
+  StrCpy $Command `"$ToolExe" install-windows bring-over --from`
+  !insertmacro Argument $BringOver
+  ${If} $BringOverUser != ""
+    StrCpy $Command "$Command --user"
+    !insertmacro Argument $BringOverUser
+  ${EndIf}
+  StrCpy $Command `$Command --program "$ToolProgram" --state "$StateDir"`
+FunctionEnd
+
+; `setup` for a first install, with the answers as options and the passwords on its standard
+; input. The scanner gets the first free port (Q4); later runs keep it.
+Function RunSetup
+  StrCpy $StepName "Setting up ShareCraft"
+  StrCpy $Command `"$Exe" setup --settings "$StateDir\${SETTINGS_FILE}" --database $Database`
+  StrCpy $Input ""
+  ${If} $Database == "existing"
+    Call AddDatabaseArguments
+    StrCpy $Input "$DbPassword$\n"
+  ${EndIf}
+  Call AddAddressArguments
   ; A silent install takes no password (D576): its administrator is made with add-user later.
   ${If} ${Silent}
   ${OrIf} $AdminEmail == ""
@@ -659,14 +748,12 @@ FunctionEnd
 ; relies on), then turns off its Start-menu entry.
 Function RunBringOver
   StrCpy $StepName "Bringing over the ShareCraft in $BringOver"
-  StrCpy $Command `"$Exe" install-windows bring-over --from`
-  !insertmacro Argument $BringOver
-  ${If} $BringOverUser != ""
-    StrCpy $Command "$Command --user"
-    !insertmacro Argument $BringOverUser
-  ${EndIf}
-  StrCpy $Command `$Command --program "$INSTDIR" --state "$StateDir"`
+  StrCpy $ToolExe $Exe
+  StrCpy $ToolProgram $INSTDIR
+  Call BringOverCommand
   StrCpy $Input ""
+  ; The page's check listed the libraries already; the finish page shows what this run says.
+  !insertmacro ForgetLibraries
   Call RunStep
   StrCpy $BroughtOver 1
   Call TurnOffOldStartMenu
@@ -846,6 +933,9 @@ Section "-ShareCraft"
   ${Else}
     Call FirstInstall
   ${EndIf}
+  ; The passwords the pages took are not kept past the install.
+  StrCpy $DbPassword ""
+  StrCpy $AdminPassword ""
   DetailPrint "ShareCraft ${VERSION} is installed."
 SectionEnd
 

@@ -403,4 +403,130 @@ Function IsEmail
   Exch $0
 FunctionEnd
 
+; Stack in: an address. Out: 1 when it is https:// followed by a host, 0 otherwise. The pages
+; and setup take no plain http public address.
+Function IsHttpsAddress
+  Exch $0
+  Push $1
+  StrCpy $1 $0 8
+  ${If} $1 == "https://"
+    Push $0
+    Call IsWebAddress
+    Pop $0
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: text. Out: 1 when it holds a double quote, which cannot be passed on a command
+; line (AddArgument), 0 otherwise.
+Function HasQuote
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  StrLen $1 $0
+  StrCpy $2 0
+  StrCpy $3 0
+  ${While} $2 < $1
+    StrCpy $R9 $0 1 $2
+    StrCmp $R9 '"' 0 +2
+    StrCpy $3 1
+    IntOp $2 $2 + 1
+  ${EndWhile}
+  StrCpy $0 $3
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: a path. Out: 1 when it is a file that exists, not a folder, 0 otherwise.
+Function IsExistingFile
+  Exch $0
+  ${If} $0 == ""
+    StrCpy $0 0
+  ${ElseIfNot} ${FileExists} "$0"
+  ${OrIf} ${FileExists} "$0\*.*"
+    StrCpy $0 0
+  ${Else}
+    StrCpy $0 1
+  ${EndIf}
+  Exch $0
+FunctionEnd
+
+; Stack in: a list joined by ",", a name (top). Out: 1 when an entry of the list, without the
+; spaces around it, is the name, 0 otherwise.
+Function ListHasName
+  Exch $1           ; the name
+  Exch
+  Exch $0           ; the list
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $4 0       ; the result
+  ${Do}
+    ; $2: where the first entry ends.
+    StrLen $3 $0
+    StrCpy $2 0
+    ${While} $2 < $3
+      StrCpy $R9 $0 1 $2
+      ${If} $R9 == ","
+        ${Break}
+      ${EndIf}
+      IntOp $2 $2 + 1
+    ${EndWhile}
+    StrCpy $R9 $0 $2
+    ${Do}
+      StrCpy $R8 $R9 1
+      ${If} $R8 != " "
+        ${Break}
+      ${EndIf}
+      StrCpy $R9 $R9 "" 1
+    ${Loop}
+    ${Do}
+      StrCpy $R8 $R9 1 -1
+      ${If} $R8 != " "
+        ${Break}
+      ${EndIf}
+      StrCpy $R9 $R9 -1
+    ${Loop}
+    ${If} $R9 == $1
+      StrCpy $4 1
+      ${Break}
+    ${EndIf}
+    ${If} $2 >= $3
+      ${Break}
+    ${EndIf}
+    IntOp $2 $2 + 1
+    StrCpy $0 $0 "" $2
+  ${Loop}
+  StrCpy $0 $4
+  Pop $4
+  Pop $3
+  Pop $2
+  ; The stack holds the old $0 and $1.
+  Exch
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Adds LINE (and a new line) to the list in the variable LIST while it stays within LIMIT
+; characters; a line that would not fit sets the variable MORE to 1 instead, so that a list cut
+; short can say so (NSIS strings hold 1023 characters).
+!macro AppendCapped LIST LINE MORE LIMIT
+  Push $R7
+  StrCpy $R7 "${LIST}${LINE}"
+  StrLen $R7 $R7
+  ${If} ${MORE} = 1
+  ${OrIf} $R7 > ${LIMIT}
+    StrCpy ${MORE} 1
+  ${Else}
+    StrCpy ${LIST} "${LIST}${LINE}$\r$\n"
+  ${EndIf}
+  Pop $R7
+!macroend
+
 !endif
