@@ -430,6 +430,9 @@ pub(crate) struct UserPlace {
     pub(crate) variables: Vec<(String, String)>,
     /// The account's `APPDATA` (roaming) folder, if the registry names it.
     pub(crate) roaming: Option<PathBuf>,
+    /// The account's own Local AppData folder (`Shell Folders\Local AppData`), if the registry
+    /// names it: the only place a zip install is brought over from (ruling S9).
+    pub(crate) local_app_data: Option<PathBuf>,
 }
 
 /// Administrators and SYSTEM: owners of a folder that name no account of their own.
@@ -588,6 +591,62 @@ async fn check(
         .parent()
         .ok_or_else(|| format!("cannot tell the LOCALAPPDATA folder of {}", from.display()))?
         .to_owned();
+    // Ruling S9: the old install, and the scripts that stop it, lie in the running account's
+    // own Local AppData, with no link on the way down, and the scripts are its own (or
+    // Administrators' or SYSTEM's). Otherwise someone else could have planted or changed them,
+    // and they would run with this process's rights.
+    let own_local = user.local_app_data.as_deref().ok_or_else(|| {
+        format!(
+            "cannot tell the Local AppData folder of {}, so {} cannot be checked",
+            user.account,
+            from.display()
+        )
+    })?;
+    let someone_else = |path: &Path| -> String {
+        let account = host
+            .owner(path)
+            .map(|(sid, name)| name.unwrap_or(sid))
+            .unwrap_or_else(|_| "another account".to_owned());
+        belongs(&account)
+    };
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let same_folder = match (real(&local), real(own_local)) {
+        (Some(a), Some(b)) => a
+            .display()
+            .to_string()
+            .eq_ignore_ascii_case(&b.display().to_string()),
+        _ => false,
+    };
+    if !same_folder || !plain_folder(&local) {
+        return Err(someone_else(&local));
+    }
+    let scripts = under(&local, r"Programs\ShareCraft\scripts");
+    for folder in [
+        from.to_owned(),
+        local.join("Programs"),
+        under(&local, r"Programs\ShareCraft"),
+        scripts.clone(),
+    ] {
+        if !plain_folder(&folder) {
+            return Err(format!(
+                "refusing {}: it is not a folder, or it is a junction or link",
+                folder.display()
+            ));
+        }
+    }
+    for script in ["stop.ps1", "common.ps1"] {
+        let path = scripts.join(script);
+        if !plain_file(&path) {
+            return Err(format!(
+                "cannot find {}, which stops the old ShareCraft",
+                path.display()
+            ));
+        }
+        let (owner, owner_name) = host.owner(&path)?;
+        if owner != user.sid && !NO_ONES_OWN.contains(&owner.as_str()) {
+            return Err(belongs(&owner_name.unwrap_or(owner)));
+        }
+    }
     let roaming = match &user.roaming {
         Some(roaming) => roaming.clone(),
         None => local
@@ -595,13 +654,6 @@ async fn check(
             .map(|profile| profile.join("Roaming"))
             .ok_or_else(|| format!("cannot tell the APPDATA folder of {}", user.account))?,
     };
-    let scripts = under(&local, r"Programs\ShareCraft\scripts");
-    if !plain_file(&scripts.join("stop.ps1")) {
-        return Err(format!(
-            "cannot find {}, which stops the old ShareCraft",
-            scripts.join("stop.ps1").display()
-        ));
-    }
     let shortcut = under(
         &roaming,
         r"Microsoft\Windows\Start Menu\Programs\Startup\ShareCraft.lnk",
@@ -1029,20 +1081,24 @@ mod windows {
                          in: sign in once as {account}, or run the installer as {account}"
                     )
                 })?;
-            let roaming = registry::user_values(
+            let folders = registry::user_values(
                 &sid,
                 r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
             )
             .map_err(unreadable)?
-            .unwrap_or_default()
-            .into_iter()
-            .find(|(name, value)| name.eq_ignore_ascii_case("AppData") && !value.is_empty())
-            .map(|(_, value)| PathBuf::from(value));
+            .unwrap_or_default();
+            let folder = |wanted: &str| {
+                folders
+                    .iter()
+                    .find(|(name, value)| name.eq_ignore_ascii_case(wanted) && !value.is_empty())
+                    .map(|(_, value)| PathBuf::from(value))
+            };
             Ok(UserPlace {
+                roaming: folder("AppData"),
+                local_app_data: folder("Local AppData"),
                 account,
                 sid,
                 variables,
-                roaming,
             })
         }
 
@@ -1295,8 +1351,10 @@ shortcut reads them;\r\n\
         ran: Mutex<Vec<String>>,
         /// Done when the old ShareCraft is stopped.
         on_stop: Box<dyn Fn() + Send + Sync>,
-        /// The owner of the old folder.
+        /// The owner of every file and folder not named in `owners`.
         owner: (String, Option<String>),
+        /// Owners of single files and folders.
+        owners: Vec<(PathBuf, (String, Option<String>))>,
     }
 
     /// The account running the tests' bringing over, and another.
@@ -1314,8 +1372,12 @@ shortcut reads them;\r\n\
                 other => Err(format!("cannot find the account {other}")),
             }
         }
-        fn owner(&self, _path: &Path) -> Result<(String, Option<String>), String> {
-            Ok(self.owner.clone())
+        fn owner(&self, path: &Path) -> Result<(String, Option<String>), String> {
+            Ok(self
+                .owners
+                .iter()
+                .find(|(known, _)| known == path)
+                .map_or_else(|| self.owner.clone(), |(_, owner)| owner.clone()))
         }
         fn pg_ctl_version(&self, _pg_ctl: &Path) -> Result<String, String> {
             Ok(self.pg_ctl.clone())
@@ -1351,6 +1413,7 @@ shortcut reads them;\r\n\
         let scripts = under(root, r"Local\Programs\ShareCraft\scripts");
         write(&scripts.join("stop.ps1"), "");
         write(&scripts.join("start.ps1"), "");
+        write(&scripts.join("common.ps1"), "");
         write(&shortcut(root), "link");
         from
     }
@@ -1369,12 +1432,14 @@ shortcut reads them;\r\n\
                 sid: ANN.to_owned(),
                 variables: pairs(&[("SHARECRAFT_ZZ_NOTE", r"%USERPROFILE%\x")]),
                 roaming: Some(root.join("Roaming")),
+                local_app_data: Some(root.join("Local")),
             },
             pg_ctl: pg_ctl.to_owned(),
             libraries: Ok(vec!["Team files".to_owned()]),
             ran: Mutex::new(Vec::new()),
             on_stop: Box::new(|| {}),
             owner: (ANN.to_owned(), Some(r"PC\ann".to_owned())),
+            owners: Vec::new(),
         }
     }
 
@@ -1666,6 +1731,75 @@ shortcut reads them;\r\n\
         assert!(shortcut(temp.path()).exists());
     }
 
+    #[tokio::test]
+    async fn bring_over_only_from_the_running_accounts_own_local_app_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let from = zip_install(temp.path(), "18\n");
+        let state = temp.path().join("State");
+        let belongs = |account: &str| {
+            format!(
+                "the ShareCraft in {} belongs to {account}. Sign in to Windows as {account} (an \
+                 administrator) and run the installer there.",
+                from.display()
+            )
+        };
+        // The normal case.
+        let host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        assert!(run(&host, &from, &state, true).await.is_ok());
+
+        // An Administrators-owned ShareCraft in a folder that is not the running account's Local
+        // AppData (a shared folder others can write to, or another user's profile).
+        let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        host.user.local_app_data = Some(temp.path().join("AnnsLocal"));
+        std::fs::create_dir(temp.path().join("AnnsLocal")).unwrap();
+        host.owner = ("S-1-5-32-544".to_owned(), None);
+        host.owners = vec![(
+            temp.path().join("Local"),
+            (BOB.to_owned(), Some(r"PC\bob".to_owned())),
+        )];
+        for check_only in [true, false] {
+            assert_eq!(
+                run(&host, &from, &state, check_only).await,
+                Err(belongs(r"PC\bob"))
+            );
+        }
+        assert!(ran(&host).is_empty());
+
+        // A script the old ShareCraft runs, owned by another account.
+        for script in ["stop.ps1", "common.ps1"] {
+            let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+            host.owners = vec![(
+                under(temp.path(), r"Local\Programs\ShareCraft\scripts").join(script),
+                (BOB.to_owned(), Some(r"PC\bob".to_owned())),
+            )];
+            for check_only in [true, false] {
+                assert_eq!(
+                    run(&host, &from, &state, check_only).await,
+                    Err(belongs(r"PC\bob")),
+                    "{script}"
+                );
+            }
+            assert!(ran(&host).is_empty());
+        }
+
+        // Administrators or SYSTEM owning the scripts is fine; a missing common.ps1 is not.
+        let mut host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        host.owner = ("S-1-5-18".to_owned(), None);
+        assert!(run(&host, &from, &state, true).await.is_ok());
+        std::fs::remove_file(under(
+            temp.path(),
+            r"Local\Programs\ShareCraft\scripts\common.ps1",
+        ))
+        .unwrap();
+        assert!(
+            run(&host, &from, &state, true)
+                .await
+                .unwrap_err()
+                .contains("common.ps1")
+        );
+        assert!(shortcut(temp.path()).exists());
+    }
+
     #[test]
     fn bring_over_moves_the_shortcut_by_copying_when_renaming_fails() {
         let temp = tempfile::tempdir().unwrap();
@@ -1684,6 +1818,29 @@ shortcut reads them;\r\n\
         assert!(move_file(&a, &b, cannot).is_err());
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "other");
         assert!(a.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn bring_over_refuses_scripts_reached_through_a_junction() {
+        let temp = ntfs_temp();
+        let from = zip_install(temp.path(), "18\n");
+        let host = fake(temp.path(), "pg_ctl (PostgreSQL) 18.1");
+        let state = temp.path().join("State");
+        // Local\Programs becomes a junction to a folder holding the same scripts.
+        let programs = temp.path().join(r"Local\Programs");
+        let elsewhere = temp.path().join("Elsewhere");
+        std::fs::rename(&programs, &elsewhere).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&programs)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let error = run(&host, &from, &state, true).await.unwrap_err();
+        assert!(error.contains("junction or link"), "{error}");
+        assert!(ran(&host).is_empty());
     }
 
     #[cfg(windows)]
