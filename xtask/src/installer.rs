@@ -1,9 +1,11 @@
-//! `cargo xtask installer [--out DIR] [--without-editors]`: the Windows installer of ShareCraft,
+//! `cargo xtask installer [--out DIR] [--without-editors] [--prebuilt-web]`: the Windows
+//! installer of ShareCraft,
 //! `ShareCraft-Setup-<version>.exe`, with its SHA-256 beside it in `<name>.sha256`.
 //!
 //! It builds `sharecraft-server` in release mode and the browser packages (as `cargo xtask web`
-//! does), and, unless `--without-editors` is given, refuses unless every editor in
-//! `editors.toml` is installed and matches it. It stages the program folder in the installer's
+//! does; with `--prebuilt-web` it uses the packages already in `web\pkg`, as CI does with the
+//! ones another job built), and, unless `--without-editors` is given, refuses unless every editor
+//! in `editors.toml` is installed and matches it. It stages the program folder in the installer's
 //! layout ([`Layout::Installer`]) under the cargo target folder, then runs NSIS's `makensis`
 //! on `packaging\windows-installer\sharecraft.nsi`. A build without the editors is a test build
 //! (ruling Q14): its file name ends in `-test.exe` and its title says so.
@@ -19,7 +21,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::package::{self, Layout, Sources};
-use crate::{Result, cargo, editors, run, target_dir, web, workspace_root};
+use crate::{Result, WEB_PACKAGES, cargo, editors, run, target_dir, web, workspace_root};
 
 /// Where the installer goes when `--out` is not given.
 const DEFAULT_OUT: &str = r"J:\sharecraft-installer";
@@ -31,13 +33,28 @@ const NSIS_INSTALLED: &str = r"C:\Program Files (x86)\NSIS\makensis.exe";
 const OLDEST_MAKENSIS: (u32, u32) = (3, 8);
 /// The installer's script, relative to the workspace root.
 const SCRIPT: [&str; 3] = ["packaging", "windows-installer", "sharecraft.nsi"];
-const USAGE: &str = "usage: cargo xtask installer [--out DIR] [--without-editors]";
+const USAGE: &str = "usage: cargo xtask installer [--out DIR] [--without-editors] [--prebuilt-web]";
 
-/// Runs `cargo xtask installer [--out DIR] [--without-editors]`.
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    out: PathBuf,
+    with_editors: bool,
+    prebuilt_web: bool,
+}
+
+/// Runs `cargo xtask installer [--out DIR] [--without-editors] [--prebuilt-web]`.
 pub fn run_installer(args: &[String]) -> Result<()> {
-    let (out, with_editors) = parse_args(args)?;
+    let Args {
+        out,
+        with_editors,
+        prebuilt_web,
+    } = parse_args(args)?;
     let root = workspace_root()?;
     // The quick refusals come before the long build.
+    if prebuilt_web {
+        require_web_packages(&root)?;
+    }
     let makensis = find_makensis()?;
     let editors = if with_editors {
         editors::require_all_installed(&root)?
@@ -57,7 +74,9 @@ pub fn run_installer(args: &[String]) -> Result<()> {
         "--bin",
         "sharecraft-server",
     ]))?;
-    web()?;
+    if !prebuilt_web {
+        web()?;
+    }
     let target = target_dir(&root)?;
     let server = target.join("release").join("sharecraft-server.exe");
 
@@ -119,10 +138,34 @@ pub fn run_installer(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The output folder and whether the editors go in, from `[--out DIR] [--without-editors]`.
-fn parse_args(args: &[String]) -> Result<(PathBuf, bool)> {
+/// Refuses unless every file `cargo xtask web` writes for each page package is in `web\pkg`
+/// (`--prebuilt-web`): the JavaScript, the WebAssembly and its gzip copy.
+fn require_web_packages(root: &Path) -> Result<()> {
+    let pkg = root.join("web").join("pkg");
+    for package in WEB_PACKAGES {
+        let stem = package.stem;
+        for name in [
+            format!("{stem}.js"),
+            format!("{stem}_bg.wasm"),
+            format!("{stem}_bg.wasm.gz"),
+        ] {
+            let file = pkg.join(&name);
+            if !file.is_file() {
+                return Err(format!(
+                    "--prebuilt-web needs {}, which is missing; run `cargo xtask web`",
+                    file.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The arguments, from `[--out DIR] [--without-editors] [--prebuilt-web]`.
+fn parse_args(args: &[String]) -> Result<Args> {
     let mut out = None;
     let mut with_editors = true;
+    let mut prebuilt_web = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -131,13 +174,15 @@ fn parse_args(args: &[String]) -> Result<(PathBuf, bool)> {
                 _ => return Err(USAGE.to_owned()),
             },
             "--without-editors" if with_editors => with_editors = false,
+            "--prebuilt-web" if !prebuilt_web => prebuilt_web = true,
             _ => return Err(USAGE.to_owned()),
         }
     }
-    Ok((
-        out.unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
+    Ok(Args {
+        out: out.unwrap_or_else(|| PathBuf::from(DEFAULT_OUT)),
         with_editors,
-    ))
+        prebuilt_web,
+    })
 }
 
 /// The Apps & features `VersionNumber` of a version (ruling Q9): `0.2.0` → `0.2.0.0`, and a
@@ -372,29 +417,59 @@ mod tests {
 
     #[test]
     fn installer_arguments() {
-        assert_eq!(
-            parse_args(&[]).unwrap(),
-            (PathBuf::from(r"J:\sharecraft-installer"), true)
-        );
         let args = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let parsed = |list: &[&str]| parse_args(&args(list)).unwrap();
+        let wanted = |out: &str, with_editors, prebuilt_web| Args {
+            out: PathBuf::from(out),
+            with_editors,
+            prebuilt_web,
+        };
+        assert_eq!(parsed(&[]), wanted(r"J:\sharecraft-installer", true, false));
         assert_eq!(
-            parse_args(&args(&["--without-editors", "--out", r"D:\i"])).unwrap(),
-            (PathBuf::from(r"D:\i"), false)
+            parsed(&["--without-editors", "--out", r"D:\i"]),
+            wanted(r"D:\i", false, false)
         );
+        assert_eq!(parsed(&["--out", r"D:\i"]), wanted(r"D:\i", true, false));
         assert_eq!(
-            parse_args(&args(&["--out", r"D:\i"])).unwrap(),
-            (PathBuf::from(r"D:\i"), true)
+            parsed(&["--prebuilt-web", "--out", r"D:\i", "--without-editors"]),
+            wanted(r"D:\i", false, true)
         );
         for bad in [
             &["--out"][..],
             &["--zip"],
             &["--out", ""],
             &["--without-editors", "x"],
+            &["--prebuilt-web", "--prebuilt-web"],
         ] {
             assert!(parse_args(&args(bad)).is_err(), "{bad:?}");
         }
     }
 
+    #[test]
+    fn installer_prebuilt_web_packages_must_all_be_there() {
+        let base = scratch("installer-prebuilt-web");
+        let pkg = base.join("web").join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let names = [
+            "web_client.js",
+            "web_client_bg.wasm",
+            "web_client_bg.wasm.gz",
+            "table_client.js",
+            "table_client_bg.wasm",
+            "table_client_bg.wasm.gz",
+        ];
+        for name in names {
+            std::fs::write(pkg.join(name), "x").unwrap();
+        }
+        require_web_packages(&base).unwrap();
+        for name in names {
+            std::fs::remove_file(pkg.join(name)).unwrap();
+            let error = require_web_packages(&base).unwrap_err();
+            assert!(error.contains(name), "{error}");
+            std::fs::write(pkg.join(name), "x").unwrap();
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
     #[test]
     fn installer_stage_has_the_program_at_the_root() {
         let base = scratch("installer-stage");

@@ -3,10 +3,10 @@
 #
 # The parts of `cargo xtask check` run as separate jobs side by side: lints, the tests (split
 # into shards with cargo-nextest), the WebAssembly builds and the page scripts, and on a Windows
-# runner the Windows installer's actions and their admin tests. The WebAssembly
-# job also builds the pages' packages with `cargo xtask web`, which `cargo xtask check` does
-# not. The final `check` job passes only when every other job passed, so it can stand for the
-# whole check.
+# runner the Windows installer's actions and their admin tests, and the installer itself, built
+# and run for real. The WebAssembly job also builds the pages' packages with `cargo xtask web`,
+# which `cargo xtask check` does not, and hands them to the installer job. The final `check` job
+# passes only when every other job passed, so it can stand for the whole check.
 name: check
 
 on:
@@ -207,6 +207,13 @@ jobs:
           tool: wasm-bindgen@0.2.130
       - name: Build the page packages, with their size limit and gzip copies
         run: cargo xtask web
+      # The installer job builds its installer with these (ruling Q14).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg/
+          if-no-files-found: error
+          retention-days: 1
 
   pages:
     name: page scripts
@@ -252,10 +259,82 @@ jobs:
       - name: Admin tests
         run: cargo test -p server --test install_windows -- --nocapture
 
+  # The Windows installer built as a test build (no editors, the runner's own PostgreSQL) and
+  # then run for real: it installs services and firewall rules on this throwaway runner,
+  # upgrades, fails on purpose, uninstalls and brings a zip install over (ruling Q14).
+  installer:
+    name: Windows installer
+    runs-on: windows-latest
+    needs: wasm
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg
+      - name: NSIS
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          $usual = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not $makensis -and (Test-Path $usual)) { $makensis = $usual }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $makensis = $usual
+          }
+          & $makensis /VERSION
+          "SHARECRAFT_MAKENSIS=$makensis" >> $env:GITHUB_ENV
+      # The PostgreSQL on the runner image (its service is not running) is the one the installer
+      # carries, and the one the tests make the old zip install with.
+      - name: PostgreSQL programs
+        shell: pwsh
+        run: |
+          if (-not $env:PGROOT) { Write-Error "the runner has no PGROOT"; exit 1 }
+          & "$env:PGROOT\bin\initdb.exe" --version
+          "SHARECRAFT_PG_DIR=$env:PGROOT" >> $env:GITHUB_ENV
+      - name: Build the test installer
+        shell: pwsh
+        run: cargo xtask installer --without-editors --prebuilt-web --out "$env:RUNNER_TEMP\installer"
+      - name: Install, upgrade, uninstall and bring over
+        shell: pwsh
+        env:
+          SHARECRAFT_INSTALLER_TESTS: 1
+        run: |
+          $env:SHARECRAFT_INSTALLER = (Get-ChildItem "$env:RUNNER_TEMP\installer\*-test.exe").FullName
+          $env:SHARECRAFT_SERVER_EXE = (Resolve-Path target\release\sharecraft-server.exe).Path
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge 5.3)) {
+            Install-Module Pester -MinimumVersion 5.3 -MaximumVersion 5.99 -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+          Import-Module Pester -MinimumVersion 5.3
+          $configuration = New-PesterConfiguration
+          $configuration.Run.Path = "packaging\windows-installer\tests\installer.Tests.ps1"
+          $configuration.Run.PassThru = $true
+          $configuration.Output.Verbosity = "Detailed"
+          $result = Invoke-Pester -Configuration $configuration
+          # Skipped tests would pass without a sign that nothing ran.
+          if ($result.Result -ne "Passed" -or $result.PassedCount -eq 0 -or $result.SkippedCount -ne 0) { exit 1 }
+      # The install and server logs, which hold no password or database address.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: installer-logs
+          path: ${{ runner.temp }}/installer-logs/
+          retention-days: 7
+
   check:
     name: check
     if: always()
-    needs: [lint, test, wasm, pages, windows]
+    needs: [lint, test, wasm, pages, windows, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Every part passed
@@ -266,3 +345,4 @@ jobs:
           test "${{ needs.wasm.result }}" = success
           test "${{ needs.pages.result }}" = success
           test "${{ needs.windows.result }}" = success
+          test "${{ needs.installer.result }}" = success
