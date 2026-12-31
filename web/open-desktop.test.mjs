@@ -140,8 +140,8 @@ test('wordcraft_opens_without_live_warning', () => {
   assert.equal(desktopLive('wordcraft', false), false);
 });
 
-test('pdfcraft_opens_without_live_warning', () => {
-  assert.equal(desktopLive('pdfcraft', true), false);
+test('pdfcraft_still_warns_when_live', () => {
+  assert.equal(desktopLive('pdfcraft', true), true);
   assert.equal(desktopLive('pdfcraft', false), false);
 });
 
