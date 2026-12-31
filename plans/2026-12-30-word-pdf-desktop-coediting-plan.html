@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-editing between desktop WordCraft, desktop PdfCraft and the browser: implementation plan</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:940px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:22px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.86em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-editing between desktop WordCraft, desktop PdfCraft and the browser: implementation plan</h1>
+<p class="sub">Plan, 30 December 2026. <b>For agentic workers:</b> REQUIRED SUB-SKILL: use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to carry this out task by task. Steps use checkbox (<code>[ ]</code>) form.</p>
+
+<div class="note">
+<p><b>Goal.</b> Desktop WordCraft and desktop PdfCraft, opened from ShareCraft through DriveCraft, join the browser&rsquo;s live room exactly as desktop GridCraft does, so edits reach each side within about a second, whoever opened first. WordCraft first, end to end; then PdfCraft.</p>
+<p><b>Architecture.</b> Nothing new on the server or in DriveCraft&rsquo;s pipe: room passes, pass auth on the room and media routes, and DriveCraft&rsquo;s hold are editor-agnostic and already shipped for GridCraft. Each fork names its engine (fork commit) in every join, proves native and wasm checkpoints are byte-identical, moves its non-wasm browser link code into its seat crate, and gains <code>apps/&lt;app&gt;/src/live/</code>: GridCraft&rsquo;s pipe client, WebSocket thread, transfer, crash notes and strip copied in, plus media PUT/GET, a host that feeds the seat, and a Save that goes to the room. DriveCraft passes <code>--sharecraft</code> to both apps. ShareCraft requires an engine of desktop PdfCraft and drops the Open in desktop warning for both.</p>
+<p><b>Tech stack.</b> Rust. Forks: egui/eframe, <code>tungstenite</code> 0.30 (blocking, rustls with ring), <code>rustls-platform-verifier</code> 0.7, <code>ureq</code> 3.5, <code>interprocess</code> 2, std threads and mpsc (no async runtime) &mdash; the same set GridCraft <code>da8e26cb</code> uses. ShareCraft: axum, PostgreSQL 18, plain JS. DriveCraft: Tauri 2.</p>
+<p><b>Spec.</b> <code>plans/2026-12-30-word-pdf-desktop-coediting-design.html</code> (D587&ndash;D601). Research: <code>.superpowers/sdd/word-pdf-desktop-coediting/findings.md</code>. Model to copy: GridCraft <code>da8e26cb</code> <code>apps/gridcraft/src/live/</code>, <code>apps/gridcraft/src/single_instance.rs</code>, <code>apps/gridcraft/src/main.rs</code>, <code>crates/engine/build.rs</code>.</p>
+</div>
+
+<h2>Global constraints</h2>
+<ul class="band">
+<li><b>Builds.</b> Every cargo command runs in the foreground with <code>-j 4</code> and this environment, the target folder named for the repository and branch:
+<pre>$env:CARGO_TARGET_DIR = 'J:\cargo-target\&lt;repo&gt;-&lt;branch&gt;'   # e.g. J:\cargo-target\wordcraft-desktop-live
+$env:CARGO_INCREMENTAL = '0'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:CARGO_PROFILE_TEST_DEBUG = '0'</pre>
+Targets: <code>J:\cargo-target\sharecraft-word-pdf-desktop-coediting</code>, <code>J:\cargo-target\wordcraft-desktop-live</code>, <code>J:\cargo-target\pdfcraft-desktop-live</code>, <code>J:\cargo-target\drivecraft-word-pdf-live</code>. Nothing is built on C:. If J: is missing, stop and report.</li>
+<li><b>Network.</b> Nothing run on this PC may listen on a non-loopback address. Test servers, fake rooms and fake pipes bind <code>127.0.0.1:0</code> (or a per-test pipe name).</li>
+<li><b>Tests.</b> Local runs are targeted (the named test files and packages). Full ShareCraft test runs happen on GitHub CI, which needs a push, which is the owner&rsquo;s.</li>
+<li><b>Secrets.</b> The room pass never goes on a command line, into a log, a panic message, a crash note or a file. No secret is built into any executable. The apps never receive the device key, a password or a refresh token (D434).</li>
+<li><b>Commits</b> end with <code>Co-Authored-By: Claude Opus 5.5 &lt;noreply@anthropic.com&gt;</code>; message files written without BOM. <b>No merging, no pushing</b>: both need the owner&rsquo;s yes.</li>
+<li><b>Workers</b> use PowerShell, Read, Grep, Glob, Write and Edit; never Bash or Monitor; never dispatch subagents.</li>
+<li>All desktop live code is behind each fork&rsquo;s <code>thinecraft-bundle</code> feature; upstream builds are unchanged. No <code>unsafe</code> in the forks; each fork change gets a <code>NOTICE</code> line (forks&rsquo; AGENTS.md).</li>
+<li>Pipe protocol, pass answer, launch form and backoff are exactly GridCraft&rsquo;s (its plan&rsquo;s Global constraints and Task 7 interfaces): request <code>{"room_pass":{"address":"&lt;server&gt;/&lt;library&gt;/&lt;item&gt;"}}</code>; answer <code>{"ok":{pass, room_url, base_url, checkpoint_url, expires_at, can_edit}}</code> or <code>{"error":{"reason":…}}</code>; join limit 15 s; pipe wait 10 s; backoff 1, 2, 4, 8, 15 s, stop after 5 refusals; pass renewed per reconnect.</li>
+<li>Strip texts, exactly (with <code>&lt;App&gt;</code> = WordCraft or PdfCraft): &ldquo;Joining live editing&hellip;&rdquo;; &ldquo;Live in ShareCraft&rdquo;; &ldquo;Live in ShareCraft &mdash; view only&rdquo;; &ldquo;Not live: this file is edited one person at a time.&rdquo;; &ldquo;Not connected &mdash; trying again.&rdquo; (button &ldquo;Retry&rdquo;); &ldquo;This &lt;App&gt; can&rsquo;t join live editing on this server. Install the newer ThineCraft desktop.&rdquo;; &ldquo;Saved to ShareCraft&rdquo;; GridCraft&rsquo;s other &ldquo;Not live: &hellip;&rdquo; lines unchanged; WordCraft only: &ldquo;Not live: this document is password-protected.&rdquo;</li>
+</ul>
+
+<h2>Rulings made while planning</h2>
+<ul class="band">
+<li><b>P1.</b> The WordCraft worktree is <code>H:\Source\repos\ThineCraft\WordCraft-desktop-live</code>, not <code>WordCraft-live</code>: that path is already a worktree (branch <code>live-coauthoring</code> at <code>eb00c9d44</code>, merged into <code>sharecraft</code>, clean). Removing it is not this plan&rsquo;s to do. Cost if wrong: a folder name.</li>
+<li><b>P2.</b> No ShareCraft crate changes reach the forks: WordCraft&rsquo;s pinned ShareCraft rev <code>5e3165a3</code> already has the join&rsquo;s <code>engine</code> field and <code>EngineMismatch</code>; PdfCraft&rsquo;s <code>4fee0cc2</code> <code>live-seat</code> already has <code>SeatAdapter::engine()</code> and <code>build()</code>. So no <code>[patch]</code> and no rev moves (D593).</li>
+<li><b>P3.</b> During the trial, <code>editors.toml</code> points WordCraft and PdfCraft at the trial branches (<code>branch = "desktop-live"</code>, <code>checkout = "../WordCraft-desktop-live"</code> / <code>"../PdfCraft-desktop-live"</code>, <code>commit</code> = the branch tip) so <code>cargo xtask editors build</code> builds the same commit DriveCraft pins. After the owner merges the forks, they point back at <code>sharecraft</code> (as was done after WordCraft co-authoring).</li>
+<li><b>P4.</b> The ThineCraft desktop installer for the trial is built locally by following <code>.github/workflows/release.yml</code> step by step (its GitHub run needs the fork branches pushed). GridCraft <code>da8e26cb</code> and SolidCraft <code>ad27e1e1</code> are unchanged from 0.3.1, so their exes are taken from the 0.3.1 build output; WordCraft and PdfCraft are built locally at the pinned commits. The owner may instead push and run <code>release.yml</code>; that is theirs.</li>
+<li><b>P5.</b> WordCraft&rsquo;s engine id is set in <code>crates/coauthor/build.rs</code> (the crate both builds share), PdfCraft&rsquo;s in <code>crates/live/build.rs</code>. Engine id = <code>&lt;APP&gt;_BUILD_SHA</code> if set, else <code>git rev-parse HEAD</code>, else <code>unknown</code>; the desktop bundle build refuses <code>unknown</code> at compile time (GridCraft&rsquo;s assert). <code>cargo xtask editors build</code> builds from a detached worktree of the committed head, so its <code>git rev-parse HEAD</code> equals the pinned commit.</li>
+</ul>
+
+<h2>Review focus</h2>
+<ol class="band">
+<li><b>The live file&rsquo;s local copy is written while live.</b> WordCraft&rsquo;s shared UI writes a stamped copy on Save in a room (<code>stamp_for_save</code>); on the desktop that path is the live file. The host must intercept <code>file.save</code> first; autosave and recovery must be off. Tests: Task 7 <code>save_while_live_writes_no_local_file</code>, Task 15 <code>pdf_save_while_live_writes_no_local_file</code>.</li>
+<li><b>Room changes applied to another document.</b> WordCraft has document windows, PdfCraft has tabs. A live process must hold one locked document and take no hand-offs. Tests: Task 4 <code>live_launch_takes_no_hand_offs</code>, <code>second_open_of_a_live_file_focuses_existing_window</code>; Task 13 the PdfCraft twins.</li>
+<li><b>Desktop and browser checkpoints differ.</b> With one engine named, the room lets a browser verify a desktop checkpoint; different bytes end the session. Tests: Task 3 <code>checkpoint_digests_match_fixture</code> (native and wasm, larger corpus), <code>desktop_settings_never_reach_entries_or_checkpoints</code>; Task 12 the PdfCraft twin.</li>
+<li><b>Silent failure.</b> Every way the join can fail ends in a strip line and an editable, not-live document within 15 s, never a spinner or a reconnect loop. Tests: Task 6 <code>gives_up_joining_after_15_seconds_and_unlocks</code>, <code>engine_mismatch_shows_version_text_and_stops</code>, <code>not_live_answer_shows_not_live_text</code>.</li>
+<li><b>The pass leaks.</b> Never in arguments, logs, crash notes or panic text. Test: Task 5 <code>pass_never_appears_in_logs_or_args</code> (and its PdfCraft copy in Task 14); DriveCraft&rsquo;s existing <code>pass_is_never_logged</code> stays green.</li>
+</ol>
+
+<h2>Branches and order</h2>
+<div class="scroll"><table>
+<thead><tr><th>Repository</th><th>Worktree</th><th>Branch (from)</th><th>Tasks</th></tr></thead>
+<tbody>
+<tr><td>ShareCraft</td><td><code>H:\Source\repos\ThineCraft\ShareCraft-desktop</code></td><td><code>word-pdf-desktop-coediting</code> (exists, off <code>installers</code> 0be2479)</td><td>1, 8, 16, 17</td></tr>
+<tr><td>WordCraft fork</td><td><code>H:\Source\repos\ThineCraft\WordCraft-desktop-live</code> (new, P1)</td><td><code>desktop-live</code> (from <code>sharecraft</code> 43e5092fd)</td><td>2&ndash;7, 8</td></tr>
+<tr><td>DriveCraft</td><td><code>H:\Source\repos\ThineCraft\DriveCraft-desktop</code></td><td><code>word-pdf-live</code> (from <code>main</code> 1c2ad92)</td><td>9, 16, 17</td></tr>
+<tr><td>PdfCraft fork</td><td><code>H:\Source\repos\ThineCraft\PdfCraft-desktop-live</code> (new)</td><td><code>desktop-live</code> (from <code>origin/sharecraft</code> aad486fd4)</td><td>11&ndash;15, 16</td></tr>
+</tbody>
+</table></div>
+<p>Order: 1&ndash;10 (WordCraft end to end), then 11&ndash;16 (PdfCraft), then 17. The main checkouts <code>H:\Source\repos\ThineCraft\WordCraft</code> and <code>…\PdfCraft</code> are not switched.</p>
+
+<h2>Task 1: Engine required of desktop PdfCraft; Open in desktop warning; mixed room test (ShareCraft)</h2>
+<p><b>Repo/branch/worktree.</b> ShareCraft, <code>word-pdf-desktop-coediting</code>, <code>H:\Source\repos\ThineCraft\ShareCraft-desktop</code>.</p>
+<p><b>Files.</b> <code>crates/server/src/live_room/notices.rs</code> (l.20 and tests l.150&ndash;165); <code>web/open-desktop.js</code> (l.145&ndash;151); <code>web/open-desktop.test.mjs</code>; comments <code>crates/server/src/auth.rs:54</code>, <code>crates/server/src/api/content.rs:413</code>; a test in <code>crates/server/tests/live_room.rs</code> using <code>tests/common/live.rs</code>; <code>docs/sync-api.html</code> (section &ldquo;Live editing from a desktop app&rdquo;: names WordCraft and PdfCraft).</p>
+<p><b>Interfaces.</b> <code>ENGINE_REQUIRED_FORMAT_PREFIXES = ["gridcraft/", "wordcraft/", "pdfcraft/"]</code>. <code>desktopLive(editor, live)</code> returns <code>false</code> for <code>gridcraft</code>, <code>wordcraft</code> and <code>pdfcraft</code>.</p>
+<ol class="band">
+<li>[ ] Tests: in <code>notices.rs</code> <code>desktop_pdfcraft_without_engine_is_refused</code> (<code>build_refused("pdfcraft/1", LiveBuild::Desktop, None)</code> is true; with <code>Some("abc")</code> false; Browser with <code>None</code> false); update <code>only_unnamed_desktop_builds_of_co_authoring_rooms_are_refused</code> to cover pdfcraft. Server live test <code>desktop_and_browser_wordcraft_on_one_engine_share_a_room</code>: a Browser join and a Desktop join on <code>wordcraft/1</code> both naming engine <code>"e1"</code> are admitted; an entry from each reaches the other; a checkpoint ticket given to the desktop member has a browser verifier (and the reverse). <code>web/open-desktop.test.mjs</code>: <code>wordcraft_opens_without_live_warning</code>, <code>pdfcraft_opens_without_live_warning</code>, <code>solidcraft_still_warns_when_live</code>.</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p server --lib live_room::notices</code>; <code>cargo test -j 4 -p server --test live_room desktop_and_browser_wordcraft -- --test-threads=1</code>; <code>node --test web/open-desktop.test.mjs</code>.</li>
+<li>[ ] Implement the list change and <code>desktopLive</code> (<code>!['gridcraft','wordcraft','pdfcraft'].includes(editor) &amp;&amp; live === true</code>); update the comment above it and the two Rust comments that name only desktop GridCraft.</li>
+<li>[ ] Run the three commands again and <code>cargo clippy -j 4 -p server --all-targets -- -D warnings</code> (new code clean); <code>cargo xtask pages</code>. Pass.</li>
+<li>[ ] Commit: &ldquo;Ask desktop PdfCraft for its engine; no warning before opening Word and PDF files live&rdquo;.</li>
+</ol>
+
+<h2>Task 2: Worktree; WordCraft names its engine (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, new branch <code>desktop-live</code> from <code>sharecraft</code> 43e5092fd, new worktree <code>H:\Source\repos\ThineCraft\WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Create <code>crates/coauthor/build.rs</code> (copy GridCraft <code>crates/engine/build.rs</code>, variable names <code>WORDCRAFT_BUILD_SHA</code> &rarr; <code>WORDCRAFT_ENGINE_ID</code>). Modify <code>crates/coauthor/Cargo.toml</code> (<code>build = "build.rs"</code>), <code>crates/coauthor/src/coauthor.rs</code> (l.228&ndash;229), <code>crates/coauthor/src/lib.rs</code> (export), <code>NOTICE</code>.</p>
+<p><b>Interfaces.</b> Produces <code>wordcraft_coauthor::ENGINE_ID: &amp;str = env!("WORDCRAFT_ENGINE_ID")</code>; <code>LiveClient::new(config).with_live_capabilities(true, build).with_engine(ENGINE_ID)</code> in both builds.</p>
+<ol class="band">
+<li>[ ] <code>git -C H:\Source\repos\ThineCraft\WordCraft worktree add -b desktop-live H:\Source\repos\ThineCraft\WordCraft-desktop-live 43e5092fd</code>. Confirm <code>git status</code> clean and HEAD 43e5092fd.</li>
+<li>[ ] Tests in <code>crates/coauthor/tests/it/room.rs</code>: <code>join_carries_engine_id</code> (the join frame from the coauthor&rsquo;s connect has <code>"engine": ENGINE_ID</code>, and <code>ENGINE_ID</code> passes <code>protocol::live::valid_engine</code>); in <code>crates/live-seat/tests/it/seat.rs</code>: <code>engine_mismatch_stops_the_seat</code> (an <code>engine_mismatch</code> frame ends the seat, emits the engine notice, sends nothing more and asks no reconnect).</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p wordcraft-coauthor --test it join_carries_engine_id</code>; <code>cargo test -j 4 -p wordcraft-live-seat --test it engine_mismatch</code>.</li>
+<li>[ ] Implement; <code>build.rs</code> emits <code>rerun-if-env-changed=WORDCRAFT_BUILD_SHA</code> and watches the git HEAD as GridCraft&rsquo;s does.</li>
+<li>[ ] Run both, plus <code>cargo test -j 4 -p wordcraft-coauthor</code>, <code>-p wordcraft-live-seat</code>, <code>cargo check -j 4 -p wordcraft-web --target wasm32-unknown-unknown</code>, clippy on the three. Pass.</li>
+<li>[ ] Commit: &ldquo;Name the engine in WordCraft&rsquo;s live join&rdquo;.</li>
+</ol>
+
+<h2>Task 3: Desktop and browser write the same checkpoint bytes (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, <code>desktop-live</code>, <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> <code>crates/coauthor/tests/it/save.rs</code> (<code>digests()</code> corpus, l.~385), <code>crates/coauthor/tests/it/fixtures/checkpoint-digests.json</code>, <code>crates/coauthor/tests/it/support.rs</code>; any fix in <code>crates/</code> a difference calls for.</p>
+<ol class="band">
+<li>[ ] Grow <code>digests()</code>: entry logs that insert a picture (PNG and JPEG), a table with merged cells, a field (date, page number), a comment with a reply, a tracked change, a footnote, a numbered list, text in three scripts. Regenerate with <code>cargo test -j 4 -p wordcraft-coauthor --test it write_checkpoint_digests -- --ignored</code>.</li>
+<li>[ ] New test <code>desktop_settings_never_reach_entries_or_checkpoints</code>: a session given a user dictionary, autocorrect entries, region <code>de-DE</code> and an author name produces the same entries and the same checkpoint digest as a bare session for the same typed log.</li>
+<li>[ ] Run native: <code>cargo test -j 4 -p wordcraft-coauthor --test it checkpoint_digests_match_fixture desktop_settings</code>. Run wasm: <code>$env:CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = 'wasm-bindgen-test-runner'; cargo test -j 4 --target wasm32-unknown-unknown -p wordcraft-coauthor --test it checkpoint_digests_match_fixture</code>. Both must pass with the same fixture. If the runner is missing, stop and report; install nothing.</li>
+<li>[ ] A difference is found and fixed (for example a float written with platform formatting, a hash-map order, a clock or locale read), never allowed in the fixture. Report each fix.</li>
+<li>[ ] Commit: &ldquo;Prove desktop and browser WordCraft write identical checkpoints&rdquo;.</li>
+</ol>
+
+<h2>Task 4: Live launch: <code>--sharecraft</code> and one locked document per process (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, <code>desktop-live</code>, <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> <code>apps/wordcraft/src/main.rs</code> (<code>split_at_delimiter</code> l.431/691, args loop ~l.700&ndash;750, <code>single_instance::claim</code> l.783), <code>apps/wordcraft/src/single_instance.rs</code>. Copy the shape of GridCraft <code>da8e26cb</code> <code>apps/gridcraft/src/main.rs</code> l.489&ndash;590 and <code>single_instance.rs</code> l.129&ndash;160.</p>
+<p><b>Interfaces.</b> Produces (feature <code>thinecraft-bundle</code> only): <code>fn sharecraft_address(args: &amp;[OsString]) -&gt; Result&lt;Option&lt;String&gt;, ArgError&gt;</code> (only before <code>--</code>); <code>fn live_target(address: Option&lt;String&gt;, files: &amp;[PathBuf]) -&gt; Option&lt;LiveTarget { address, path }&gt;</code> (exactly one file, else not live); <code>single_instance::claim_live(address: &amp;str, files: &amp;[String], profile_root: Option&lt;&amp;Path&gt;) -&gt; Claim</code> (a second live open of the same file hands off to the live window, which focuses; a live launch never serves other hand-offs).</p>
+<ol class="band">
+<li>[ ] Tests (<code>apps/wordcraft/src/main.rs</code> tests module, <code>#[cfg(feature = "thinecraft-bundle")]</code>): <code>sharecraft_address_is_parsed_before_double_dash</code> (<code>--sharecraft https://s/l/i -- C:\a.docx</code> gives the address; after <code>--</code> it is a file); <code>sharecraft_needs_exactly_one_file</code>; <code>without_sharecraft_nothing_changes</code>. In <code>single_instance.rs</code>: <code>live_launch_takes_no_hand_offs</code>, <code>second_open_of_a_live_file_focuses_existing_window</code>, <code>other_files_go_to_an_ordinary_instance</code>.</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p wordcraft --features thinecraft-bundle --bins</code>.</li>
+<li>[ ] Implement. A live target opens its file read-only for now (the host comes in Task 6) with <code>files_locked = true</code> and <code>autosave = false</code>.</li>
+<li>[ ] Run the tests; <code>cargo test -j 4 -p wordcraft --bins</code> (feature off: unchanged); clippy both ways. Pass.</li>
+<li>[ ] Commit: &ldquo;Open a ShareCraft file alone in a locked WordCraft window&rdquo;.</li>
+</ol>
+
+<h2>Task 5: Transport: pipe, socket, transfer, media, notes, strip texts (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, <code>desktop-live</code>, <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Create <code>apps/wordcraft/src/live/</code>: <code>pipe.rs</code>, <code>socket.rs</code>, <code>transfer.rs</code>, <code>notes.rs</code>, <code>strip.rs</code> copied from GridCraft <code>da8e26cb</code> <code>apps/gridcraft/src/live/</code>, and new <code>media.rs</code>. Modify <code>apps/wordcraft/Cargo.toml</code> (feature adds <code>dep:tungstenite</code> 0.30 <code>__rustls-tls</code>, <code>dep:rustls</code> 0.23 ring, <code>dep:rustls-platform-verifier</code> 0.7, <code>dep:ureq</code> 3.5 <code>rustls-no-provider</code>+<code>platform-verifier</code>, <code>dep:interprocess</code> 2, <code>dep:wordcraft-live-seat</code>), <code>Cargo.lock</code> (committed; <code>apps.toml</code> builds <code>--locked</code>).</p>
+<p><b>Interfaces.</b> Produces: <code>pipe::{Secret, Address, RoomPass, PipeClient, PassSource, PassError, connect_drivecraft}</code> (unchanged from GridCraft); <code>socket::{Conn, Command, Event, End, Backoff, spawn}</code> with frames typed by <code>wordcraft_live_seat</code> (<code>PageBase</code>, <code>PagePerson</code>, <code>MAX_FRAME_BYTES</code>); <code>transfer::Transfer</code> (base download, checkpoint PUT, hash POST, 403 <code>sync_off</code>); <code>media::{put(base_url, sha256, mime, bytes, pass) -&gt; Result&lt;(), MediaError&gt;, get(base_url, sha256, pass) -&gt; Result&lt;Option&lt;Vec&lt;u8&gt;&gt;, MediaError&gt;}</code> on <code>{origin}/api/docs/{doc}/live-media/{sha256}</code> derived from <code>base_url</code>, <code>MAX_MEDIA_BYTES = 32 MiB</code>, run on their own threads; <code>notes::FileNotes</code> in <code>&lt;data&gt;/live-notes</code>; <code>strip</code> texts per Global constraints.</p>
+<ol class="band">
+<li>[ ] Copy GridCraft&rsquo;s unit tests with the modules (fake pipe, fake socket on <code>127.0.0.1:0</code>). New: <code>media_put_sends_mime_and_bearer</code>, <code>media_get_404_is_none</code>, <code>media_over_32_mib_is_refused_before_sending</code>, <code>media_url_is_derived_from_base_url</code>, <code>wrong_version_text_names_wordcraft</code>, <code>pass_never_appears_in_logs_or_args</code> (Debug of <code>RoomPass</code>/<code>Secret</code> redacts; captured log of a full join contains no pass).</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p wordcraft --features thinecraft-bundle --bins live::</code>.</li>
+<li>[ ] Implement: change only types and the product name; keep GridCraft&rsquo;s logic and owner check (pipe server must be the same user). Header comment in each file: &ldquo;Copied from GridCraft da8e26cb apps/gridcraft/src/live/&lt;file&gt; (D593)&rdquo;.</li>
+<li>[ ] Run the tests and clippy with the feature. Pass.</li>
+<li>[ ] Commit: &ldquo;Carry WordCraft&rsquo;s live connection from the desktop&rdquo;.</li>
+</ol>
+
+<h2>Task 6: The desktop host: join, ticks, typing bursts, not-live cases (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, <code>desktop-live</code>, <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Move the wasm-free body of <code>apps/wordcraft-web/src/live.rs</code> <code>WebLink</code> (l.141&ndash;219) into <code>crates/live-seat/src/link.rs</code> as <code>SeatLink</code> (D599); <code>apps/wordcraft-web/src/live.rs</code> wraps it. Create <code>apps/wordcraft/src/live/mod.rs</code> (<code>LiveHost</code>, <code>DesktopLink</code>, <code>ReadOnlyLink</code>, <code>Mode</code>), <code>apps/wordcraft/src/live/tests.rs</code>. Modify <code>apps/wordcraft/src/main.rs</code> (<code>App</code> l.62 gains <code>live: Option&lt;LiveHost&gt;</code>; <code>logic</code> l.191 pumps it; <code>on_exit</code> l.197 leaves).</p>
+<p><b>Interfaces.</b> Consumes Tasks 4&ndash;5 and <code>wordcraft_live_seat::{LiveCore, LivePageMsg, LiveEditorMsg, link_app}</code>. Produces <code>LiveHost::start(target: LiveTarget, ctx: &amp;egui::Context, pass_source) -&gt; LiveHost</code>; <code>LiveHost::pump(&amp;mut self, app: &amp;mut WordApp, now_ms: u64)</code> = socket events &rarr; <code>LivePageMsg</code> (Start, Open, Closed, Frame, Tick, Base, People, Media, MediaStored, Stop) &rarr; <code>core.hear</code>; <code>core.drain</code> &rarr; <code>LiveEditorMsg</code> (Send, Reset, Load, Checkpoint, Hash, MediaPut, MediaGet, Notice, State) &rarr; socket/transfer/media commands; then <code>link_app(&amp;mut seat, app, || Box::new(DesktopLink))</code>; <code>ctx.request_repaint_after(next_wake)</code>. <code>pub enum LiveState { Joining, Live { view_only: bool }, NotLive(Reason), Retrying, WrongVersion }</code>.</p>
+<ol class="band">
+<li>[ ] Tests (<code>live/tests.rs</code>, fake pipe and fake socket): <code>window_is_read_only_until_joined</code>; <code>gives_up_joining_after_15_seconds_and_unlocks</code> (editable, <code>NotLive</code>, pipe closed <b>before</b> unlocking); <code>not_live_answer_shows_not_live_text</code>; <code>socket_drop_shows_retrying_and_renews_pass</code>; <code>engine_mismatch_shows_version_text_and_stops</code>; <code>encrypted_notice_releases_the_pipe_and_shows_text</code>; <code>typing_is_sent_after_500ms_not_per_letter</code> (five keystrokes 50 ms apart send no entry; a tick at +500 ms sends one entry holding all five letters); <code>leaving_the_paragraph_sends_at_once</code>; <code>ticks_arrive_while_minimised</code> (socket thread ticks every 250 ms and calls <code>request_repaint</code> with no input); <code>remote_entry_appears_in_the_document</code>; <code>media_put_and_get_round_trip</code> (picture inserted &rarr; <code>MediaPut</code> &rarr; <code>MediaStored{ok}</code>; remote picture &rarr; <code>MediaGet</code> &rarr; <code>Media{bytes}</code> shown). In <code>crates/live-seat</code>: the moved <code>WebLink</code> tests pass unchanged as <code>SeatLink</code> tests.</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p wordcraft --features thinecraft-bundle --bins live::</code>.</li>
+<li>[ ] Implement. Move first (pure move, same test count, report both numbers), then the host.</li>
+<li>[ ] Run: the tests; <code>cargo test -j 4 -p wordcraft-live-seat</code>; <code>cargo check -j 4 -p wordcraft-web --target wasm32-unknown-unknown</code>; clippy with the feature. Pass.</li>
+<li>[ ] Commit: &ldquo;Join ShareCraft live rooms from desktop WordCraft&rdquo;.</li>
+</ol>
+
+<h2>Task 7: Save to the room, the strip, crash notes (WordCraft)</h2>
+<p><b>Repo/branch/worktree.</b> WordCraft, <code>desktop-live</code>, <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> <code>apps/wordcraft/src/live/mod.rs</code> (save interception, <code>Unsaved</code> as GridCraft l.70&ndash;111), <code>apps/wordcraft/src/live/strip.rs</code> (drawing), <code>apps/wordcraft/src/main.rs</code> (<code>ui</code> l.194 draws the strip; <code>finish</code> skips recovery for the live document), <code>apps/wordcraft/src/live/tests.rs</code>.</p>
+<p><b>Interfaces.</b> While <code>Mode::Shared</code>, <code>file.save</code> is answered by the host before <code>WordApp::run</code>: it sends the seat&rsquo;s checkpoint request and shows &ldquo;Saved to ShareCraft&rdquo; on the next <code>saved</code> frame; <code>file.saveAs</code> to a path other than the live file runs normally as a copy; to the live file&rsquo;s path it is refused with the toast &ldquo;This file is saved by ShareCraft while live.&rdquo;</p>
+<ol class="band">
+<li>[ ] Tests: <code>save_while_live_writes_no_local_file</code> (file bytes and mtime unchanged after Save); <code>save_while_live_requests_checkpoint_and_shows_saved_to_sharecraft</code>; <code>save_as_elsewhere_writes_a_copy_and_stays_live</code>; <code>save_as_onto_the_live_file_is_refused</code>; <code>no_autosave_or_recovery_file_for_the_live_document</code>; <code>unsent_entries_survive_restart_and_return</code> (notes written; next start sends them with <code>returning_through</code>); <code>strip_shows_people_initials</code>; <code>closing_leaves_the_room_and_closes_the_pipe</code>; <code>after_leaving_the_document_is_ordinary</code> (not-live fallback: Save writes the local file).</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p wordcraft --features thinecraft-bundle --bins live::</code>.</li>
+<li>[ ] Implement.</li>
+<li>[ ] Run the tests; clippy; <code>cargo build -j 4 --release --locked -p wordcraft --features thinecraft-bundle</code> with <code>$env:WORDCRAFT_BUILD_SHA</code> unset (engine = HEAD). Pass.</li>
+<li>[ ] Commit: &ldquo;Save desktop WordCraft&rsquo;s live document through the room&rdquo;.</li>
+</ol>
+
+<h2>Task 8: Browser WordCraft from the same commit (ShareCraft)</h2>
+<p><b>Repo/branch/worktree.</b> ShareCraft, <code>word-pdf-desktop-coediting</code>, <code>ShareCraft-desktop</code>; reads <code>WordCraft-desktop-live</code>.</p>
+<p><b>Files.</b> <code>editors.toml</code> (<code>[wordcraft]</code> per P3), <code>editors/wordcraft/</code> (built output, as the repository already tracks or ignores it; follow <code>cargo xtask editors list</code>).</p>
+<ol class="band">
+<li>[ ] Confirm <code>WordCraft-desktop-live</code> is clean and record its HEAD <code>&lt;W&gt;</code>.</li>
+<li>[ ] Set <code>[wordcraft] branch = "desktop-live"</code>, <code>checkout = "../WordCraft-desktop-live"</code>, <code>commit = "&lt;W&gt;"</code>.</li>
+<li>[ ] Run <code>cargo xtask editors build wordcraft</code>, then <code>cargo xtask editors verify</code>. Check the built page&rsquo;s join names <code>&lt;W&gt;</code> (grep the built wasm&rsquo;s data for the 40-character id).</li>
+<li>[ ] Commit: &ldquo;Editors: WordCraft &lt;W short&gt; names its engine (desktop live)&rdquo;.</li>
+</ol>
+
+<h2>Task 9: DriveCraft starts WordCraft with the address (DriveCraft)</h2>
+<p><b>Repo/branch/worktree.</b> DriveCraft, new branch <code>word-pdf-live</code> from <code>main</code> 1c2ad92, <code>H:\Source\repos\ThineCraft\DriveCraft-desktop</code> (<code>git switch -c word-pdf-live main</code>; the worktree is clean on <code>desktop-coediting</code> = main).</p>
+<p><b>Files.</b> <code>src/opener.rs</code> (comment l.116, filter l.119, tests l.175&ndash;180); <code>bundle/apps.toml</code> (WordCraft commit &rarr; <code>&lt;W&gt;</code>); <code>app/tauri.conf.json</code> and <code>app/Cargo.toml</code> version <code>0.4.0</code>; <code>Cargo.lock</code>; comments <code>app/src/main.rs:31-34,144,1720</code>, <code>app/src/pipe_server.rs:1</code>.</p>
+<p><b>Interfaces.</b> <code>launch_args(app, path, read_only, address)</code> adds <code>["--sharecraft", address]</code> for <code>CraftApp::GridCraft | CraftApp::WordCraft</code> (PdfCraft joins in Task 16).</p>
+<ol class="band">
+<li>[ ] Tests: <code>launch_args_add_sharecraft_address_for_wordcraft</code> (<code>["--sharecraft", a, "--", p]</code>); <code>pdfcraft_and_solidcraft_get_no_address_yet</code>; existing <code>other_apps_never_get_read_only</code> passes an address too.</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p drivecraft opener</code>.</li>
+<li>[ ] Implement; move the pin; bump to 0.4.0.</li>
+<li>[ ] Run <code>cargo test -j 4 -p drivecraft</code> (includes <code>bundle_manifest</code>), clippy on new code, <code>cargo check -j 4 -p drivecraft-app</code> with the placeholders in <code>getting-started.html</code>. Pass.</li>
+<li>[ ] Commit: &ldquo;Start WordCraft with the file&rsquo;s ShareCraft address; ThineCraft desktop 0.4.0&rdquo;.</li>
+</ol>
+
+<h2>Task 10: WordCraft checkpoint review (controller)</h2>
+<ol class="band">
+<li>[ ] Whole-change review of Tasks 1&ndash;9 against the design and the Review focus items 1, 2, 4, 5 (one reviewer, given the diff and the design, not this plan&rsquo;s conclusions).</li>
+<li>[ ] Fix findings in their own commits on the same branches; rerun the targeted tests of each touched task.</li>
+<li>[ ] Report to the owner that WordCraft is ready and PdfCraft starts; do not wait for an answer.</li>
+</ol>
+
+<h2>Task 11: Worktree; PdfCraft names its engine and its desktop build (PdfCraft)</h2>
+<p><b>Repo/branch/worktree.</b> PdfCraft, new branch <code>desktop-live</code> from <code>origin/sharecraft</code> aad486fd4, new worktree <code>H:\Source\repos\ThineCraft\PdfCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Create <code>crates/live/build.rs</code> (<code>PDFCRAFT_BUILD_SHA</code> &rarr; <code>PDFCRAFT_ENGINE_ID</code>, P5). Modify <code>crates/live/Cargo.toml</code>, <code>crates/live/src/seat.rs</code> (<code>PdfSeatAdapter</code> l.46/189&ndash;280), <code>crates/live/src/lib.rs</code>, <code>NOTICE</code>.</p>
+<p><b>Interfaces.</b> <code>pdfcraft_live::ENGINE_ID</code>; <code>impl SeatAdapter for PdfSeatAdapter { fn engine(&amp;self) -&gt; Option&lt;String&gt; { Some(ENGINE_ID.into()) } fn build(&amp;self) -&gt; LiveBuild { if cfg!(target_arch = "wasm32") { Browser } else { Desktop } } }</code>.</p>
+<ol class="band">
+<li>[ ] <code>git -C H:\Source\repos\ThineCraft\PdfCraft fetch origin</code>; <code>git -C H:\Source\repos\ThineCraft\PdfCraft worktree add -b desktop-live H:\Source\repos\ThineCraft\PdfCraft-desktop-live aad486fd4</code>.</li>
+<li>[ ] Tests (<code>crates/live/tests/it</code>): <code>join_names_engine_id</code>; <code>native_build_is_desktop</code>; <code>engine_mismatch_stops_the_seat</code>.</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p pdfcraft-live --test it engine</code>.</li>
+<li>[ ] Implement; run <code>cargo test -j 4 -p pdfcraft-live</code>, <code>cargo check -j 4 -p pdfcraft-web --target wasm32-unknown-unknown</code>, clippy. Pass.</li>
+<li>[ ] Commit: &ldquo;Name the engine and the build in PdfCraft&rsquo;s live join&rdquo;.</li>
+</ol>
+
+<h2>Task 12: Desktop and browser write the same checkpoint bytes (PdfCraft)</h2>
+<p><b>Repo/branch/worktree.</b> PdfCraft, <code>desktop-live</code>, <code>PdfCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Create <code>crates/live/tests/it/digests.rs</code> and <code>crates/live/tests/it/fixtures/checkpoint-digests.json</code>; <code>crates/live/Cargo.toml</code> dev-dependency <code>wasm-bindgen-test = "0.3"</code> (wasm only).</p>
+<ol class="band">
+<li>[ ] Tests (shape of WordCraft&rsquo;s): <code>checkpoint_digests_match_fixture</code> (<code>#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]</code>) over entry logs from <code>tests/data</code> covering: text annotation, ink, form fields with a calculation script, a page rotated, deleted and inserted, a picture stamp, an embedded attachment; <code>write_checkpoint_digests</code> (<code>#[ignore]</code>, native writes the fixture); <code>desktop_setup_never_reaches_checkpoints</code> (a session with the desktop trust store, author and OCR settings gives the same digests).</li>
+<li>[ ] Write the fixture natively; run native and wasm (<code>CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = wasm-bindgen-test-runner</code>) as in Task 3. Both pass on one fixture; fix any difference in the fork, never allow it; report each.</li>
+<li>[ ] Commit: &ldquo;Prove desktop and browser PdfCraft write identical checkpoints&rdquo;.</li>
+</ol>
+
+<h2>Task 13: Live launch for PdfCraft (PdfCraft)</h2>
+<p><b>Repo/branch/worktree.</b> PdfCraft, <code>desktop-live</code>, <code>PdfCraft-desktop-live</code>.</p>
+<p><b>Files.</b> <code>apps/pdfcraft/src/startup.rs</code> (<code>Arguments::parse</code> l.34, <code>--</code> l.39), <code>apps/pdfcraft/src/single_instance.rs</code> (<code>claim</code> l.162), <code>apps/pdfcraft/src/main.rs</code> (<code>claim</code> l.386; <code>Ok(Box::new(app))</code> l.843 becomes a wrapper <code>DesktopShell</code>, shaped like <code>apps/pdfcraft-web/src/main.rs</code> <code>WebShell</code> l.309&ndash;360).</p>
+<p><b>Interfaces.</b> As Task 4: <code>Arguments.sharecraft: Option&lt;String&gt;</code> (feature only, before <code>--</code>); <code>live_target</code>; <code>single_instance::claim_live</code>; <code>struct DesktopShell { app: PdfCraftApp, live: Option&lt;LiveHost&gt; }</code> implementing <code>eframe::App</code> (raw_input_hook, logic, ui, on_exit pass through).</p>
+<ol class="band">
+<li>[ ] Tests: <code>sharecraft_address_is_parsed_before_double_dash</code>, <code>sharecraft_needs_exactly_one_file</code>, <code>live_launch_takes_no_hand_offs</code>, <code>second_open_of_a_live_file_focuses_existing_window</code>, <code>live_window_never_opens_a_second_tab</code> (<code>files_locked</code> refuses Open, drag-and-drop and handed paths: <code>app/files.rs:982,1050,1217</code>, <code>frame.rs:13</code>, <code>input.rs:30,94</code>).</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p pdfcraft --features thinecraft-bundle --bins</code>.</li>
+<li>[ ] Implement; a live target opens read-only with <code>files_locked</code>, autosave and recovery off (<code>lib.rs:750-756</code>).</li>
+<li>[ ] Run; feature off unchanged; clippy both ways. Pass.</li>
+<li>[ ] Commit: &ldquo;Open a ShareCraft file alone in a locked PdfCraft window&rdquo;.</li>
+</ol>
+
+<h2>Task 14: Transport for PdfCraft (PdfCraft)</h2>
+<p><b>Repo/branch/worktree.</b> PdfCraft, <code>desktop-live</code>, <code>PdfCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Create <code>apps/pdfcraft/src/live/{pipe,socket,transfer,media,notes,strip}.rs</code>, copied from WordCraft <code>WordCraft-desktop-live</code> Task 5 (the newest copy, with media), frames typed by ShareCraft <code>live-seat</code> (<code>pdfcraft:</code> prefix). <code>apps/pdfcraft/Cargo.toml</code> feature deps as Task 5 plus <code>dep:pdfcraft-live</code>, <code>dep:live-seat</code>; <code>Cargo.lock</code>.</p>
+<ol class="band">
+<li>[ ] Copy the tests; <code>wrong_version_text_names_pdfcraft</code>; <code>pass_never_appears_in_logs_or_args</code>; media tests as Task 5.</li>
+<li>[ ] Run (fails), implement, run: <code>cargo test -j 4 -p pdfcraft --features thinecraft-bundle --bins live::</code>; clippy. Pass.</li>
+<li>[ ] Commit: &ldquo;Carry PdfCraft&rsquo;s live connection from the desktop&rdquo;.</li>
+</ol>
+
+<h2>Task 15: The PdfCraft desktop host, save and strip (PdfCraft)</h2>
+<p><b>Repo/branch/worktree.</b> PdfCraft, <code>desktop-live</code>, <code>PdfCraft-desktop-live</code>.</p>
+<p><b>Files.</b> Move the wasm-free logic of <code>apps/pdfcraft-web/src/live.rs</code> (<code>LiveHost::during</code>, <code>WebLink</code>) into <code>crates/live/src/host.rs</code> (D599); the web app wraps it. Create <code>apps/pdfcraft/src/live/mod.rs</code>, <code>apps/pdfcraft/src/live/tests.rs</code>. Modify <code>crates/ui-egui/src/editing/save.rs</code> (~l.125&ndash;150: a desktop room path in <code>save_then</code> that never writes the file), <code>crates/live/src/seat.rs</code> (a session-setup hook, D598).</p>
+<p><b>Interfaces.</b> <code>PdfSeatAdapter::with_session_setup(f: Box&lt;dyn Fn(&amp;mut Session)&gt;)</code>, applied in <code>load_base</code>. Per pass: <code>submit_recalculation</code>, <code>submit_upkeep</code>, <code>take_media_puts</code>/<code>media_to_fetch</code> to the media threads, <code>media_stored</code>/<code>media_fetched</code> back, then <code>core.during(..)</code>; on Start <code>adapter_mut().set_document(id)</code> and <code>set_action_floor(wall-clock ms)</code>; <code>app.live</code>, <code>files_locked</code> and <code>host_doc</code> set to the room&rsquo;s document. Join gate: a <code>ReadOnlyLink</code> refusing edits until joined.</p>
+<ol class="band">
+<li>[ ] Tests: <code>window_is_read_only_until_joined</code>; <code>gives_up_joining_after_15_seconds_and_unlocks</code>; <code>not_live_answer_shows_not_live_text</code>; <code>engine_mismatch_shows_version_text_and_stops</code>; <code>remote_annotation_appears</code>; <code>form_calculation_is_submitted_once</code>; <code>pdf_save_while_live_writes_no_local_file</code>; <code>save_while_live_shows_saved_to_sharecraft</code>; <code>signed_pdf_opens_with_desktop_trust_store_in_room</code>; <code>background_tasks_see_the_live_session</code> (autosave, OCR and agents are off or point at the lent session, never a stale one); <code>unsent_entries_survive_restart_and_return</code>; <code>media_put_and_get_round_trip</code>. The moved web tests pass unchanged (report counts).</li>
+<li>[ ] Run (fails): <code>cargo test -j 4 -p pdfcraft --features thinecraft-bundle --bins live::</code>; <code>cargo test -j 4 -p pdfcraft-live</code>.</li>
+<li>[ ] Implement (move first, then host).</li>
+<li>[ ] Run those, <code>cargo test -j 4 -p pdfcraft-ui-egui save</code>, <code>cargo check -j 4 -p pdfcraft-web --target wasm32-unknown-unknown</code>, clippy, <code>cargo build -j 4 --release --locked -p pdfcraft --features thinecraft-bundle</code>. Pass.</li>
+<li>[ ] Commit: &ldquo;Join ShareCraft live rooms from desktop PdfCraft&rdquo;.</li>
+</ol>
+
+<h2>Task 16: Browser PdfCraft, DriveCraft launch and pins, documents (ShareCraft, DriveCraft)</h2>
+<p><b>Repo/branch/worktree.</b> ShareCraft <code>word-pdf-desktop-coediting</code> (<code>ShareCraft-desktop</code>); DriveCraft <code>word-pdf-live</code> (<code>DriveCraft-desktop</code>).</p>
+<ol class="band">
+<li>[ ] Record <code>PdfCraft-desktop-live</code> HEAD <code>&lt;P&gt;</code> (clean). ShareCraft <code>editors.toml</code> <code>[pdfcraft]</code> per P3; <code>cargo xtask editors build pdfcraft</code>; <code>cargo xtask editors verify</code>. Commit: &ldquo;Editors: PdfCraft &lt;P short&gt; names its engine (desktop live)&rdquo;.</li>
+<li>[ ] DriveCraft: test <code>launch_args_add_sharecraft_address_for_pdfcraft</code>; <code>solidcraft_gets_no_address</code>; run (fails); extend the filter to PdfCraft; PdfCraft pin &rarr; <code>&lt;P&gt;</code>; <code>cargo test -j 4 -p drivecraft</code>. Commit: &ldquo;Start PdfCraft with the file&rsquo;s ShareCraft address&rdquo;.</li>
+<li>[ ] Documents: DriveCraft <code>getting-started.html</code> (l.236&ndash;240: WordCraft and PdfCraft too); ShareCraft <code>docs/sync-api.html</code> already updated in Task 1; design doc: a status note under section 7; <code>editors.html</code> (desktop WordCraft and PdfCraft co-edit live from ThineCraft desktop 0.4.0). Commit in each repository.</li>
+</ol>
+
+<h2>Task 17: Installers for the owner&rsquo;s trial; hand over (controller)</h2>
+<p><b>Repo/branch/worktree.</b> DriveCraft <code>word-pdf-live</code>; ShareCraft <code>word-pdf-desktop-coediting</code>.</p>
+<ol class="band">
+<li>[ ] Final whole-branch review across the four branches (Review focus 1&ndash;5); fixes in their own commits; rerun touched targeted tests; if a fork commit changes, repeat Task 8/16 pin steps so <code>editors.toml</code> and <code>apps.toml</code> name the same <code>&lt;W&gt;</code> and <code>&lt;P&gt;</code>.</li>
+<li>[ ] ThineCraft desktop 0.4.0, locally (P4), following <code>release.yml</code>: for WordCraft and PdfCraft, a clean detached worktree at <code>&lt;W&gt;</code>/<code>&lt;P&gt;</code> under <code>J:\tmp</code>, with <code>CRAFT_FONTS_DIR</code>/<code>CRAFT_FONTS_REQUIRED=1</code> (craft-fonts at the <code>fonts_ref</code> in <code>apps.toml</code>), <code>CRAFT_I18N_DIR</code>/<code>CRAFT_I18N_REQUIRED=1</code> (craft-i18n at the fork&rsquo;s <code>craft-i18n.rev</code>), <code>&lt;APP&gt;_BUILD_SHA</code> = the pinned commit, <code>RUSTFLAGS=-C target-feature=+crt-static</code>, <code>cargo build -j 4 --release --locked -p &lt;package&gt; --features thinecraft-bundle</code>; gridcraft.exe and solidcraft.exe from the 0.3.1 build (extract <code>J:\drivecraft-package\0.3.1-1c2ad92\DriveCraft_0.3.1_x64-setup.exe</code> with 7-Zip into <code>J:\tmp</code>); exes and licence files into <code>app/bundle-apps/</code> as the workflow lays them out; <code>cargo test -j 4 -p drivecraft --locked</code>; <code>cargo build -j 4 --release -p drivecraft --locked</code>; in <code>app</code>: <code>npx --yes @tauri-apps/cli@2.12.4 build</code>; the workflow&rsquo;s 7-Zip listing check; copy the setup exe and its SHA-256 to <code>J:\drivecraft-package\0.4.0-&lt;DriveCraft short sha&gt;-local</code>. Remove <code>app/bundle-apps/</code> afterwards (not committed). If craft-fonts or craft-i18n is not on disk and cannot be cloned, stop and report.</li>
+<li>[ ] ShareCraft installer: in <code>ShareCraft-desktop</code>, <code>cargo xtask editors verify</code>, then <code>cargo xtask installer --out J:\sharecraft-installer</code>; record the file name and SHA-256.</li>
+<li>[ ] Hand over to the owner: the two installer paths and hashes; the four branches and their tips; that melli must run this ShareCraft build (with the rebuilt editors) before the trial, since desktop and browser must name the same engine (D600); the hands-on checks of design section 8; what is theirs: installing, the trial, melli&rsquo;s upgrade, merges and pushes, pointing <code>editors.toml</code> back at <code>sharecraft</code> after the forks merge (P3).</li>
+</ol>
+</main>
+</body>
+</html>
