@@ -15,10 +15,10 @@ live_format = "gridcraft/1"
 upstream = "https://github.com/storytold/wordcraft"
 base     = "d7e82dd03fac450eab02ca8bd37d2ca13203079a"
 fork     = "https://github.com/ThineCraft/WordCraft"
-branch   = "sharecraft"
-commit   = "43e5092fd46fd56835025ce57379bf2b3f16606c"
+branch   = "desktop-live"
+commit   = "173eab9298600e4beb9125a2516af0d0b88d02c3"
 app      = "apps/wordcraft-web"
-checkout = "../WordCraft"
+checkout = "../WordCraft-desktop-live"
 live_format = "wordcraft/1"
 
 [pdfcraft]

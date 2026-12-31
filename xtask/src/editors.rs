@@ -1440,7 +1440,12 @@ live_format = "gridcraft/1"
         let editors = parse_editors(&text).unwrap();
         let ids: Vec<&str> = editors.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["gridcraft", "pdfcraft", "solidcraft", "wordcraft"]);
-        assert!(editors.iter().all(|e| e.branch == "sharecraft"));
+        // During the desktop co-editing trial an editor may be built from `desktop-live`.
+        assert!(
+            editors
+                .iter()
+                .all(|e| matches!(e.branch.as_str(), "sharecraft" | "desktop-live"))
+        );
     }
 
     fn fixed_manifest() -> ManifestData {
