@@ -410,8 +410,8 @@ async fn site_of(state: &AppState, node: NodeId) -> Result<NodeId, ApiError> {
 /// with `for=editor`, as [`EDITOR_READ`] hands them out). `204` if the
 /// document has no revision yet; `404` if the caller has no role on it or the revision is not
 /// one of its own; `423 held {scan}` while the malware scanner holds that version's content.
-/// Desktop GridCraft reads it with its room pass, good for this document only (see
-/// [`RoomCaller`]).
+/// A desktop editor (GridCraft, WordCraft or PdfCraft) reads it with its room pass, good for
+/// this document only (see [`RoomCaller`]).
 pub(crate) async fn download(
     State(state): State<AppState>,
     caller: RoomCaller,

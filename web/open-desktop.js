@@ -142,12 +142,13 @@ export function setNotifier(fn) {
 
 /**
  * Whether Open in desktop warns that others are editing (D431): `live` is the room's state.
- * GridCraft documents are left out: desktop GridCraft (ThineCraft desktop 0.3.0 onward) joins
- * the same live room. The page cannot know the installed version, so an older one gets no
- * warning and its save is held until the others finish.
+ * GridCraft, WordCraft and PdfCraft documents are left out: the desktop editors join the same
+ * live room (GridCraft from ThineCraft desktop 0.3.0 onward, the other two from later versions).
+ * The page cannot know the installed version, so an older one gets no warning and its save is
+ * held until the others finish.
  */
 export function desktopLive(editor, live) {
-  return editor !== 'gridcraft' && live === true;
+  return !['gridcraft', 'wordcraft', 'pdfcraft'].includes(editor) && live === true;
 }
 
 /** Opens the file in DriveCraft; with nothing happening after `wait` ms, offers the install. One at a time. */

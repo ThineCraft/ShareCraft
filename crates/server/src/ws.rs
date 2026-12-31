@@ -268,7 +268,7 @@ pub(crate) fn staged_kind(saves: SavesTo) -> Option<crate::write_queue::QueueKin
 
 /// `GET /ws/docs/{doc_id}`: upgrades to a WebSocket connected to that document: its text room,
 /// or its file session when the document is a file. The caller is the signed-in person (`401`
-/// without a session), from a page of this server, or desktop GridCraft with a room pass of this
+/// without a session), from a page of this server, or a desktop editor with a room pass of this
 /// document (`403` for another's; `409 not_live` when it no longer opens in a live room), which
 /// sends no `Origin`. The caller needs a role on the document; a document that does not exist and one
 /// they have no role on are both `404`. A document whose current version the malware scanner
