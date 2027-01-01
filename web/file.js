@@ -778,7 +778,8 @@ async function openVersion() {
   const kind = previewKindOf(doc.name);
   if (!kind) return showNoPreview();
   if (kind === 'text') return showVersionText(gen);
-  const url = contentUrl(versionRevision);
+  // Read as the editor reads it: an attachment is what a download manager takes over.
+  const url = editorContentUrl(versionRevision);
   const failed = () => {
     if (!stale(gen)) showNoPreview(messageFor('unavailable'));
   };

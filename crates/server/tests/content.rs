@@ -23,8 +23,8 @@ use common::{
 use records::{NewLiveChange, NewLiveCheckpoint};
 use reqwest::StatusCode;
 use reqwest::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    ORIGIN, RANGE, X_CONTENT_TYPE_OPTIONS,
 };
 use revisions::{
     Checkpoint, CheckpointError, GitError, Outcome, RevisionId, RevisionInfo, RevisionStore,
@@ -373,6 +373,25 @@ async fn editor_read_is_not_an_attachment() {
         }
         assert_eq!(response.bytes().await.unwrap().to_vec(), bytes);
     }
+
+    // One byte range of it, as the library's details pane asks to learn the size: a partial
+    // answer that calls itself no attachment either.
+    let response = server
+        .http(Some(&ann))
+        .get(server.url(&format!("/api/docs/{}/content", doc.0)))
+        .query(&[("for", "editor")])
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let headers = response.headers();
+    assert!(headers.get(CONTENT_DISPOSITION).is_none(), "{headers:?}");
+    assert_eq!(
+        headers.get(CONTENT_RANGE).unwrap(),
+        format!("bytes 0-0/{}", bytes.len()).as_str()
+    );
+    assert_eq!(response.bytes().await.unwrap().to_vec(), bytes[..1]);
 
     // Any other reader named there is refused, not served as something else.
     let response = server
