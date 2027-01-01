@@ -1,3 +1,4 @@
+import { fileKind } from './files.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -318,6 +319,27 @@ test('the Actions menu of a row lists what the person may do, in a fixed order',
   assert.deepEqual(rowMenu({ kind: 'library', access: OWNER }), ['rename', 'access']);
 });
 
+test('the New menu offers a new PDF only when PdfCraft is among the editors', () => {
+  const labels = (editors) => newMenu({ editors }).map((entry) => entry.label);
+  assert.deepEqual(labels(['wordcraft', 'pdfcraft']), ['Folder', 'Document (.docx)', 'PDF (.pdf)', 'Upload files', 'Upload a folder']);
+  assert.equal(labels(['wordcraft']).includes('PDF (.pdf)'), false);
+});
+
+test('each New menu entry names the file list icon of what it makes', () => {
+  const entries = newMenu({ editors: ['text', 'gridcraft', 'wordcraft', 'pdfcraft', 'solidcraft'], templates: 1 });
+  assert.deepEqual(entries.map(({ key, icon }) => [key, icon]), [
+    ['folder', 'folder'],
+    ['doc:text', fileKind('', 'text')],
+    ['doc:gridcraft', fileKind('', 'gridcraft')],
+    ['doc:wordcraft', fileKind('', 'wordcraft')],
+    ['doc:pdfcraft', fileKind('', 'pdfcraft')],
+    ['doc:solidcraft', fileKind('', 'solidcraft')],
+    ['template', null],
+    ['files', null],
+    ['folder-upload', null],
+  ]);
+});
+
 test('the New menu offers folders, the allowed document kinds, templates and uploads', () => {
   const keys = (entries) => entries.map((entry) => entry.key);
   assert.deepEqual(keys(newMenu({ editors: ['text', 'gridcraft', 'wordcraft', 'solidcraft'] })), [
@@ -325,7 +347,7 @@ test('the New menu offers folders, the allowed document kinds, templates and upl
   ]);
   // A library that takes no folders and only images: uploads only.
   assert.deepEqual(keys(newMenu({ folders: false, editors: [] })), ['files', 'folder-upload']);
-  assert.deepEqual(keys(newMenu({ editors: ['text', 'pdfcraft'], templates: 2 })), [
+  assert.deepEqual(keys(newMenu({ editors: ['text', 'unknown'], templates: 2 })), [
     'folder', 'doc:text', 'template', 'files', 'folder-upload',
   ]);
   const labels = newMenu({ editors: ['gridcraft'], templates: 1 }).map((entry) => entry.label);

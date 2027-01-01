@@ -878,6 +878,11 @@ test('new_document_offers_only_editors_the_library_takes', () => {
   const all = ['text', 'gridcraft', 'wordcraft', 'solidcraft'];
   assert.deepEqual(newDocEditors(null), all);
   assert.deepEqual(newDocEditors(undefined), all);
+  // A new PDF needs PdfCraft installed (a blank PDF is of no use without it).
+  assert.deepEqual(newDocEditors(null, [], ['pdfcraft']), ['text', 'gridcraft', 'wordcraft', 'pdfcraft', 'solidcraft']);
+  assert.deepEqual(newDocEditors(null, [], ['gridcraft']), all);
+  assert.deepEqual(newDocEditors(['.pdf'], [], ['pdfcraft']), ['pdfcraft']);
+  assert.deepEqual(newDocEditors(null, ['.PDF'], ['pdfcraft']), all);
   // An image library takes the image types only: nothing to offer, so the form is hidden.
   assert.deepEqual(newDocEditors(['.png', '.jpg', '.jpeg', '.gif', '.webp']), []);
   assert.deepEqual(newDocEditors(['.XLSX', '.txt']), ['text', 'gridcraft']);

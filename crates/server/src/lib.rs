@@ -12,6 +12,7 @@
 pub mod acme;
 mod api;
 mod auth;
+mod blank_pdf;
 mod blobs;
 mod brand;
 mod checkpoint;

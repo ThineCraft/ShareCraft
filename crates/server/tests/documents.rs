@@ -168,6 +168,79 @@ async fn creator_owns_and_lists_the_new_document() {
     );
 }
 
+/// Checks the cross-reference table of a small classic PDF: `startxref` points at `xref`, and
+/// every entry in use points at its object.
+fn assert_pdf_is_whole(bytes: &[u8]) {
+    assert!(bytes.starts_with(b"%PDF-1."), "header");
+    assert!(bytes.ends_with(b"%%EOF\n"), "end");
+    // The offsets are of bytes, so the text must be ASCII but for the comment under the header.
+    let text: String = bytes.iter().map(|&b| char::from(b)).collect();
+    let at = |offset: &str| -> String {
+        let offset: usize = offset.trim().parse().unwrap();
+        text.chars().skip(offset).collect()
+    };
+    let (_, tail) = text.rsplit_once("startxref\n").expect("startxref");
+    let table = at(tail.lines().next().unwrap());
+    let mut lines = table.lines();
+    assert_eq!(lines.next(), Some("xref"));
+    let count: usize = lines
+        .next()
+        .unwrap()
+        .strip_prefix("0 ")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(lines.next(), Some("0000000000 65535 f "));
+    for number in 1..count {
+        let entry = lines.next().unwrap();
+        let offset = entry.strip_suffix(" 00000 n ").expect("entry");
+        assert!(
+            at(offset).starts_with(&format!("{number} 0 obj")),
+            "{number}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_new_pdf_is_a_valid_blank_a4_page() {
+    let server = spawn_server().await;
+    let ann = server.user("ann").await;
+
+    let (status, body) = post_doc(
+        &server,
+        &ann,
+        json!({ "name": "Blank.pdf", "editor": "pdfcraft" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["editor"], "pdfcraft");
+    assert_eq!(body["access"], common::role_access("owner"));
+    let id = body["id"].as_str().unwrap();
+
+    let response = server
+        .http(Some(&ann))
+        .get(server.url(&format!("/api/docs/{id}/content")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.bytes().await.unwrap();
+    assert_pdf_is_whole(&bytes);
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.contains("/Count 1"), "one page");
+    assert!(text.contains("/MediaBox [0 0 595 842]"), "A4");
+
+    // The name ends with the extension, as any file document's does.
+    let (status, body) = post_doc(
+        &server,
+        &ann,
+        json!({ "name": "Blank", "editor": "pdfcraft" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "wrong_extension");
+}
+
 #[tokio::test]
 async fn stranger_gets_404_for_document_and_its_access_list() {
     let server = spawn_server().await;
@@ -732,22 +805,6 @@ async fn unknown_editor_is_refused() {
     let (status, body) = post_doc(&server, &ann, json!({ "name": "A", "editor": "excel" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "unknown_editor");
-    let list = listed_in(&server, &ann, server.home_of(&ann).await).await;
-    assert!(list.as_array().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn an_empty_pdf_cannot_be_created() {
-    let server = spawn_server().await;
-    let ann = server.user("ann").await;
-    let (status, body) = post_doc(
-        &server,
-        &ann,
-        json!({ "name": "A.pdf", "editor": "pdfcraft" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body["message"].as_str().unwrap().contains("upload a PDF"));
     let list = listed_in(&server, &ann, server.home_of(&ann).await).await;
     assert!(list.as_array().unwrap().is_empty());
 }

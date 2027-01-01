@@ -1800,7 +1800,8 @@ async fn external_name_allowed(
 
 /// A new blank document named `name` (already checked to end with `editor`'s extension), opened
 /// in `editor`, in `parent` of a read-and-write library of `store`, for `user`: an empty file,
-/// which every editor opens as its empty document, sent through the path an upload into that
+/// which its editor opens as its empty document (a PDF is a blank page instead, as an empty file
+/// is not a PDF), sent through the path an upload into that
 /// library takes ([`upload_external`]): the same name checks, the same `409 name_taken
 /// {suggested}` for a taken name (nothing is chosen for a blank file), and the same staging, so
 /// it is scanned and written to the bucket, or queued for SharePoint, as an upload is, with the
@@ -1814,8 +1815,14 @@ pub(crate) async fn create_blank_external(
     name: String,
     editor: Editor,
 ) -> Result<Response, ApiError> {
+    let content = if editor == Editor::PdfCraft {
+        crate::blank_pdf::blank_pdf()
+    } else {
+        Vec::new()
+    };
+    let size = content.len() as u64;
     external_name_allowed(&state, parent, &store, &name).await?;
-    let named = settle_name(&state, &user, parent, &name, editor, None, Some(0)).await?;
+    let named = settle_name(&state, &user, parent, &name, editor, None, Some(size)).await?;
     if let Some(answer) = named.answer() {
         return Ok(answer);
     }
@@ -1829,7 +1836,7 @@ pub(crate) async fn create_blank_external(
     };
     let held = state
         .blobs()
-        .write_bytes(Vec::new())
+        .write_bytes(content)
         .await
         .map_err(|e| ApiError::unavailable(&e))?;
     to_completion(async move {
