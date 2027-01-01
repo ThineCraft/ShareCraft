@@ -25,10 +25,10 @@ live_format = "wordcraft/1"
 upstream = "https://github.com/storytold/pdfcraft"
 base     = "bab0eb014b0dbb480397b9c459fe5d934c607d10"
 fork     = "https://github.com/ThineCraft/PdfCraft"
-branch   = "sharecraft"
-commit   = "aad486fd4c47289bbc8cbc6fdf9933f0f8296b1e"
+branch   = "desktop-live"
+commit   = "28a641b0c1f6947ed94ef33b6a3d228496f2df8e"
 app      = "apps/pdfcraft-web"
-checkout = "../PdfCraft"
+checkout = "../PdfCraft-desktop-live"
 live_format = "pdfcraft/1"
 
 [solidcraft]
