@@ -1,5 +1,7 @@
 # One table per editor: the record of what ShareCraft is built against.
 # `commit` is the fork commit last built and checked; it is empty until it is recorded.
+# `build_sha_env` is set for an editor that names its engine in live rooms: the build sets that
+# variable to the commit, and `cargo xtask editors verify` looks for the commit in the WebAssembly.
 
 [gridcraft]
 upstream = "https://github.com/storytold/gridcraft"
@@ -10,6 +12,7 @@ commit   = "da8e26cb95cd5bad51703ac42d7a141cd83ba237"
 app      = "apps/gridcraft-web"
 checkout = "../GridCraft"
 live_format = "gridcraft/1"
+build_sha_env = "GRIDCRAFT_BUILD_SHA"
 
 [wordcraft]
 upstream = "https://github.com/storytold/wordcraft"
@@ -20,6 +23,7 @@ commit   = "28fde08fbce1d4da1b17edb3dd58476157d0fc00"
 app      = "apps/wordcraft-web"
 checkout = "../WordCraft-desktop-live"
 live_format = "wordcraft/1"
+build_sha_env = "WORDCRAFT_BUILD_SHA"
 
 [pdfcraft]
 upstream = "https://github.com/storytold/pdfcraft"
@@ -30,6 +34,7 @@ commit   = "28a641b0c1f6947ed94ef33b6a3d228496f2df8e"
 app      = "apps/pdfcraft-web"
 checkout = "../PdfCraft-desktop-live"
 live_format = "pdfcraft/1"
+build_sha_env = "PDFCRAFT_BUILD_SHA"
 
 [solidcraft]
 upstream = "https://github.com/tangency-labs/solidcraft"

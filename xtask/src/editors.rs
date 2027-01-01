@@ -75,9 +75,14 @@ struct EditorSpec {
     /// The fork's checkout, relative to the workspace root.
     checkout: String,
     live_format: Option<String>,
+    /// For an editor that names its engine when it joins a live room: the variable its build
+    /// reads the engine id from. The build sets it to the commit, and `verify` looks for the
+    /// commit in the WebAssembly.
+    build_sha_env: Option<String>,
 }
 
-/// The editors in the text of `editors.toml`, by id. Every table needs every key, as a string.
+/// The editors in the text of `editors.toml`, by id. Every table needs every key, as a string,
+/// but `live_format` and `build_sha_env`.
 fn parse_editors(text: &str) -> Result<Vec<EditorSpec>> {
     let table: toml::Table = text
         .parse()
@@ -105,6 +110,10 @@ fn parse_editors(text: &str) -> Result<Vec<EditorSpec>> {
             checkout: field("checkout")?,
             live_format: entry
                 .get("live_format")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
+            build_sha_env: entry
+                .get("build_sha_env")
                 .and_then(toml::Value::as_str)
                 .map(str::to_owned),
         });
@@ -649,6 +658,33 @@ fn require_specs(root: &Path, specs: Vec<EditorSpec>) -> Result<Vec<String>> {
     }
 }
 
+/// What is wrong with the engine id of a build in `dir`. An editor that names its engine must
+/// hold `commit` in its WebAssembly: a room admits only editors of one engine id, and a build
+/// that could not learn its commit calls itself "unknown" and only warns. ("unknown" itself is
+/// an ordinary word in any program, so it is the commit that is looked for.)
+fn engine_problem(spec: &EditorSpec, commit: &str, dir: &Path) -> Result<Option<String>> {
+    if spec.build_sha_env.is_none() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    files_under(dir, &mut files)?;
+    for path in files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
+    {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if find_bytes(&bytes, 0, commit.as_bytes()).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(format!(
+        "its WebAssembly does not name the engine {commit}, so desktop and browser would be \
+         refused each other's live rooms; run `cargo xtask editors build {}`",
+        spec.id
+    )))
+}
+
 /// How many editors were checked, and what is wrong with them. An editor that is not installed
 /// is a problem only when `require_installed`; otherwise it is not checked.
 fn spec_problems(
@@ -673,6 +709,13 @@ fn spec_problems(
         let html = std::fs::read_to_string(&index)
             .map_err(|e| format!("cannot read {}: {e}", index.display()))?;
         for problem in manifest_problems(&spec, &manifest, &html) {
+            problems.push(format!("{}: {problem}", spec.id));
+        }
+        // With no commit recorded there is nothing to look for, and that is reported above.
+        if !spec.commit.is_empty()
+            && let Some(problem) =
+                engine_problem(&spec, &spec.commit, &editors_dir(root).join(&spec.id))?
+        {
             problems.push(format!("{}: {problem}", spec.id));
         }
         for copy in stale_copies(&editors_dir(root).join(&spec.id))? {
@@ -906,11 +949,13 @@ fn build(root: &Path, id: &str) -> Result<()> {
         "xtask: building {id} with trunk; a build takes tens of minutes (Cargo output in {})",
         target.display()
     );
-    run(Command::new("trunk")
-        .current_dir(worktree.path.join(&spec.app))
-        .env("CARGO_TARGET_DIR", &target)
-        .args(["build", "--release", "--public-url", "./", "--dist"])
-        .arg(&dist.0))?;
+    run(&mut trunk_command(
+        &spec,
+        &head,
+        &worktree.path.join(&spec.app),
+        &target,
+        &dist.0,
+    ))?;
 
     let manifest = finish_build(&spec, &head, &worktree.path, &dist.0)?;
     install(root, id, &dist.0)?;
@@ -931,6 +976,22 @@ fn build(root: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The `trunk` build of the editor at commit `head`, from its app folder into `dist`.
+fn trunk_command(spec: &EditorSpec, head: &str, app: &Path, target: &Path, dist: &Path) -> Command {
+    let mut command = Command::new("trunk");
+    command
+        .current_dir(app)
+        .env("CARGO_TARGET_DIR", target)
+        .args(["build", "--release", "--public-url", "./", "--dist"])
+        .arg(dist);
+    // Said outright: git may refuse the temporary worktree (a drive that records no ownership),
+    // and the build would then only warn and name its engine "unknown".
+    if let Some(name) = &spec.build_sha_env {
+        command.env(name, head);
+    }
+    command
+}
+
 /// Checks the finished build in `dist`, then adds `editor.json` and the fork's licence files.
 fn finish_build(
     spec: &EditorSpec,
@@ -949,6 +1010,9 @@ fn finish_build(
         ));
     }
     let hashes = inline_hashes(&html)?;
+    if let Some(problem) = engine_problem(spec, head, dist)? {
+        return Err(format!("{}: {problem}", spec.id));
+    }
 
     let read = |path: PathBuf| std::fs::read_to_string(path).ok();
     let app_manifest = read(worktree.join(&spec.app).join("Cargo.toml"))
@@ -1405,6 +1469,7 @@ commit   = ""
 app      = "apps/gridcraft-web"
 checkout = "../GridCraft"
 live_format = "gridcraft/1"
+build_sha_env = "GRIDCRAFT_BUILD_SHA"
 "#;
 
     #[test]
@@ -1422,6 +1487,7 @@ live_format = "gridcraft/1"
                 app: "apps/gridcraft-web".to_owned(),
                 checkout: "../GridCraft".to_owned(),
                 live_format: Some("gridcraft/1".to_owned()),
+                build_sha_env: Some("GRIDCRAFT_BUILD_SHA".to_owned()),
             }]
         );
         let missing = parse_editors("[a]\nupstream = \"x\"\n");
@@ -1789,7 +1855,92 @@ live_format = "gridcraft/1"
             "<style>body{margin:0}</style>\n<script>\nimport init from './app.js';\ninit();\n</script>",
         )
         .unwrap();
+        // The engine id, as the editor's build bakes it into its WebAssembly.
+        std::fs::write(dir.join("app_bg.wasm"), format!("\0asm{}\0", spec.commit)).unwrap();
         (root, dir, spec)
+    }
+
+    #[test]
+    fn the_build_names_the_commit_to_each_live_editors_own_variable() {
+        let text = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join(EDITORS_TOML),
+        )
+        .unwrap();
+        let head = "3333333333333333333333333333333333333333";
+        let named: Vec<(String, Vec<(String, String)>)> = parse_editors(&text)
+            .unwrap()
+            .iter()
+            .map(|spec| {
+                let command =
+                    trunk_command(spec, head, Path::new("w"), Path::new("t"), Path::new("d"));
+                let envs = command
+                    .get_envs()
+                    .filter_map(|(key, value)| {
+                        let key = key.to_str()?.to_owned();
+                        let value = value?.to_str()?.to_owned();
+                        key.ends_with("_BUILD_SHA").then_some((key, value))
+                    })
+                    .collect();
+                (spec.id.clone(), envs)
+            })
+            .collect();
+        let one = |name: &str| vec![(name.to_owned(), head.to_owned())];
+        assert_eq!(
+            named,
+            [
+                ("gridcraft".to_owned(), one("GRIDCRAFT_BUILD_SHA")),
+                ("pdfcraft".to_owned(), one("PDFCRAFT_BUILD_SHA")),
+                ("solidcraft".to_owned(), Vec::new()),
+                ("wordcraft".to_owned(), one("WORDCRAFT_BUILD_SHA")),
+            ]
+        );
+    }
+
+    #[test]
+    fn verify_and_packaging_refuse_a_wasm_without_the_commit() {
+        let (root, dir, spec) = installed_gridcraft("engine-verify");
+        verify_specs(&root, vec![spec.clone()]).unwrap();
+        std::fs::write(dir.join("app_bg.wasm"), "\0asm unknown\0").unwrap();
+        for error in [
+            verify_specs(&root, vec![spec.clone()]).unwrap_err(),
+            require_specs(&root, vec![spec.clone()]).unwrap_err(),
+        ] {
+            assert!(error.contains("does not name the engine"), "{error}");
+            assert!(error.contains("editors build gridcraft"), "{error}");
+        }
+        // No WebAssembly at all is no better.
+        std::fs::remove_file(dir.join("app_bg.wasm")).unwrap();
+        assert!(verify_specs(&root, vec![spec.clone()]).is_err());
+        // An editor that names no engine is not asked for one.
+        let mut other = spec;
+        other.build_sha_env = None;
+        verify_specs(&root, vec![other]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_build_refuses_a_wasm_without_the_commit() {
+        let worktree = scratch("engine-build-worktree");
+        let dist = scratch("engine-build-dist");
+        let spec = parse_editors(EDITORS).unwrap().remove(0);
+        std::fs::create_dir_all(worktree.join(&spec.app)).unwrap();
+        std::fs::write(
+            worktree.join(&spec.app).join("Cargo.toml"),
+            "[package]\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        write_files(&worktree, &["LICENSE", "NOTICE"]);
+        std::fs::write(dist.join("index.html"), "<p></p>").unwrap();
+        std::fs::write(dist.join("app_bg.wasm"), "\0asm unknown\0").unwrap();
+        let head = "3333333333333333333333333333333333333333";
+        let error = finish_build(&spec, head, &worktree, &dist).unwrap_err();
+        assert!(error.contains("does not name the engine"), "{error}");
+        std::fs::write(dist.join("app_bg.wasm"), format!("\0asm{head}\0")).unwrap();
+        finish_build(&spec, head, &worktree, &dist).unwrap();
+        std::fs::remove_dir_all(&worktree).unwrap();
+        std::fs::remove_dir_all(&dist).unwrap();
     }
 
     #[test]
