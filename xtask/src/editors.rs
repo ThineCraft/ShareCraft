@@ -117,6 +117,16 @@ fn parse_editors(text: &str) -> Result<Vec<EditorSpec>> {
                 .and_then(toml::Value::as_str)
                 .map(str::to_owned),
         });
+        // A live editor names its engine in the room; without the variable its build could
+        // name it "unknown", and `verify` would have no commit to look for.
+        if let Some(spec) = editors.last()
+            && spec.live_format.is_some()
+            && spec.build_sha_env.is_none()
+        {
+            return Err(format!(
+                "{EDITORS_TOML}: [{id}] has a `live_format`, so it needs a string `build_sha_env`"
+            ));
+        }
     }
     Ok(editors)
 }
@@ -1493,6 +1503,19 @@ build_sha_env = "GRIDCRAFT_BUILD_SHA"
         let missing = parse_editors("[a]\nupstream = \"x\"\n");
         assert!(missing.unwrap_err().contains("[a] needs a string `base`"));
         assert!(parse_editors("not toml [").is_err());
+    }
+
+    #[test]
+    fn a_live_editor_must_name_the_variable_for_its_engine_id() {
+        let without = EDITORS.replace("build_sha_env = \"GRIDCRAFT_BUILD_SHA\"\n", "");
+        let error = parse_editors(&without).unwrap_err();
+        assert!(
+            error.contains("[gridcraft]") && error.contains("build_sha_env"),
+            "{error}"
+        );
+        // An editor that is never live names no engine.
+        let plain = without.replace("live_format = \"gridcraft/1\"\n", "");
+        assert!(parse_editors(&plain).is_ok());
     }
 
     #[test]
