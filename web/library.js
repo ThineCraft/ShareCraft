@@ -1464,7 +1464,7 @@ async function deleteItems(list) {
   if (list.length === 0) return;
   // They fly into the recycle bin (the More menu holds it) while the server moves them there.
   const rows = list.map((item) => document.querySelector(`#file-rows tr[data-id="${CSS.escape(item.id)}"], #items [data-id="${CSS.escape(item.id)}"]`));
-  flyTo(rows, bin-link.offsetParent ? bin-link : more-button);
+  flyTo(rows, $('bin-link').offsetParent ? $('bin-link') : $('more-button'));
   if (list.length === 1 && actionsFor === list[0].id) {
     const at = items.findIndex((item) => item.id === list[0].id);
     actionsFor = (items[at + 1] ?? items[at - 1])?.id ?? null;
