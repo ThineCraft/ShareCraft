@@ -85,7 +85,16 @@ export function accessSummary(access, { first = 4 } = {}) {
 }
 
 /**
- * The size of a file from the answer to a one-byte download (`Range: bytes=0-0`): the total of
+ * Where the pane asks a file's size: the editor's read (`for=editor`), whose answer calls itself no
+ * attachment. A download manager takes over an answer that does (`.pdf` is on its list), so merely
+ * selecting a file would offer to download it.
+ */
+export function sizeUrl(id) {
+  return `/api/docs/${seg(id)}/content?for=editor`;
+}
+
+/**
+ * The size of a file from the answer to a one-byte read (`Range: bytes=0-0`): the total of
  * `Content-Range` (`bytes 0-0/2048`, or `bytes *\/0` for an empty file) on a 206 or 416, the
  * `Content-Length` of a whole answer (200), otherwise null.
  */
@@ -486,7 +495,7 @@ export function createDetails({ pane, sheet, status, rows, page, entry, act, me,
 
   async function sizeOf(item, signal) {
     try {
-      const response = await fetch(`/api/docs/${seg(item.id)}/content`, { credentials: 'same-origin', headers: { Range: 'bytes=0-0' }, signal });
+      const response = await fetch(sizeUrl(item.id), { credentials: 'same-origin', headers: { Range: 'bytes=0-0' }, signal });
       const size = sizeFromAnswer(response.status, response.headers.get('Content-Range'), response.headers.get('Content-Length'));
       response.body?.cancel().catch(() => {});
       return size;

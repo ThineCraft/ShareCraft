@@ -47,7 +47,7 @@ import { fileWaitingText as queuedWaitingText, queueTexts } from './write-queue.
 import { activityPanel } from './activity.js';
 import { historyPanel, historyRows, restoresHere, restoreVersion, versionBar, versionId } from './history.js';
 import { downloadNote, liveLook, liveStatus, setupEditorFrame } from './editor-frame.js';
-import { connectLive, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved, warnOnLeave } from './live-host.js';
+import { connectLive, leaveLoses, liveNotice, onlyEditor, pickBanner, shownBanner, trackUnsaved } from './live-host.js';
 import { createViewer } from './file-viewer.js';
 import { viewerList } from './viewer.js';
 import {
@@ -213,8 +213,9 @@ chrome = setupEditorFrame(frameBox, {
 addEventListener('beforeunload', (event) => {
   // A version from History keeps nothing, so leaving it loses nothing.
   if (removed || versionRevision) return;
-  // Unsaved changes in the editor, a copy the server has not stored, or live changes waiting.
-  if (editorDirty || queue.kept || mine || (liveMode && warnOnLeave(liveState))) {
+  // A copy the server has not stored, the person's own copy, and then: live changes still
+  // waiting in a live room, or the editor's unsaved changes in a file session.
+  if (leaveLoses({ live: liveMode, editorDirty, kept: queue.kept, mine, liveState })) {
     event.preventDefault();
     event.returnValue = '';
   }
@@ -777,7 +778,8 @@ async function openVersion() {
   const kind = previewKindOf(doc.name);
   if (!kind) return showNoPreview();
   if (kind === 'text') return showVersionText(gen);
-  const url = contentUrl(versionRevision);
+  // Read as the editor reads it: an attachment is what a download manager takes over.
+  const url = editorContentUrl(versionRevision);
   const failed = () => {
     if (!stale(gen)) showNoPreview(messageFor('unavailable'));
   };

@@ -246,7 +246,7 @@ pre code{background:none;padding:0}
 <p>It matters only for a GitHub library. There the writes of one run become one commit instead of one commit per file. The server makes the commit when the run ends, or 2 minutes after the run&rsquo;s last write, or 30 minutes after its first write, whichever is first. The commit message is <code>DriveCraft: 1 change from &lt;PC name&gt;</code>, or <code>DriveCraft: &lt;n&gt; changes from &lt;PC name&gt;</code>. Writes that carry no run id, a browser edit made meanwhile, or a write of another PC are not held for the run. Runs are kept in memory: a server restart only loses the grouping, never a write, and the writes then go by the queue&rsquo;s usual window.</p>
 
 <h2>10. Live editing from a desktop app (D434 to D436)</h2>
-<p>A desktop editor joins the live room of a file with a <strong>room pass</strong>. The app never gets the device key: DriveCraft, which holds it, asks for the pass and hands the answer over. This section covers asking for a pass.</p>
+<p>A desktop editor (GridCraft, WordCraft or PdfCraft) joins the live room of a file with a <strong>room pass</strong>. The app never gets the device key: DriveCraft, which holds it, asks for the pass and hands the answer over. This section covers asking for a pass.</p>
 <p><code>POST /api/sync/v1/libraries/{library}/items/{id}/room-pass</code>, with the device key and no body.</p>
 <div class="scroll"><table>
 <caption>The answer, <code>200</code></caption>

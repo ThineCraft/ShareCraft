@@ -9,6 +9,11 @@
 //! [`RETRY_FIRST`], doubling up to [`RETRY_MAX`]. Every attempt and its outcome is logged, and the
 //! last one is kept in [`HttpsStatus`] for the Admin centre.
 //!
+//! An account that was made but cannot be saved is kept in memory and saved by a later attempt,
+//! rather than another being made. An account the authority refuses as gone (deactivated,
+//! revoked or unknown) is replaced, at most once an attempt, and a replacement not again until
+//! an order on it has been accepted; the old file is kept as `account.json.old`.
+//!
 //! While there is no certificate the listener answers only the challenge: every other handshake
 //! is refused (see [`tls::Resolver`]). Nothing is ever served over plain HTTP.
 
@@ -53,6 +58,8 @@ const POLL: RetryPolicy = RetryPolicy::new()
 
 /// The account file: the authority's directory and the account's credentials (its key).
 const ACCOUNT_FILE: &str = "account.json";
+/// The account file of the account that was replaced, at the same authority.
+const OLD_ACCOUNT_FILE: &str = "account.json.old";
 /// The certificate chain, server certificate first, as PEM.
 const CERT_FILE: &str = "cert.pem";
 /// The certificate's private key, as PEM.
@@ -220,8 +227,10 @@ pub fn spawn_acme_with_log(
         host: host.clone(),
         dir,
         challenge: resolver.challenge.clone(),
-        extra_roots,
+        connect: Arc::new(move || https_client(extra_roots.as_deref())),
         account: None,
+        unsaved: None,
+        replaced_unproven: false,
         log: Arc::clone(&log),
     };
     let clock: Clock = Arc::new(OffsetDateTime::now_utc);
@@ -525,15 +534,30 @@ fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&temporary, dir.join(name))
 }
 
-/// Saves `account` (the JSON of a [`StoredAccount`]) as `account.json` in `dir`, after removing
-/// the cached certificate and key: they came from the old account's authority, and a cache is
-/// only trusted for the authority `account.json` names. Nothing is saved if they cannot be
-/// removed.
+/// Saves `account` (the JSON of a [`StoredAccount`]) as `account.json` in `dir`.
+///
+/// When it replaces an account of the same authority, the old file is kept as
+/// `account.json.old` and the cached certificate stays. Otherwise the cached certificate and key
+/// are removed first: they came from another authority, and a cache is only trusted for the
+/// authority `account.json` names. Nothing is saved if either step fails.
 fn save_new_account(dir: &Path, account: &[u8]) -> std::io::Result<()> {
-    for name in [CERT_FILE, KEY_FILE] {
-        match std::fs::remove_file(dir.join(name)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+    let authority = |json: &[u8]| {
+        serde_json::from_slice::<StoredDirectory>(json)
+            .ok()
+            .map(|stored| stored.directory)
+    };
+    let replaced = std::fs::read(dir.join(ACCOUNT_FILE))
+        .ok()
+        .filter(|old| authority(old).is_some_and(|old| Some(old) == authority(account)));
+    if let Some(old) = replaced {
+        // A copy, so `account.json` is there whole at every moment.
+        write_private(dir, OLD_ACCOUNT_FILE, &old)?;
+    } else {
+        for name in [CERT_FILE, KEY_FILE] {
+            match std::fs::remove_file(dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
     }
     write_private(dir, ACCOUNT_FILE, account)
@@ -568,15 +592,55 @@ fn reason(error: &(dyn StdError + 'static)) -> String {
     line
 }
 
+/// Whether the authority's refusal of an order means the account is no longer usable.
+fn account_gone(error: &instant_acme::Error) -> bool {
+    matches!(error, instant_acme::Error::Api(problem) if matches!(
+        problem.r#type.as_deref(),
+        Some(
+            "urn:ietf:params:acme:error:accountDoesNotExist"
+                | "urn:ietf:params:acme:error:unauthorized"
+        )
+    ))
+}
+
 /// The ACME client of one server: its settings, and its account once known.
 struct Client {
     settings: AcmeSettings,
     host: String,
     dir: PathBuf,
     challenge: tls::ChallengeSlot,
-    extra_roots: Option<PathBuf>,
+    connect: Connect,
     account: Option<Account>,
+    /// An account made but not yet saved.
+    unsaved: Option<(Account, StoredAccount)>,
+    /// A refused account was replaced and no order has been accepted since: the replacement is
+    /// not replaced in turn, or an authority refusing every order would get a new account each
+    /// attempt.
+    replaced_unproven: bool,
     log: Log,
+}
+
+/// Makes the HTTP client for the authority; tests give one that stands in for the directory.
+type Connect = Arc<dyn Fn() -> Result<Box<dyn HttpClient>, String> + Send + Sync>;
+
+/// The HTTP client for the authority: the system's TLS, HTTPS only, every request
+/// time-limited, and the authorities in `extra_roots` trusted as well.
+fn https_client(extra_roots: Option<&Path>) -> Result<Box<dyn HttpClient>, String> {
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(REQUEST_TIMEOUT);
+    if let Some(path) = extra_roots {
+        let pem = std::fs::read(path)
+            .map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
+        let roots = reqwest::Certificate::from_pem_bundle(&pem)
+            .map_err(|_| format!("{} is not a PEM certificate file", path.display()))?;
+        builder = builder.tls_certs_merge(roots);
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("cannot set up HTTPS to the authority: {}", reason(&e)))?;
+    Ok(Box::new(Http(client)))
 }
 
 impl Attempt for Client {
@@ -588,30 +652,14 @@ impl Attempt for Client {
 }
 
 impl Client {
-    /// The HTTP client for the authority: the system's TLS, HTTPS only, every request
-    /// time-limited, and the authorities in `extra_roots` trusted as well.
-    fn http(&self) -> Result<Box<dyn HttpClient>, String> {
-        let mut builder = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(REQUEST_TIMEOUT)
-            .connect_timeout(REQUEST_TIMEOUT);
-        if let Some(path) = &self.extra_roots {
-            let pem = std::fs::read(path)
-                .map_err(|e| format!("cannot read {}: {}", path.display(), e.kind()))?;
-            let roots = reqwest::Certificate::from_pem_bundle(&pem)
-                .map_err(|_| format!("{} is not a PEM certificate file", path.display()))?;
-            builder = builder.tls_certs_merge(roots);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| format!("cannot set up HTTPS to the authority: {}", reason(&e)))?;
-        Ok(Box::new(Http(client)))
-    }
-
-    /// The account: the one in use, the one saved for this directory, or a new one (saved).
-    async fn account(&mut self) -> Result<Account, String> {
+    /// The account: the one in use, the one made earlier and not yet saved, the one saved for
+    /// this directory, or a new one. The flag says it was made by this call.
+    async fn account(&mut self) -> Result<(Account, bool), String> {
         if let Some(account) = &self.account {
-            return Ok(account.clone());
+            return Ok((account.clone(), false));
+        }
+        if let Some((account, stored)) = self.unsaved.take() {
+            return Ok((self.keep_account(account, stored)?, false));
         }
         let directory = &self.settings.directory;
         let path = self.dir.join(ACCOUNT_FILE);
@@ -619,36 +667,49 @@ impl Client {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<StoredAccount>(&bytes).ok())
             .filter(|stored| stored.directory == *directory);
-        let account = match saved {
-            Some(stored) => Account::builder_with_http(self.http()?)
-                .from_credentials(stored.credentials)
-                .await
-                .map_err(|e| format!("cannot use the saved ACME account: {}", reason(&e)))?,
-            None => {
-                let contact = self.settings.email.as_ref().map(|e| format!("mailto:{e}"));
-                let contacts: Vec<&str> = contact.iter().map(String::as_str).collect();
-                let (account, credentials) = Account::builder_with_http(self.http()?)
-                    .create(
-                        &NewAccount {
-                            contact: &contacts,
-                            terms_of_service_agreed: true,
-                            only_return_existing: false,
-                        },
-                        directory.clone(),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| format!("cannot make an ACME account: {}", reason(&e)))?;
-                let stored = StoredAccount {
-                    directory: directory.clone(),
-                    credentials,
-                };
-                // Nothing is ordered on an account that is not saved: the new authority's
-                // certificate could otherwise be cached under the old authority's account.
-                store_account(&self.dir, &stored)?;
-                account
-            }
+        let Some(stored) = saved else {
+            return Ok((self.make_account().await?, true));
         };
+        let account = Account::builder_with_http((self.connect)()?)
+            .from_credentials(stored.credentials)
+            .await
+            .map_err(|e| format!("cannot use the saved ACME account: {}", reason(&e)))?;
+        self.account = Some(account.clone());
+        Ok((account, false))
+    }
+
+    /// Makes a new account, saves it and puts it in use.
+    async fn make_account(&mut self) -> Result<Account, String> {
+        let directory = self.settings.directory.clone();
+        let contact = self.settings.email.as_ref().map(|e| format!("mailto:{e}"));
+        let contacts: Vec<&str> = contact.iter().map(String::as_str).collect();
+        let (account, credentials) = Account::builder_with_http((self.connect)()?)
+            .create(
+                &NewAccount {
+                    contact: &contacts,
+                    terms_of_service_agreed: true,
+                    only_return_existing: false,
+                },
+                directory.clone(),
+                None,
+            )
+            .await
+            .map_err(|e| format!("cannot make an ACME account: {}", reason(&e)))?;
+        let stored = StoredAccount {
+            directory,
+            credentials,
+        };
+        self.keep_account(account, stored)
+    }
+
+    /// Saves a new account and puts it in use; one that cannot be saved is kept for the next
+    /// attempt. Nothing is ordered on an account that is not saved: the new authority's
+    /// certificate could otherwise be cached under the old authority's account.
+    fn keep_account(&mut self, account: Account, stored: StoredAccount) -> Result<Account, String> {
+        if let Err(e) = store_account(&self.dir, &stored) {
+            self.unsaved = Some((account, stored));
+            return Err(e);
+        }
         self.account = Some(account.clone());
         Ok(account)
     }
@@ -656,15 +717,29 @@ impl Client {
     /// Orders a certificate for the host, answers its TLS-ALPN-01 challenge, and finalises it
     /// with a fresh ECDSA P-256 key; saves the certificate and key.
     async fn obtain(&mut self) -> Result<Arc<CertifiedKey>, String> {
-        let account = self.account().await?;
-        let identifier = match self.host.parse::<IpAddr>() {
+        let (account, made_now) = self.account().await?;
+        let identifiers = [match self.host.parse::<IpAddr>() {
             Ok(ip) => Identifier::Ip(ip),
             Err(_) => Identifier::Dns(self.host.clone()),
+        }];
+        let request = NewOrder::new(&identifiers);
+        let placed = match account.new_order(&request).await {
+            // Once: the replacement's order is not looked at again. An account made just now
+            // is not replaced, or each attempt would make two; nor is a replacement before an
+            // order on it has been accepted.
+            Err(e) if !made_now && !self.replaced_unproven && account_gone(&e) => {
+                (self.log)(
+                    LogLevel::Problem,
+                    "HTTPS: the Let's Encrypt account was refused; making a new one",
+                );
+                self.account = None;
+                self.replaced_unproven = true;
+                self.make_account().await?.new_order(&request).await
+            }
+            placed => placed,
         };
-        let mut order = account
-            .new_order(&NewOrder::new(&[identifier]))
-            .await
-            .map_err(|e| format!("cannot place the order: {}", reason(&e)))?;
+        let mut order = placed.map_err(|e| format!("cannot place the order: {}", reason(&e)))?;
+        self.replaced_unproven = false;
         let mut authorizations = order.authorizations();
         while let Some(authorization) = authorizations.next().await {
             let mut authorization = authorization
@@ -1256,6 +1331,240 @@ mod tests {
         let err = store_account(&dir, &stored).unwrap_err();
         assert!(err.contains(&dir.display().to_string()), "{err}");
         assert!(!dir.join(ACCOUNT_FILE).exists());
+    }
+
+    /// What a stand-in ACME directory has seen and how it answers.
+    #[derive(Default)]
+    struct Authority {
+        /// The new-account calls.
+        accounts_made: usize,
+        /// The account of each new-order call.
+        ordered_by: Vec<String>,
+        /// Accounts refused as gone ...
+        gone: Vec<String>,
+        /// ... or every account.
+        refuses_all: bool,
+    }
+
+    const CA: &str = "https://ca.test";
+
+    /// An ACME directory in memory. It accepts orders but fails at their authorization, so
+    /// "cannot read the authorization" means the order was placed.
+    struct StandIn(Arc<Mutex<Authority>>);
+
+    impl HttpClient for StandIn {
+        fn request(
+            &self,
+            request: axum::http::Request<BodyWrapper<Bytes>>,
+        ) -> Pin<Box<dyn Future<Output = Result<BytesResponse, instant_acme::Error>> + Send>>
+        {
+            use axum::body::{Body, to_bytes};
+            use base64::Engine as _;
+            let authority = Arc::clone(&self.0);
+            Box::pin(async move {
+                let (parts, body) = request.into_parts();
+                let body = to_bytes(Body::new(body), usize::MAX).await.unwrap();
+                // The account that signed the request.
+                let signer = || {
+                    let jws: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let protected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(jws["protected"].as_str().unwrap())
+                        .unwrap();
+                    let protected: serde_json::Value = serde_json::from_slice(&protected).unwrap();
+                    protected["kid"].as_str().unwrap().to_owned()
+                };
+                let mut authority = authority.lock().unwrap();
+                let (status, location, answer) = match parts.uri.path() {
+                    "/dir" => (
+                        200,
+                        None,
+                        serde_json::json!({
+                            "newNonce": format!("{CA}/nonce"),
+                            "newAccount": format!("{CA}/new-account"),
+                            "newOrder": format!("{CA}/new-order"),
+                        }),
+                    ),
+                    "/nonce" => (200, None, serde_json::json!({})),
+                    "/new-account" => {
+                        authority.accounts_made += 1;
+                        let url = format!("{CA}/acct/{}", authority.accounts_made);
+                        (201, Some(url), serde_json::json!({ "status": "valid" }))
+                    }
+                    "/new-order" => {
+                        let account = signer();
+                        authority.ordered_by.push(account.clone());
+                        if authority.refuses_all || authority.gone.contains(&account) {
+                            let problem = "urn:ietf:params:acme:error:unauthorized";
+                            (401, None, serde_json::json!({ "type": problem }))
+                        } else {
+                            let order = serde_json::json!({
+                                "status": "pending",
+                                "authorizations": [format!("{CA}/authz")],
+                                "finalize": format!("{CA}/finalize"),
+                            });
+                            (201, Some(format!("{CA}/order")), order)
+                        }
+                    }
+                    _ => {
+                        let problem = "urn:ietf:params:acme:error:serverInternal";
+                        (500, None, serde_json::json!({ "type": problem }))
+                    }
+                };
+                let mut response = axum::http::Response::builder()
+                    .status(status)
+                    .header("replay-nonce", "nonce");
+                if let Some(location) = location {
+                    response = response.header("location", location);
+                }
+                let response = response.body(Body::from(answer.to_string())).unwrap();
+                Ok(BytesResponse::from(response))
+            })
+        }
+    }
+
+    /// A client of the stand-in `authority`, keeping its files in `dir`.
+    fn client(dir: &Path, authority: &Arc<Mutex<Authority>>) -> (Client, Lines) {
+        let authority = Arc::clone(authority);
+        let (log, lines) = collecting_log();
+        let client = Client {
+            settings: AcmeSettings {
+                email: None,
+                directory: format!("{CA}/dir"),
+            },
+            host: "share.example.com".to_owned(),
+            dir: dir.to_owned(),
+            challenge: Resolver::new().challenge.clone(),
+            connect: Arc::new(move || Ok(Box::new(StandIn(Arc::clone(&authority))))),
+            account: None,
+            unsaved: None,
+            replaced_unproven: false,
+            log,
+        };
+        (client, lines)
+    }
+
+    /// One attempt that must get as far as the order's authorization.
+    async fn attempt_reaches_the_order(client: &mut Client) {
+        let error = client.attempt().await.unwrap_err();
+        assert!(
+            error.starts_with("cannot read the authorization: "),
+            "{error}"
+        );
+    }
+
+    /// The account `dir/name` holds.
+    fn account_id(dir: &Path, name: &str) -> String {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        stored["credentials"]["id"].as_str().unwrap().to_owned()
+    }
+
+    const REFUSED: &str = "HTTPS: the Let's Encrypt account was refused; making a new one";
+
+    // An account that was made but could not be saved is kept: the next attempt saves and uses
+    // it, and makes no other. Nothing is ordered until it is saved.
+    #[tokio::test]
+    async fn unsaved_account_reused() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        // A folder called cert.pem cannot be removed as a file, so the account is not saved.
+        std::fs::create_dir_all(dir.join(CERT_FILE)).unwrap();
+        let authority = Arc::new(Mutex::new(Authority::default()));
+        let (mut client, _lines) = client(&dir, &authority);
+        for _ in 0..2 {
+            let error = client.attempt().await.unwrap_err();
+            assert!(error.starts_with("cannot save the ACME account"), "{error}");
+        }
+        assert_eq!(authority.lock().unwrap().accounts_made, 1);
+        assert!(authority.lock().unwrap().ordered_by.is_empty());
+
+        std::fs::remove_dir(dir.join(CERT_FILE)).unwrap();
+        attempt_reaches_the_order(&mut client).await;
+        assert_eq!(authority.lock().unwrap().accounts_made, 1);
+        assert_eq!(account_id(&dir, ACCOUNT_FILE), format!("{CA}/acct/1"));
+    }
+
+    #[test]
+    fn account_gone_recognised() {
+        let refused = |kind: &str| {
+            let problem =
+                serde_json::json!({ "type": format!("urn:ietf:params:acme:error:{kind}") });
+            account_gone(&instant_acme::Error::Api(
+                serde_json::from_value(problem).unwrap(),
+            ))
+        };
+        assert!(refused("accountDoesNotExist"));
+        assert!(refused("unauthorized"));
+        assert!(!refused("rateLimited"));
+        assert!(!account_gone(&instant_acme::Error::Str(
+            "connection refused"
+        )));
+    }
+
+    // A stored account the authority refuses as gone is moved to account.json.old and a new one
+    // made, once, and the order goes on. The same authority's cached certificate stays. The
+    // same holds for an account already in use.
+    #[tokio::test]
+    async fn gone_account_replaced() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        let authority = Arc::new(Mutex::new(Authority::default()));
+        let (mut first, _lines) = client(&dir, &authority);
+        attempt_reaches_the_order(&mut first).await;
+        write_private(&dir, CERT_FILE, b"cert").unwrap();
+        write_private(&dir, KEY_FILE, b"key").unwrap();
+        let account = |n: usize| format!("{CA}/acct/{n}");
+        authority.lock().unwrap().gone.push(account(1));
+
+        // As after a restart: the account is read from the file.
+        let (mut client, lines) = client(&dir, &authority);
+        attempt_reaches_the_order(&mut client).await;
+        assert_eq!(authority.lock().unwrap().accounts_made, 2);
+        assert_eq!(
+            authority.lock().unwrap().ordered_by,
+            [account(1), account(1), account(2)]
+        );
+        assert_eq!(account_id(&dir, ACCOUNT_FILE), account(2));
+        assert_eq!(account_id(&dir, "account.json.old"), account(1));
+        assert_eq!(std::fs::read(dir.join(CERT_FILE)).unwrap(), b"cert");
+        assert_eq!(std::fs::read(dir.join(KEY_FILE)).unwrap(), b"key");
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [(LogLevel::Problem, REFUSED.to_owned())]
+        );
+
+        // Refused while in use.
+        authority.lock().unwrap().gone.push(account(2));
+        attempt_reaches_the_order(&mut client).await;
+        assert_eq!(authority.lock().unwrap().accounts_made, 3);
+        assert_eq!(account_id(&dir, ACCOUNT_FILE), account(3));
+        assert_eq!(account_id(&dir, "account.json.old"), account(2));
+    }
+
+    // An account made in this attempt is not replaced, and a replacement is not replaced again,
+    // in this attempt or a later one, until an order on it has been accepted (final review,
+    // Task 4 minor 1): an authority that refuses every order does not get an account an attempt.
+    #[tokio::test]
+    async fn an_account_is_replaced_at_most_once_until_an_order_is_accepted() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tls_dir(data.path());
+        let authority = Arc::new(Mutex::new(Authority::default()));
+        authority.lock().unwrap().refuses_all = true;
+        let (mut client, _lines) = client(&dir, &authority);
+        for made in [1, 2, 2, 2] {
+            let error = client.attempt().await.unwrap_err();
+            assert!(error.starts_with("cannot place the order: "), "{error}");
+            assert_eq!(authority.lock().unwrap().accounts_made, made);
+        }
+        // One order in the first attempt, two (the account and its replacement) in the second,
+        // one in each after.
+        assert_eq!(authority.lock().unwrap().ordered_by.len(), 5);
+        // Once an order on the replacement is accepted, it may be replaced again.
+        authority.lock().unwrap().refuses_all = false;
+        attempt_reaches_the_order(&mut client).await;
+        authority.lock().unwrap().gone.push(format!("{CA}/acct/2"));
+        attempt_reaches_the_order(&mut client).await;
+        assert_eq!(authority.lock().unwrap().accounts_made, 3);
     }
 
     // A certificate that is already expired when it arrives is not ordered again and again:

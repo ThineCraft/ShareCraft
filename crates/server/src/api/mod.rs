@@ -2303,6 +2303,7 @@ mod tests {
             checkpoint_max: Duration::from_secs(600),
             room_grace: Duration::from_secs(60),
             write_timeout: Duration::from_secs(10),
+            ws_ping_every: Duration::from_secs(30),
             live_editors: Vec::new(),
             live_heartbeat: Duration::from_secs(60),
             library_keepalive: Duration::from_secs(25),

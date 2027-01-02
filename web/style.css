@@ -840,6 +840,9 @@ dialog .list.grid.picker{max-height:50vh;overflow:auto;padding:var(--space-1)}
 .menu [role=menuitem]:hover,.menu [role=menuitem]:focus{background:var(--soft)}
 .menu [role=menuitem]:focus-visible{outline:2px solid var(--accent-ink);outline-offset:-2px}
 .menu [role=menuitem].danger{color:var(--stop-ink)}
+/* The file type icon before an entry of the New menu; empty, it keeps the words in line. */
+.menu-icon{flex:none;width:18px;height:18px;margin-inline-end:var(--space-3)}
+.menu-icon .file-icon{width:18px;height:18px}
 .list .menu-button.dots{min-width:var(--control);padding:2px var(--space-2);font-size:var(--text-lg);line-height:1;letter-spacing:1px}
 .menu-button[aria-expanded=true]{box-shadow:0 0 0 2px var(--soft)}
 .list li .details{display:flex;flex-wrap:wrap;gap:2px var(--space-3);margin-top:2px}

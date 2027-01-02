@@ -187,45 +187,7 @@ impl Db {
             return Err(AccessError::Forbidden);
         }
         for (key, value) in changes {
-            let before: Option<Value> =
-                sqlx::query_scalar("select value from settings where key = $1 for update")
-                    .bind(key)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if before.as_ref() == Some(&value) {
-                continue;
-            }
-            sqlx::query(
-                "insert into settings (key, value, changed_by, changed_at) \
-                 values ($1, $2, $3, now()) on conflict (key) do update set \
-                 value = excluded.value, changed_by = excluded.changed_by, \
-                 changed_at = excluded.changed_at",
-            )
-            .bind(key)
-            .bind(&value)
-            .bind(actor.0)
-            .execute(&mut *tx)
-            .await?;
-            record(
-                &mut tx,
-                NewEvent {
-                    kind: "setting.changed",
-                    actor: Some(actor),
-                    subject: None,
-                    document: None,
-                    node: None,
-                    detail: if key == S3_ENDPOINTS {
-                        json!({
-                            "key": key,
-                            "from": before.as_ref().map(|_| json!("[redacted]")),
-                            "to": "[redacted]",
-                        })
-                    } else {
-                        json!({ "key": key, "from": before, "to": value })
-                    },
-                },
-            )
-            .await?;
+            write_setting(&mut tx, Some(actor), key, value).await?;
         }
         let mut forget = Vec::new();
         if roots_changed {
@@ -240,4 +202,65 @@ impl Db {
         tx.commit().await?;
         Ok(forget)
     }
+
+    /// Sets the scanner's address on the server's own behalf, for `sharecraft-server setup`:
+    /// as [`Db::set_setting`], with no account as the actor.
+    pub async fn set_scanner_url_as_server(&self, url: &str) -> Result<(), AccessError> {
+        let value = json!(url);
+        validate(SCANNER_URL, &value)?;
+        let mut tx = self.pool().begin().await?;
+        write_setting(&mut tx, None, SCANNER_URL, value).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// Writes one checked setting and records `setting.changed`, unless the value is unchanged.
+/// `actor` is `None` for the server itself.
+async fn write_setting(
+    tx: &mut PgConnection,
+    actor: Option<UserId>,
+    key: &str,
+    value: Value,
+) -> Result<(), AccessError> {
+    let before: Option<Value> =
+        sqlx::query_scalar("select value from settings where key = $1 for update")
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if before.as_ref() == Some(&value) {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into settings (key, value, changed_by, changed_at) \
+         values ($1, $2, $3, now()) on conflict (key) do update set \
+         value = excluded.value, changed_by = excluded.changed_by, \
+         changed_at = excluded.changed_at",
+    )
+    .bind(key)
+    .bind(&value)
+    .bind(actor.map(|actor| actor.0))
+    .execute(&mut *tx)
+    .await?;
+    record(
+        tx,
+        NewEvent {
+            kind: "setting.changed",
+            actor,
+            subject: None,
+            document: None,
+            node: None,
+            detail: if key == S3_ENDPOINTS {
+                json!({
+                    "key": key,
+                    "from": before.as_ref().map(|_| json!("[redacted]")),
+                    "to": "[redacted]",
+                })
+            } else {
+                json!({ "key": key, "from": before, "to": value })
+            },
+        },
+    )
+    .await?;
+    Ok(())
 }

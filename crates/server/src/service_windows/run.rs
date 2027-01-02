@@ -31,6 +31,20 @@ const WAIT_HINT: Duration = Duration::from_secs(30);
 /// How often it is told that start-up is still going on.
 const PROGRESS_EVERY: Duration = Duration::from_secs(5);
 
+/// What the server's service accepts while it runs: Stop, and PRESHUTDOWN rather than Shutdown,
+/// so that Windows waits for it at shutdown up to the preshutdown time the installer sets (ruling
+/// Q11) instead of about 5 s, less than the server's grace.
+pub(super) const SERVER_ACCEPTS: ServiceControlAccept =
+    ServiceControlAccept::STOP.union(ServiceControlAccept::PRESHUTDOWN);
+
+/// Whether the service manager's `control` stops the service: Stop, Shutdown and PRESHUTDOWN.
+pub(super) fn stops_on(control: ServiceControl) -> bool {
+    matches!(
+        control,
+        ServiceControl::Stop | ServiceControl::Shutdown | ServiceControl::Preshutdown
+    )
+}
+
 /// Runs as the Windows service until it is stopped: the `service` command, with the settings
 /// file `--settings` names on the command line. A failure inside the service is written to the
 /// day's log and the event log and given to the service manager as the service's exit code.
@@ -84,7 +98,7 @@ fn work_in_program_folder() -> Result<(), String> {
 }
 
 /// What went wrong: `windows-service` keeps Windows' own message inside its error.
-fn cause(error: &windows_service::Error) -> String {
+pub(super) fn cause(error: &windows_service::Error) -> String {
     std::error::Error::source(error)
         .map_or_else(|| error.to_string(), std::string::ToString::to_string)
 }
@@ -100,7 +114,7 @@ fn service_main(_arguments: Vec<OsString>) {
     };
     let (stop, stopping) = watch::channel(false);
     let handler = move |control| match control {
-        ServiceControl::Stop | ServiceControl::Shutdown => {
+        control if stops_on(control) => {
             stop.send_replace(true);
             ServiceControlHandlerResult::NoError
         }
@@ -115,7 +129,7 @@ fn service_main(_arguments: Vec<OsString>) {
             return;
         }
     };
-    report(status, ServiceState::StartPending, 1, 0);
+    report(status, ServiceState::StartPending, 1, 0, SERVER_ACCEPTS);
     let served = serve(settings, status, stopping);
     let exit = match served {
         Ok(()) => 0,
@@ -126,12 +140,18 @@ fn service_main(_arguments: Vec<OsString>) {
             1
         }
     };
-    report(status, ServiceState::Stopped, 0, exit);
+    report(status, ServiceState::Stopped, 0, exit, SERVER_ACCEPTS);
 }
 
 /// Tells the service manager the service is in `state`. `exit` other than zero is the service's
-/// own exit code.
-fn report(status: ServiceStatusHandle, state: ServiceState, checkpoint: u32, exit: u32) {
+/// own exit code. While it runs it accepts the controls `accepts`.
+pub(super) fn report(
+    status: ServiceStatusHandle,
+    state: ServiceState,
+    checkpoint: u32,
+    exit: u32,
+    accepts: ServiceControlAccept,
+) {
     let pending = matches!(
         state,
         ServiceState::StartPending | ServiceState::StopPending
@@ -140,7 +160,7 @@ fn report(status: ServiceStatusHandle, state: ServiceState, checkpoint: u32, exi
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
         controls_accepted: if state == ServiceState::Running {
-            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
+            accepts
         } else {
             ServiceControlAccept::empty()
         },
@@ -170,7 +190,13 @@ fn serve(
     // Held until the server is ready, or start-up fails.
     let heartbeat = Heartbeat::start(PROGRESS_EVERY, move |beat| {
         // The first report, made already, was checkpoint 1.
-        report(status, ServiceState::StartPending, beat + 1, 0);
+        report(
+            status,
+            ServiceState::StartPending,
+            beat + 1,
+            0,
+            SERVER_ACCEPTS,
+        );
     })
     .map_err(|e| format!("cannot start the server: {e}"))?;
     let logs = settings.parent().unwrap_or(Path::new(".")).join("logs");
@@ -200,11 +226,11 @@ async fn listen_and_serve(
     let ready = move || {
         // Ended first, so that no "starting" can follow "running".
         drop(heartbeat);
-        report(status, ServiceState::Running, 0, 0);
+        report(status, ServiceState::Running, 0, 0, SERVER_ACCEPTS);
     };
     let shutdown = async move {
         let _ = stopping.wait_for(|stop| *stop).await;
-        report(status, ServiceState::StopPending, 1, 0);
+        report(status, ServiceState::StopPending, 1, 0, SERVER_ACCEPTS);
         println!("ShareCraft is stopping");
     };
     crate::serve_announced(config, listener, ready, shutdown)
@@ -390,6 +416,22 @@ mod tests {
             Err("the service command needs --settings <file>".to_owned())
         );
         assert!(line(&["--settings", "x.env", "service", "extra"]).is_err());
+    }
+
+    #[test]
+    fn the_server_waits_for_preshutdown_and_stops_on_it() {
+        assert!(SERVER_ACCEPTS.contains(ServiceControlAccept::PRESHUTDOWN));
+        assert!(SERVER_ACCEPTS.contains(ServiceControlAccept::STOP));
+        // Windows sends one or the other, never both.
+        assert!(!SERVER_ACCEPTS.contains(ServiceControlAccept::SHUTDOWN));
+        for control in [
+            ServiceControl::Stop,
+            ServiceControl::Shutdown,
+            ServiceControl::Preshutdown,
+        ] {
+            assert!(stops_on(control), "{control:?}");
+        }
+        assert!(!stops_on(ServiceControl::Interrogate));
     }
 
     #[test]

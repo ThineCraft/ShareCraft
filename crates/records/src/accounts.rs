@@ -268,6 +268,17 @@ fn validate_password(password: &str) -> Result<(), AccountError> {
     }
 }
 
+/// What [`Db::create_user`] would refuse in `new` itself, without a database: its email, name
+/// or password. Whether the email is taken only the database knows.
+///
+/// # Errors
+/// `InvalidEmail`, `InvalidName` or `WeakPassword`, as [`Db::create_user`] gives them.
+pub fn check_new_user(new: &NewUser<'_>) -> Result<(), AccountError> {
+    validate_email(new.email)?;
+    validate_name(new.name)?;
+    validate_password(new.password)
+}
+
 fn hash_failure(cause: impl fmt::Display) -> DbError {
     DbError::new(format!("password hashing failed: {cause}"))
 }

@@ -495,22 +495,27 @@ export const NEW_DOC_LABELS = Object.freeze({
   text: 'Text document',
   gridcraft: 'Spreadsheet (.xlsx)',
   wordcraft: 'Document (.docx)',
+  pdfcraft: 'PDF (.pdf)',
   solidcraft: 'Design (.solidcraft.json)',
 });
 
+/** The file list's icon kind (files.js `fileKind`) of each new-document kind. */
+const NEW_DOC_ICONS = Object.freeze({ text: 'text', gridcraft: 'sheet', wordcraft: 'word', pdfcraft: 'pdf', solidcraft: 'model' });
+
 /**
- * The entries of the library page's New menu, in order, as `{ key, label }`: Folder (unless the
- * library takes no folders), each document kind in `editors`, From a template (when there are
- * templates), then Upload files and Upload a folder.
+ * The entries of the library page's New menu, in order, as `{ key, label, icon }`: Folder (unless
+ * the library takes no folders), each document kind in `editors`, From a template (when there are
+ * templates), then Upload files and Upload a folder. `icon` is the file list's icon kind of what
+ * the entry makes, or null.
  */
 export function newMenu({ folders = true, editors = [], templates = 0 } = {}) {
   const entries = [];
-  if (folders !== false) entries.push({ key: 'folder', label: 'Folder' });
+  if (folders !== false) entries.push({ key: 'folder', label: 'Folder', icon: 'folder' });
   for (const editor of editors) {
-    if (Object.hasOwn(NEW_DOC_LABELS, editor)) entries.push({ key: `doc:${editor}`, label: NEW_DOC_LABELS[editor] });
+    if (Object.hasOwn(NEW_DOC_LABELS, editor)) entries.push({ key: `doc:${editor}`, label: NEW_DOC_LABELS[editor], icon: NEW_DOC_ICONS[editor] });
   }
-  if (templates > 0) entries.push({ key: 'template', label: 'From a template…' });
-  entries.push({ key: 'files', label: 'Upload files' }, { key: 'folder-upload', label: 'Upload a folder' });
+  if (templates > 0) entries.push({ key: 'template', label: 'From a template…', icon: null });
+  entries.push({ key: 'files', label: 'Upload files', icon: null }, { key: 'folder-upload', label: 'Upload a folder', icon: null });
   return entries;
 }
 

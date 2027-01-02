@@ -268,7 +268,7 @@ pub(crate) fn staged_kind(saves: SavesTo) -> Option<crate::write_queue::QueueKin
 
 /// `GET /ws/docs/{doc_id}`: upgrades to a WebSocket connected to that document: its text room,
 /// or its file session when the document is a file. The caller is the signed-in person (`401`
-/// without a session), from a page of this server, or desktop GridCraft with a room pass of this
+/// without a session), from a page of this server, or a desktop editor with a room pass of this
 /// document (`403` for another's; `409 not_live` when it no longer opens in a live room), which
 /// sends no `Origin`. The caller needs a role on the document; a document that does not exist and one
 /// they have no role on are both `404`. A document whose current version the malware scanner
@@ -1010,8 +1010,23 @@ async fn relay<C>(
         sign_in: s.visitor.sign_in,
         at: deadline(s.visitor.expires_at, OffsetDateTime::now_utc()),
     };
+    // A ping now and then, so that a quiet connection (one person reading, or a one-seat editor
+    // between saves) never looks idle to the HTTPS listener or a proxy in front.
+    let every = ping_every(s.state.config().ws_ping_every);
+    let now = Instant::now();
+    let mut ping = tokio::time::interval_at(now.checked_add(every).unwrap_or(now), every);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = ping.tick() => {
+                match tokio::time::timeout(s.limit, s.sink.send(Message::Ping(Default::default())))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return Ended::Normally,
+                    Err(_) => return Ended::WriteTimedOut,
+                }
+            }
             out = out_rx.recv() => {
                 // `None`: the room dropped, replaced or removed this connection, after every
                 // frame it queued (such as `Removed`) has been written.
@@ -1090,6 +1105,13 @@ async fn write(sink: &mut Sink, out: Outbound, limit: Duration) -> Result<(), Wr
     }
 }
 
+/// How often a WebSocket is pinged, from the configured `every`: at least every 10 ms apart and
+/// at most a day, so the first ping's time cannot pass what an `Instant` holds (final review
+/// I2, S4 item 5).
+fn ping_every(every: Duration) -> Duration {
+    every.clamp(Duration::from_millis(10), Duration::from_secs(24 * 60 * 60))
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -1099,6 +1121,19 @@ async fn write(sink: &mut Sink, out: Outbound, limit: Duration) -> Result<(), Wr
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_interval_is_kept_within_bounds() {
+        assert_eq!(ping_every(Duration::ZERO), Duration::from_millis(10));
+        assert_eq!(ping_every(Duration::from_secs(30)), Duration::from_secs(30));
+        assert_eq!(ping_every(Duration::MAX), Duration::from_secs(86_400));
+        // The first ping of the longest interval can be set.
+        assert!(
+            Instant::now()
+                .checked_add(ping_every(Duration::MAX))
+                .is_some()
+        );
+    }
 
     /// One-seat editors keep their whole-file seat and its version-on-top return (C22): even
     /// listed as live editors they never reach the live room or its return path.

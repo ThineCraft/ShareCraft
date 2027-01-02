@@ -17,7 +17,7 @@ use crate::room::{ConnId, Outbound};
 /// A desktop build that names none could compute with another maths library from the browser
 /// builds, and the room's copies would drift apart. One that names an engine is held to the
 /// room's engine.
-const ENGINE_REQUIRED_FORMAT_PREFIXES: &[&str] = &["gridcraft/", "wordcraft/"];
+const ENGINE_REQUIRED_FORMAT_PREFIXES: &[&str] = &["gridcraft/", "wordcraft/", "pdfcraft/"];
 
 /// Whether a join may not enter a room of `format`; the connection answers it `BuildRefused`
 /// and closes before it reaches the room, so no place is given.
@@ -154,6 +154,8 @@ mod tests {
         assert!(!build_refused("gridcraft/1", LiveBuild::Browser, None));
         assert!(!build_refused("stand-in/1", LiveBuild::Desktop, None));
         assert!(!build_refused("gridcraftish/1", LiveBuild::Desktop, None));
+        assert!(build_refused("wordcraft/1", LiveBuild::Desktop, None));
+        assert!(build_refused("pdfcraft/1", LiveBuild::Desktop, None));
     }
 
     #[test]
@@ -162,5 +164,17 @@ mod tests {
         assert!(!build_refused("wordcraft/1", LiveBuild::Desktop, Some("a")));
         assert!(!build_refused("wordcraft/1", LiveBuild::Browser, None));
         assert!(!build_refused("wordcraftish/1", LiveBuild::Desktop, None));
+    }
+
+    #[test]
+    fn desktop_pdfcraft_without_engine_is_refused() {
+        assert!(build_refused("pdfcraft/1", LiveBuild::Desktop, None));
+        assert!(!build_refused(
+            "pdfcraft/1",
+            LiveBuild::Desktop,
+            Some("abc")
+        ));
+        assert!(!build_refused("pdfcraft/1", LiveBuild::Browser, None));
+        assert!(!build_refused("pdfcraftish/1", LiveBuild::Desktop, None));
     }
 }

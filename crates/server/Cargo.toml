@@ -86,12 +86,13 @@ x509-parser = "0.18.1"
 # Signing in to a file server with a stored login (WNetAddConnection2W), and the free space of
 # the data folder's disk (GetDiskFreeSpaceExW), and who may read the settings file
 # (GetNamedSecurityInfoW). The service: pointing its output at the log file (SetStdHandle) and
-# reporting a failed start to the event log.
+# reporting a failed start to the event log. The installer: registering the services with their
+# command lines as given, and the event source.
 [target.'cfg(windows)'.dependencies]
 # The date in the name of the service's daily log file is the local one.
 time = { version = "0.3.55", features = ["local-offset"] }
 windows-service = "0.8.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_EventLog", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_WNet", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_EventLog", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading"] }
 
 [dev-dependencies]
 flate2 = "1.1.11"

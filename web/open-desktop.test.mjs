@@ -135,8 +135,18 @@ test('gridcraft_kind_opens_without_live_warning', () => {
   assert.equal(desktopLive('gridcraft', false), false);
 });
 
-test('docx_still_warns_when_live', () => {
-  assert.equal(desktopLive('wordcraft', true), true);
+test('wordcraft_opens_without_live_warning', () => {
+  assert.equal(desktopLive('wordcraft', true), false);
   assert.equal(desktopLive('wordcraft', false), false);
+});
+
+test('pdfcraft_opens_without_live_warning', () => {
+  assert.equal(desktopLive('pdfcraft', true), false);
+  assert.equal(desktopLive('pdfcraft', false), false);
+});
+
+test('solidcraft_still_warns_when_live', () => {
+  assert.equal(desktopLive('solidcraft', true), true);
+  assert.equal(desktopLive('solidcraft', false), false);
   assert.equal(desktopLive(undefined, true), true);
 });

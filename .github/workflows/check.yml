@@ -2,10 +2,11 @@
 # long builds and the test suite do not have to run on a developer's machine.
 #
 # The parts of `cargo xtask check` run as separate jobs side by side: lints, the tests (split
-# into shards with cargo-nextest), the WebAssembly builds and the page scripts. The WebAssembly
-# job also builds the pages' packages with `cargo xtask web`, which `cargo xtask check` does
-# not. The final `check` job passes only when every other job passed, so it can stand for the
-# whole check.
+# into shards with cargo-nextest), the WebAssembly builds and the page scripts, and on a Windows
+# runner the Windows installer's actions and their admin tests, and the installer itself, built
+# and run for real. The WebAssembly job also builds the pages' packages with `cargo xtask web`,
+# which `cargo xtask check` does not, and hands them to the installer job. The final `check` job
+# passes only when every other job passed, so it can stand for the whole check.
 name: check
 
 on:
@@ -206,6 +207,13 @@ jobs:
           tool: wasm-bindgen@0.2.130
       - name: Build the page packages, with their size limit and gzip copies
         run: cargo xtask web
+      # The installer job builds its installer with these (ruling Q14).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg/
+          if-no-files-found: error
+          retention-days: 1
 
   pages:
     name: page scripts
@@ -219,10 +227,139 @@ jobs:
       - name: Page script tests
         run: node --test web/*.test.mjs
 
+  # The Windows installer's system work (install-windows) and the stand-in scanner, on Windows.
+  # The admin tests change permissions: GitHub's runner is elevated, and SHARECRAFT_ADMIN_TESTS
+  # lets them run (ruling S1); nowhere else is it set.
+  windows:
+    name: Windows installer actions
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SHARECRAFT_ADMIN_TESTS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      # The admin tests would skip, and pass, if the runner were not elevated: stop instead.
+      - name: Elevated
+        shell: pwsh
+        run: |
+          $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+          if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            Write-Error "the runner is not elevated: the admin tests would be skipped"
+            exit 1
+          }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+      # A throwaway cluster of the runner's PostgreSQL (its service is not running) on
+      # 127.0.0.1:5432 for the setup tests, and its programs for setup --database own.
+      - name: PostgreSQL
+        shell: pwsh
+        run: |
+          if (-not $env:PGROOT) { Write-Error "the runner has no PGROOT"; exit 1 }
+          $data = "$env:RUNNER_TEMP\pgdata"
+          $pw = "$env:RUNNER_TEMP\pgpw"
+          Set-Content -Path $pw -Value "ci-only-throwaway" -NoNewline
+          & "$env:PGROOT\bin\initdb.exe" -D $data -U sharecraft --pwfile $pw --auth=scram-sha-256 --encoding=UTF8 --locale=C
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Remove-Item $pw
+          & "$env:PGROOT\bin\pg_ctl.exe" start -w -D $data -l "$env:RUNNER_TEMP\pg.log" -o "-p 5432 -c listen_addresses=127.0.0.1 -c max_connections=300"
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:RUNNER_TEMP\pg.log"; exit 1 }
+          $env:PGPASSWORD = "ci-only-throwaway"
+          & "$env:PGROOT\bin\createdb.exe" -h 127.0.0.1 -p 5432 -U sharecraft sharecraft_test
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "TEST_DATABASE_URL=postgres://sharecraft:ci-only-throwaway@127.0.0.1:5432/sharecraft_test" >> $env:GITHUB_ENV
+          "TEST_PG_BIN=$env:PGROOT\bin" >> $env:GITHUB_ENV
+      - name: Unit tests
+        run: cargo test -p server --lib
+      - name: Setup, TLS files and settings file tests
+        run: cargo test -p server --test setup --test tls_files --test settings_file
+      - name: Admin tests
+        run: cargo test -p server --test install_windows -- --nocapture
+
+  # The Windows installer built as a test build (no editors, the runner's own PostgreSQL) and
+  # then run for real: it installs services and firewall rules on this throwaway runner,
+  # upgrades, fails on purpose, uninstalls and brings a zip install over (ruling Q14).
+  installer:
+    name: Windows installer
+    runs-on: windows-latest
+    needs: wasm
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: installer
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-pkg
+          path: web/pkg
+      - name: NSIS
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          $usual = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not $makensis -and (Test-Path $usual)) { $makensis = $usual }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            $makensis = $usual
+          }
+          & $makensis /VERSION
+          "SHARECRAFT_MAKENSIS=$makensis" >> $env:GITHUB_ENV
+      # The PostgreSQL on the runner image (its service is not running) is the one the installer
+      # carries, and the one the tests make the old zip install with.
+      - name: PostgreSQL programs
+        shell: pwsh
+        run: |
+          if (-not $env:PGROOT) { Write-Error "the runner has no PGROOT"; exit 1 }
+          & "$env:PGROOT\bin\initdb.exe" --version
+          "SHARECRAFT_PG_DIR=$env:PGROOT" >> $env:GITHUB_ENV
+      - name: Build the test installer
+        shell: pwsh
+        run: cargo xtask installer --without-editors --prebuilt-web --out "$env:RUNNER_TEMP\installer"
+      - name: Install, upgrade, uninstall and bring over
+        shell: pwsh
+        env:
+          SHARECRAFT_INSTALLER_TESTS: 1
+        run: |
+          $env:SHARECRAFT_INSTALLER = (Get-ChildItem "$env:RUNNER_TEMP\installer\*-test.exe").FullName
+          $env:SHARECRAFT_SERVER_EXE = (Resolve-Path target\release\sharecraft-server.exe).Path
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge 5.3)) {
+            Install-Module Pester -MinimumVersion 5.3 -MaximumVersion 5.99 -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+          Import-Module Pester -MinimumVersion 5.3
+          $configuration = New-PesterConfiguration
+          $configuration.Run.Path = "packaging\windows-installer\tests\installer.Tests.ps1"
+          $configuration.Run.PassThru = $true
+          $configuration.Output.Verbosity = "Detailed"
+          # The tests build on each other: after a failure the rest of the block is skipped.
+          if ($configuration.Run.PSObject.Properties.Name -contains "SkipRemainingOnFailure") {
+            $configuration.Run.SkipRemainingOnFailure = "Block"
+          }
+          $result = Invoke-Pester -Configuration $configuration
+          # Skipped tests would pass without a sign that nothing ran.
+          if ($result.Result -ne "Passed" -or $result.PassedCount -eq 0 -or $result.SkippedCount -ne 0) { exit 1 }
+      # The install and server logs, which hold no password or database address.
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: installer-logs
+          path: ${{ runner.temp }}/installer-logs/
+          retention-days: 7
+
   check:
     name: check
     if: always()
-    needs: [lint, test, wasm, pages]
+    needs: [lint, test, wasm, pages, windows, installer]
     runs-on: ubuntu-latest
     steps:
       - name: Every part passed
@@ -232,3 +369,5 @@ jobs:
           test "${{ needs.test.result }}" = success
           test "${{ needs.wasm.result }}" = success
           test "${{ needs.pages.result }}" = success
+          test "${{ needs.windows.result }}" = success
+          test "${{ needs.installer.result }}" = success

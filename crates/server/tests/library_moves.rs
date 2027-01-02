@@ -467,6 +467,13 @@ async fn a_blank_document_in_a_writable_bucket_is_staged_and_written() {
     let wrong = env.blank(library, "Sheet", "gridcraft").await;
     assert_error(&wrong, StatusCode::BAD_REQUEST, "wrong_extension");
     assert_eq!(env.names(library).await, ["Plan.docx"]);
+
+    // A new PDF is not empty: the bucket gets the blank page.
+    let (status, body) = env.blank(library, "Page.pdf", "pdfcraft").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(env.write().await, 1);
+    let page = env.object("Page.pdf").unwrap();
+    assert!(page.starts_with(b"%PDF-") && page.ends_with(b"%%EOF\n"));
 }
 
 #[tokio::test]

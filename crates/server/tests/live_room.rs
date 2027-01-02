@@ -1093,6 +1093,97 @@ async fn wordcraft_document_opens_a_live_room() {
     assert_eq!(loaded.unverified_checkpoints[0].session_data, session_data);
 }
 
+/// Desktop and browser WordCraft of one engine share a room: each one's changes reach the other,
+/// and each one's checkpoint is checked by the other.
+#[tokio::test]
+async fn desktop_and_browser_wordcraft_on_one_engine_share_a_room() {
+    use protocol::live::LiveBuild;
+    const WORD: &str = "wordcraft/1";
+    let server = spawn_server_config(live_wordcraft_config).await;
+    let doc = new_doc();
+    let ann = server.user("Ann").await;
+    let bob = server.user("Bob").await;
+    server
+        .create_document(doc, "letter.docx", records::Editor::WordCraft, &ann)
+        .await;
+    share(&server, &ann, doc, &bob, "editor").await;
+
+    let mut sockets = Vec::new();
+    for (user, build) in [(&ann, LiveBuild::Desktop), (&bob, LiveBuild::Browser)] {
+        let mut socket = common::open_socket(server.addr, doc, user).await;
+        send_live(
+            &mut socket,
+            &LiveClientMsg::LiveJoin {
+                client: collab_core::ids::ClientId(uuid::Uuid::new_v4()),
+                protocol: protocol::live::LIVE_PROTOCOL,
+                format: WORD.to_owned(),
+                resume: None,
+                seen: None,
+                can_checkpoint: true,
+                build,
+                returning_through: None,
+                engine: Some("e1".to_owned()),
+            },
+        )
+        .await;
+        let first = next_live(&mut socket, Some).await;
+        assert!(
+            matches!(first, LiveServerMsg::LiveJoined { .. }),
+            "{build:?}: {first:?}"
+        );
+        report_caught_up(&mut socket).await;
+        sockets.push(socket);
+    }
+    let mut browser = sockets.pop().unwrap();
+    let mut desktop = sockets.pop().unwrap();
+    let users = [&ann, &bob]; // desktop, browser
+
+    let mut writers = Vec::new();
+    for (seq, payload) in [(1, "from the desktop"), (2, "from the browser")] {
+        let (sender, receiver) = if seq == 1 {
+            (&mut desktop, &mut browser)
+        } else {
+            (&mut browser, &mut desktop)
+        };
+        send_live(
+            sender,
+            &LiveClientMsg::Entry {
+                local: LocalNo(1),
+                seen: Seq(seq - 1),
+                format: WORD.to_owned(),
+                payload: payload.to_owned(),
+            },
+        )
+        .await;
+        let relayed = next_live(receiver, |message| match message {
+            LiveServerMsg::Entry { entry } if entry.seq == Seq(seq) => Some(entry),
+            _ => None,
+        })
+        .await;
+        assert!(
+            matches!(&relayed.body, EntryBody::Change { payload: got, .. } if got == payload),
+            "{relayed:?}"
+        );
+        send_live(receiver, &LiveClientMsg::Heartbeat { seen: Seq(seq) }).await;
+
+        let (write, verify) = write_and_verify_at(&mut desktop, &mut browser, Seq(seq)).await;
+        let writer = users[usize::from(!write.first)];
+        let verifier = users[usize::from(!verify.first)];
+        let file = format!("checkpoint {seq}").into_bytes();
+        saved_revision(upload_checkpoint(&server, writer, doc, &write, b"ids", &file).await).await;
+        verify_checkpoint(&server, verifier, doc, &verify, b"ids", &file).await;
+        assert_eq!(
+            server.db.db.load_live(doc).await.unwrap().verified_through,
+            Seq(seq)
+        );
+        writers.push(write.first);
+    }
+    assert_ne!(
+        writers[0], writers[1],
+        "desktop and browser each wrote once, and the other checked it"
+    );
+}
+
 #[tokio::test]
 async fn second_participant_hash_verifies_the_checkpoint() {
     use sha2::Digest;

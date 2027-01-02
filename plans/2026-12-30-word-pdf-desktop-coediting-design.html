@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live co-editing between desktop WordCraft, desktop PdfCraft and the browser: design</title>
+<style>
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f6368;--line:#d9dce1;--band:#f3f5f8;--head:#e8ecf2;--accent:#0b57d0;--card:#fafbfc;--code:#eef1f5}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8eaed;--muted:#a0a6ad;--line:#33373d;--band:#1f2228;--head:#262a31;--accent:#8ab4f8;--card:#1b1e23;--code:#23272e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:900px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.25rem;margin:36px 0 8px;padding-top:12px;border-top:1px solid var(--line)}
+h3{font-size:1.05rem;margin:20px 0 6px}
+p{margin:0 0 12px}p.sub{color:var(--muted);margin:0 0 16px}
+a{color:var(--accent)}
+.scroll{position:relative;overflow-x:auto;margin:0 0 16px}
+table{border-collapse:collapse;width:100%;min-width:520px}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:var(--head)}
+tbody tr:nth-child(even){background:var(--band)}
+ul,ol{padding-left:1.3em;margin:0 0 12px}li{margin-bottom:5px}
+ul.band>li:nth-child(even),ol.band>li:nth-child(even){background:var(--band);border-radius:4px}
+code{font-family:Consolas,Menlo,monospace;font-size:.88em;background:var(--code);padding:1px 4px;border-radius:3px;overflow-wrap:anywhere}
+pre{background:var(--code);padding:10px 12px;border-radius:4px;overflow-x:auto;font-size:.88em;line-height:1.4}
+.note{border-left:4px solid var(--accent);background:var(--card);padding:10px 14px;margin:0 0 14px}
+.note p:last-child{margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Live co-editing between desktop WordCraft, desktop PdfCraft and the browser: design</h1>
+<p class="sub">Design, 30 December 2026. Follows <code>plans/2026-12-21-gridcraft-desktop-coediting-design.html</code> (D433&ndash;D445), which did this for GridCraft, and builds on the browser co-authoring of WordCraft (<code>2026-12-23-wordcraft-coauthoring-design.html</code>) and PdfCraft (<code>2026-12-23-pdfcraft-coauthoring-design.html</code>). Research: <code>.superpowers/sdd/word-pdf-desktop-coediting/findings.md</code>. Decisions D587 to D601. <em>Owner, 30 Dec 2026</em> marks one of the five points the owner approved that day; <em>Claude&rsquo;s call</em> marks one the owner has not ruled on and can change while reading.</p>
+
+<div class="note">
+<p><b>In one paragraph.</b> When a Word document or a PDF is opened from ShareCraft in desktop WordCraft or desktop PdfCraft, the app joins the same live room the browser editor uses, exactly as desktop GridCraft has done since ThineCraft desktop 0.3.1. DriveCraft tells the app the file&rsquo;s ShareCraft address; the app opens the local copy at once, asks DriveCraft for a short-lived room pass over the existing pipe, and connects to the room itself, running the same co-authoring engine as the browser with a native connection in place of the page&rsquo;s. A strip says &ldquo;Live in ShareCraft&rdquo; with the people list, or says plainly why the file is not live. While live, Save goes through the room&rsquo;s checkpoints and the local file is never written, so nothing waits for anyone to close the file. Ships as ThineCraft desktop 0.4.0, with the browser editors rebuilt from the same commits.</p>
+</div>
+
+<h2>1. Why, goals and limits</h2>
+<p><b>Why.</b> On 30 December the owner upgraded melli and changed a Word document in desktop WordCraft while it was open in the browser: nothing happened in the browser. Only the browser half of WordCraft and PdfCraft co-authoring had been built; desktop GridCraft is the only desktop app that joins a room. The point of Open in desktop is Office-style co-authoring between the desktop app and the browser (as stated for GridCraft on 21 December).</p>
+<h3>Goals</h3>
+<ul class="band">
+<li>Text typed in desktop WordCraft shows in every browser on the same document within about one second of a pause (or of leaving the paragraph), and the reverse.</li>
+<li>A change made in desktop PdfCraft (annotation, form field, page edit) shows in every browser within about one second, and the reverse.</li>
+<li>It works whichever side opens first; a desktop person alone in a file is in a room too.</li>
+<li>Other people&rsquo;s carets, held paragraphs and the people list show on the desktop as in the browser.</li>
+<li>The file in ShareCraft is kept up to date by the room&rsquo;s checkpoints, written by whichever member the room picks, desktop or browser.</li>
+<li>When the file cannot be live, the person is told plainly and works on the local copy as in 0.3.1.</li>
+</ul>
+<h3>Not in this step</h3>
+<ul class="band">
+<li>SolidCraft (no browser co-authoring yet).</li>
+<li>Letter-by-letter sharing in WordCraft: typing is shared in bursts, as in the browser (D592).</li>
+<li>Files opened through Windows &ldquo;Open with&rdquo; or from the local disk: no address, no room (as GridCraft&rsquo;s P4).</li>
+<li>A shared Rust crate for the desktop transport across the three apps (D593 says why it waits).</li>
+<li>macOS and Linux.</li>
+</ul>
+<h3>Must not happen (anti-goals)</h3>
+<ul class="band">
+<li>Two copies of the truth: DriveCraft uploading the local file over the room&rsquo;s state, or the app writing the live file&rsquo;s local copy.</li>
+<li>Any long-lived credential reaching the app: only the 5-minute pass for one file (D434, D436), never on a command line or in a log.</li>
+<li>Silent failure: a person believing they are live when they are not.</li>
+<li>Desktop and browser writing different checkpoint bytes for the same entries (the room would end the session as a dispute).</li>
+<li>Room changes applied to a different document than the live one (WordCraft and PdfCraft have several documents or tabs per process).</li>
+</ul>
+
+<h2>2. Approaches considered</h2>
+<div class="scroll"><table>
+<thead><tr><th>Approach</th><th>What it trades</th><th>Outcome</th></tr></thead>
+<tbody>
+<tr><td><b>A. Through DriveCraft.</b> The app talks only to DriveCraft; DriveCraft carries the room traffic to ShareCraft with its device key.</td><td>No pass in the app at all. But DriveCraft would carry every open file&rsquo;s live traffic, and the pipe, socket and reconnect logic already built for GridCraft (B) would be thrown away or duplicated in DriveCraft.</td><td>Not chosen, as for GridCraft.</td></tr>
+<tr><td><b>B. Direct with a pass.</b> DriveCraft asks ShareCraft for a room pass; the app connects to the room itself.</td><td>Already built, tried hands-on and shipped for GridCraft (0.3.1): the server routes, pass auth, DriveCraft&rsquo;s pipe and hold all name no editor. Each app carries its own connection.</td><td><b>Chosen (owner, 30 Dec 2026).</b></td></tr>
+<tr><td>C. Faster file sync. DriveCraft uploads every desktop save and the browser reloads.</td><td>Nothing new in the apps, but simultaneous edits overwrite each other and nothing is live while typing.</td><td>Dropped: fails the goal.</td></tr>
+</tbody>
+</table></div>
+<p><b>D587 (owner, 30 Dec 2026).</b> Approach B for desktop WordCraft and desktop PdfCraft, the same as D433 for GridCraft. D434 (the apps hold only a room pass) and D436 (5 minutes) apply unchanged.</p>
+
+<h2>3. How it works</h2>
+<h3>3.1 Opening</h3>
+<ol class="band">
+<li>The person clicks Open in desktop in ShareCraft, or opens the file from DriveCraft. DriveCraft brings the file down as today.</li>
+<li><b>D588 (owner, 30 Dec 2026).</b> For a <code>.docx</code> or <code>.pdf</code> from a ShareCraft library, DriveCraft starts the app with <code>--sharecraft &lt;server&gt;/&lt;library&gt;/&lt;item&gt; -- &lt;path&gt;</code>, as it does for GridCraft (D443). The address carries no secret. Whether the file can be live is decided by the pass answer (409 <code>not_live</code>), so S3 and read-only libraries fall back cleanly.</li>
+<li><b>D589 (owner, 30 Dec 2026).</b> The app opens the local copy at once, read-only, with &ldquo;Joining live editing&hellip;&rdquo; (GridCraft&rsquo;s P2: nothing typed before joining has to be replayed); asks DriveCraft for a room pass over the existing pipe (<code>\\.\pipe\io.thinecraft.drivecraft.&lt;user&gt;</code>, starting DriveCraft if needed, 10 s); joins the room; loads the room&rsquo;s base and entries; becomes editable. It gives up after 15 s and becomes editable, not live, saying why. The engine that runs in the room is the app&rsquo;s browser co-authoring engine (WordCraft&rsquo;s <code>wordcraft-live-seat</code>, PdfCraft&rsquo;s <code>pdfcraft-live</code> on ShareCraft&rsquo;s <code>live-seat</code>); only the connection is new.</li>
+<li>DriveCraft holds the file from upload while the pipe connection is open and fetches it again after the app lets go (already built, editor-agnostic: <code>src/engine.rs</code>, <code>src/pipe.rs</code>).</li>
+</ol>
+<h3>3.2 The live strip</h3>
+<p><b>D590 (owner, 30 Dec 2026).</b> A strip at the bottom of the window shows &ldquo;Live in ShareCraft&rdquo; with the people list (initials and colours as the browser draws them), or one plain line saying why it is not live. Texts are GridCraft&rsquo;s, with the product name changed:</p>
+<div class="scroll"><table>
+<thead><tr><th>Situation</th><th>What the person sees</th><th>What happens</th></tr></thead>
+<tbody>
+<tr><td>Joining</td><td>&ldquo;Joining live editing&hellip;&rdquo;</td><td>Local copy shown read-only, at most 15 s.</td></tr>
+<tr><td>Joined, may edit</td><td>&ldquo;Live in ShareCraft&rdquo; + people</td><td>Edits shared; Save goes to the room (D591).</td></tr>
+<tr><td>Joined, may only read</td><td>&ldquo;Live in ShareCraft &mdash; view only&rdquo;</td><td>Sees others&rsquo; edits; cannot edit.</td></tr>
+<tr><td>File cannot be live (server has live editing off, S3, read-only SharePoint)</td><td>&ldquo;Not live: this file is edited one person at a time.&rdquo;</td><td>0.3.1 behaviour: local copy, DriveCraft uploads on save.</td></tr>
+<tr><td>DriveCraft not signed in / cannot reach ShareCraft / desktop sync off / file not synced</td><td>GridCraft&rsquo;s matching &ldquo;Not live: &hellip;&rdquo; line</td><td>As the row above.</td></tr>
+<tr><td>Connection lost</td><td>&ldquo;Not connected &mdash; trying again.&rdquo; with Retry</td><td>Edits wait in the seat; sent on reconnect with a fresh pass (D440). The crash notes hold only a position, so typing just before the app itself crashes is lost.</td></tr>
+<tr><td>Engine or protocol differs from the room&rsquo;s</td><td>&ldquo;This WordCraft can&rsquo;t join live editing on this server. Install the newer ThineCraft desktop.&rdquo; (PdfCraft likewise)</td><td>Stops; no reconnect loop. Not live.</td></tr>
+<tr><td>WordCraft only: document is encrypted (seat stops itself)</td><td>&ldquo;Not live: this document is password-protected.&rdquo;</td><td>Ordinary local document; pipe released.</td></tr>
+</tbody>
+</table></div>
+<h3>3.3 Saving</h3>
+<p><b>D591 (owner, 30 Dec 2026).</b> While live, Save never writes the local file. It checks that every change of this person&rsquo;s can reach the room, then waits for the room&rsquo;s automatic checkpoint, and shows &ldquo;Saved to ShareCraft&rdquo; when the room reports the save. Save As writes a copy to a new path that is not live. Autosave and recovery files are off for the live document (the room and the crash notes are its safety net). Leaving the room (close, crash, lost pipe) lets DriveCraft fetch the room&rsquo;s file over the local copy.</p>
+<p>WordCraft&rsquo;s shared UI already writes a stamped <em>copy</em> when a live room&rsquo;s document is saved (built for the browser, <code>app/commands.rs</code> <code>stamp_for_save</code>). On the desktop that copy would land on the live file&rsquo;s own path, so the desktop host intercepts <code>file.save</code> before it reaches that code, as GridCraft does with <code>SAVED_BY_ROOM</code>. PdfCraft&rsquo;s browser saves through <code>host_save</code>, which is wasm-only; the desktop gets its own room path.</p>
+<h3>3.4 WordCraft typing</h3>
+<p><b>D592 (owner, 30 Dec 2026).</b> WordCraft shares a paragraph&rsquo;s typing in bursts: when it is 500 ms old or when the caret leaves the paragraph, not per letter, as in the browser (<code>TYPING_SEND_MS</code>, D475). This lives in the shared coauthor crate; the desktop only has to give the seat its time ticks, including while minimised (a 250 ms tick from the socket thread wakes the window, as GridCraft does).</p>
+<h3>3.5 One document per live process</h3>
+<p><b>D594 (Claude&rsquo;s call).</b> A live launch is its own process holding exactly one document, locked (<code>files_locked</code>, which already refuses New, Open and Close in both apps&rsquo; shared UI). It never takes files handed off by a second launch; a second open of the same live file focuses its window, and any other file goes to an ordinary (non-live) WordCraft or PdfCraft process. This is GridCraft&rsquo;s <code>claim_live</code>. The alternative, letting the live window hold other documents, risks the seat applying room changes to the wrong one.</p>
+<h3>3.6 Pictures and attachments</h3>
+<p><b>D595 (Claude&rsquo;s call).</b> Both editors carry media (pictures, embedded files) beside their entries. The desktop stores and fetches them with the room pass on <code>PUT/GET {base}/live-media/{sha256}</code>, the routes the browser uses (they already accept the pass), at most 32 MiB each. The address is derived from the pass answer&rsquo;s <code>base_url</code>. GridCraft never needed this.</p>
+
+<h2>4. Same bytes on desktop and browser</h2>
+<p>The server admits a desktop WordCraft only when its join names an engine (<code>live_room/notices.rs</code>), and it admits into a room only members naming the room&rsquo;s engine. When all members name one engine, a desktop writer&rsquo;s checkpoint is verified by a browser member and the reverse (<code>live_room.rs</code> <code>build_limit</code>). That is only safe if both builds write identical bytes.</p>
+<p><b>D596 (Claude&rsquo;s call).</b> WordCraft and PdfCraft each name their engine on every join, in both builds: the fork commit, from <code>WORDCRAFT_BUILD_SHA</code> / <code>PDFCRAFT_BUILD_SHA</code> when set, else <code>git rev-parse HEAD</code> (GridCraft&rsquo;s <code>build.rs</code>). PdfCraft also reports its build as Desktop off wasm. ShareCraft adds <code>pdfcraft/</code> to the formats whose desktop builds must name an engine, so an unnamed desktop PDF build can never escape verification.</p>
+<p><b>D597 (Claude&rsquo;s call).</b> Before the desktop joins rooms, a test proves that native and wasm builds write byte-identical checkpoints for a corpus of entry logs. WordCraft already has the shape (<code>checkpoint_digests_match_fixture</code>, run native and under wasm); its corpus grows to cover pictures, tables, fields, comments and tracked changes, and a test checks that desktop-only session settings (user dictionary, autocorrect, region) never reach an entry or a checkpoint. PdfCraft gets the same test new. A difference found is fixed in the fork, not allowed.</p>
+<p><b>D598 (Claude&rsquo;s call).</b> PdfCraft&rsquo;s room loads its base into a fresh session that lacks the desktop&rsquo;s setup (trust store, author, crypto environment). The desktop adapter applies the same setup it applies when opening a file, so signed and password-protected PDFs behave as in an ordinary desktop open; none of that setup may reach a checkpoint (covered by D597&rsquo;s test).</p>
+
+<h2>5. Code shape</h2>
+<p><b>D593 (Claude&rsquo;s call).</b> Each app gets <code>src/live/</code> with GridCraft&rsquo;s generic transport copied in (pipe client, WebSocket thread with backoff and pass renewal, base and checkpoint transfer, crash notes, strip texts) plus media. A shared crate (findings &sect;2) would need its own neutral message types and moves of the ShareCraft git revision in all three forks, which needs ShareCraft pushed first; copying ships the owner&rsquo;s trial without any push. Extracting a shared <code>desktop-live</code> crate is the first follow-up once all three are in use.</p>
+<p><b>D599 (Claude&rsquo;s call).</b> The browser&rsquo;s link logic that is not wasm-specific (WordCraft&rsquo;s <code>WebLink</code>, PdfCraft&rsquo;s <code>LiveHost::during</code> and <code>WebLink</code>) moves into each fork&rsquo;s seat crate and is used by both the page and the desktop, so the two hosts cannot drift (D439&rsquo;s rule). Only the transport and the clock differ.</p>
+<p>All desktop live code is behind the <code>thinecraft-bundle</code> feature; upstream builds are unchanged. No <code>unsafe</code>; fork changes get a <code>NOTICE</code> line (the forks&rsquo; AGENTS.md).</p>
+
+<h2>6. Versions and rollout</h2>
+<ul class="band">
+<li><b>D600 (Claude&rsquo;s call).</b> Once browser WordCraft names its engine, a browser tab on the old build and one on the new cannot share a room (&ldquo;reload&rdquo;, already handled by <code>web/live-host.js</code>). So melli&rsquo;s ShareCraft (with the rebuilt browser editors) and ThineCraft desktop 0.4.0 go out together, built from the same WordCraft and PdfCraft commits: <code>editors.toml</code> and DriveCraft&rsquo;s <code>bundle/apps.toml</code> pins move together (D442).</li>
+<li><b>D601 (Claude&rsquo;s call).</b> Open in desktop stops warning that others are editing (D431) for <code>wordcraft</code> and <code>pdfcraft</code> as for <code>gridcraft</code> (<code>web/open-desktop.js</code> <code>desktopLive</code>). As in GridCraft&rsquo;s ruling P3, someone still on 0.3.1 gets no warning and their save is held, as before.</li>
+<li>DriveCraft version 0.4.0. An older WordCraft or PdfCraft given <code>--sharecraft</code> would misread it; both always ship inside the same installer as DriveCraft, so only a hand-mixed install is affected.</li>
+<li><code>SHARECRAFT_LIVE_EDITORS</code> on melli already names <code>gridcraft,wordcraft,pdfcraft</code>.</li>
+</ul>
+
+<h2>7. How it will be built (order)</h2>
+<ol class="band">
+<li>ShareCraft: <code>pdfcraft/</code> engine required; warning change; a server test of a desktop and a browser member on one engine sharing a WordCraft room.</li>
+<li>WordCraft, end to end first (what the owner tried): engine id; byte-identical checkpoints; launch and <code>claim_live</code>; transport and media; host; save, strip and lock; browser editor rebuilt; DriveCraft launches WordCraft with the address.</li>
+<li>PdfCraft, the same steps.</li>
+<li>ThineCraft desktop 0.4.0 and the ShareCraft installer built locally for the owner&rsquo;s hands-on trial. The trial, melli&rsquo;s upgrade, merges and pushes are the owner&rsquo;s.</li>
+</ol>
+<p><strong>Status, 31 December 2026.</strong> Steps 1 to 3 are built on local branches: ShareCraft <code>word-pdf-desktop-coediting</code>, the forks&rsquo; <code>desktop-live</code> and DriveCraft <code>word-pdf-live</code>. ShareCraft and DriveCraft pin the same WordCraft and PdfCraft commits. Step 4, the hands-on trial, merges, pushes and melli&rsquo;s upgrade have not been done.</p>
+
+<h2>8. How we will know it works</h2>
+<ul class="band">
+<li>Automated: engine named in both builds; native and wasm checkpoints identical; desktop host with a fake pipe and fake socket: join gate, give-up after 15 s, not-live answers, reconnect with a fresh pass, engine mismatch stops, Save waits for the room&rsquo;s checkpoint and writes no local file, typing sent after 500 ms not per letter, media stored and fetched, a second open focuses the live window, the pass never in logs or arguments; DriveCraft launch arguments; server room with desktop and browser on one engine. (Dropped: unsent entries surviving a restart, since the crash notes hold only a position.)</li>
+<li>Hands-on with the owner (both apps): browser and desktop on the same file, edits both ways within about a second; desktop first, then the browser; browser leaves and the desktop keeps saving; Wi-Fi off and on; read-only person; a picture inserted on each side; DriveCraft does not upload over the room afterwards.</li>
+</ul>
+
+<h2>9. Left to the builder</h2>
+<ul class="band">
+<li>Exact layout of the people list in each app&rsquo;s strip.</li>
+<li>Where in each fork the moved link code sits, within D599.</li>
+<li>Reconnect timings, within GridCraft&rsquo;s (1, 2, 4, 8, 15 s; stop after 5 refusals).</li>
+</ul>
+</main>
+</body>
+</html>

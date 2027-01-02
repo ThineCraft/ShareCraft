@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
-mod acl_windows;
+pub(crate) mod acl_windows;
 
 /// Why a settings file was not used. No variant holds a line or a value of the file.
 #[derive(Debug, thiserror::Error)]
@@ -152,7 +152,7 @@ fn entries(text: &str) -> impl Iterator<Item = (&str, u32)> {
 #[cfg(windows)]
 pub fn other_reader(path: &Path) -> std::io::Result<Option<String>> {
     let folder = std::fs::metadata(path)?.is_dir();
-    acl_windows::other_reader(path, folder)
+    acl_windows::other_reader(path, folder, &[])
 }
 
 /// Sets the variables of the settings file `path` that are not set already, after

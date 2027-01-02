@@ -165,7 +165,12 @@ if (library?.description) {
   $('library-description').hidden = false;
 }
 // New document offers only the editors whose files the library takes: none in an image library.
-const docEditors = newDocEditors(library?.effective_allowed_types ?? null, library?.blocked_types ?? []);
+const installedAnswer = await api('GET', '/editors');
+const docEditors = newDocEditors(
+  library?.effective_allowed_types ?? null,
+  library?.blocked_types ?? [],
+  installedAnswer.ok ? installedAnswer.data.map((editor) => editor.id) : [],
+);
 // What the library takes, so that a refusal is no surprise.
 const accepts = [];
 if (Array.isArray(library?.effective_allowed_types)) accepts.push(`Takes only ${typeListText(library.effective_allowed_types)}.`);
@@ -1168,8 +1173,10 @@ function setupNewMenu() {
     templates: connected ? 0 : templates.length,
   });
   $('new-menu').replaceChildren(
-    ...entries.map(({ key, label }) => {
-      const entry = h('button', { type: 'button', role: 'menuitem', 'data-key': key }, label);
+    ...entries.map(({ key, label, icon }) => {
+      // The icon is decorative (the text names the entry); an entry without one keeps its place.
+      const picture = h('span', { class: 'menu-icon', 'aria-hidden': 'true' }, icon ? fileIcon(icon) : null);
+      const entry = h('button', { type: 'button', role: 'menuitem', 'data-key': key }, picture, label);
       entry.addEventListener('click', () => chooseNew(key));
       return h('li', { role: 'none' }, entry);
     }),
@@ -1196,7 +1203,7 @@ function askCreate(key) {
   const template = key === 'template';
   const editor = key.startsWith('doc:') ? key.slice(4) : null;
   const extension = editor && Object.hasOwn(EDITORS, editor) ? EDITORS[editor].extension : null;
-  const titles = { text: 'New text document', gridcraft: 'New spreadsheet', wordcraft: 'New document', solidcraft: 'New design' };
+  const titles = { text: 'New text document', gridcraft: 'New spreadsheet', wordcraft: 'New document', pdfcraft: 'New PDF', solidcraft: 'New design' };
   $('create-title').textContent = folder ? 'New folder' : template ? 'New from a template' : (titles[editor] ?? 'New document');
   $('create-template-field').hidden = !template;
   $('create-name-label').textContent = folder ? 'Folder name' : 'Name (optional)';
@@ -1464,7 +1471,7 @@ async function deleteItems(list) {
   if (list.length === 0) return;
   // They fly into the recycle bin (the More menu holds it) while the server moves them there.
   const rows = list.map((item) => document.querySelector(`#file-rows tr[data-id="${CSS.escape(item.id)}"], #items [data-id="${CSS.escape(item.id)}"]`));
-  flyTo(rows, bin-link.offsetParent ? bin-link : more-button);
+  flyTo(rows, $('bin-link').offsetParent ? $('bin-link') : $('more-button'));
   if (list.length === 1 && actionsFor === list[0].id) {
     const at = items.findIndex((item) => item.id === list[0].id);
     actionsFor = (items[at + 1] ?? items[at - 1])?.id ?? null;

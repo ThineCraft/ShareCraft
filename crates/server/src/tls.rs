@@ -27,6 +27,8 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::limits::{Gate, HandshakePermit, Limited, Limits};
+
 /// How long a client has to finish the TLS handshake before its connection is closed.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The ALPN name of HTTP/1.1, the one application protocol served.
@@ -308,16 +310,24 @@ impl HandshakeFailures {
 /// A background task accepts TCP connections and starts each handshake in a task of its own,
 /// limited to [`HANDSHAKE_TIMEOUT`]; finished connections wait in a queue of 64 for `accept`.
 /// The tasks stop when the listener is dropped.
+///
+/// Connections are taken under [`Limits`]: one over the handshakes in progress (everyone's or
+/// its address's) or over its address's open connections is closed as soon as it is accepted,
+/// and every connection is closed once it has moved no byte for the idle limit (see
+/// [`crate::limits`]).
 pub struct TlsListener {
-    incoming: mpsc::Receiver<(TlsStream<TcpStream>, SocketAddr)>,
+    incoming: mpsc::Receiver<(Served, SocketAddr)>,
     local: Result<SocketAddr, std::io::ErrorKind>,
     acceptor: JoinHandle<()>,
 }
 
+/// A connection the HTTPS listener hands on: TLS over TCP, under its idle limit.
+pub type Served = TlsStream<Limited<TcpStream>>;
+
 impl TlsListener {
-    /// Serves TLS with `config` on `tcp`. Must be called within a Tokio runtime.
+    /// Serves TLS with `config` on `tcp` under `limits`. Must be called within a Tokio runtime.
     #[must_use]
-    pub fn new(tcp: TcpListener, config: Arc<ServerConfig>) -> Self {
+    pub fn new(tcp: TcpListener, config: Arc<ServerConfig>, limits: Limits) -> Self {
         let local = tcp.local_addr().map_err(|e| e.kind());
         let (queue, incoming) = mpsc::channel(QUEUE);
         let acceptor = tokio::spawn(accept_loop(
@@ -325,6 +335,7 @@ impl TlsListener {
             TlsAcceptor::from(config),
             queue,
             Arc::new(HandshakeFailures::default()),
+            Gate::new(limits),
         ));
         TlsListener {
             incoming,
@@ -341,7 +352,7 @@ impl Drop for TlsListener {
 }
 
 impl axum::serve::Listener for TlsListener {
-    type Io = TlsStream<TcpStream>;
+    type Io = Served;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
@@ -357,12 +368,14 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
-/// Accepts TCP connections on `tcp` until `queue` closes, starting a handshake task for each.
+/// Accepts TCP connections on `tcp` until `queue` closes, starting a handshake task for each
+/// that `gate` admits; the others are closed at once.
 async fn accept_loop(
     tcp: TcpListener,
     acceptor: TlsAcceptor,
-    queue: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    queue: mpsc::Sender<(Served, SocketAddr)>,
     failures: Arc<HandshakeFailures>,
+    gate: Arc<Gate>,
 ) {
     loop {
         let (stream, peer) = match tcp.accept().await {
@@ -378,10 +391,16 @@ async fn accept_loop(
         if queue.is_closed() {
             return;
         }
+        // Over a limit: the connection is closed as it is dropped.
+        let Some(admitted) = gate.admit(peer.ip(), true) else {
+            continue;
+        };
         // The handshake is several small writes; don't let Nagle's algorithm delay them.
         let _ = stream.set_nodelay(true);
+        let stream = Limited::new(stream, gate.limits().idle, admitted.connection);
         tokio::spawn(handshake(
             stream,
+            admitted.handshake,
             peer,
             acceptor.clone(),
             queue.clone(),
@@ -391,7 +410,7 @@ async fn accept_loop(
 }
 
 /// An error about one connection only, after which accepting goes straight on.
-fn is_connection_error(e: &std::io::Error) -> bool {
+pub(crate) fn is_connection_error(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::ConnectionRefused
@@ -402,15 +421,19 @@ fn is_connection_error(e: &std::io::Error) -> bool {
 
 /// Runs the handshake of `stream` from `peer` under [`HANDSHAKE_TIMEOUT`] and queues the
 /// connection for the HTTP server. A failed, closed or slow handshake closes the connection and is
-/// counted; an `acme-tls/1` connection is closed once the handshake is done.
+/// counted; an `acme-tls/1` connection is closed once the handshake is done. `permit` holds the
+/// handshake's place until it ends.
 async fn handshake(
-    stream: TcpStream,
+    stream: Limited<TcpStream>,
+    permit: Option<HandshakePermit>,
     peer: SocketAddr,
     acceptor: TlsAcceptor,
-    queue: mpsc::Sender<(TlsStream<TcpStream>, SocketAddr)>,
+    queue: mpsc::Sender<(Served, SocketAddr)>,
     failures: Arc<HandshakeFailures>,
 ) {
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+    let done = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await;
+    drop(permit);
+    match done {
         Ok(Ok(tls)) => {
             if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_1) {
                 // The validator only needs the certificate: never HTTP on this connection.
@@ -599,7 +622,7 @@ mod tests {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let config = server_config(Arc::new(resolver)).unwrap();
-        (TlsListener::new(tcp, config), addr)
+        (TlsListener::new(tcp, config, Limits::SERVING), addr)
     }
 
     async fn connect(

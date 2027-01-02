@@ -104,7 +104,9 @@ impl OwnPostgres {
             .parent()
             .filter(|folder| !folder.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        check_private_folder(folder)?;
+        // The folder above the cluster holds the password file: no one else's, not even
+        // PostgreSQL's service.
+        check_private_folder(folder, &[])?;
         std::fs::create_dir_all(&self.data).map_err(|e| {
             format!(
                 "cannot make the database folder {}: {}",
@@ -127,6 +129,16 @@ impl OwnPostgres {
             ));
         }
         self.configure()
+    }
+
+    /// Checks that the programs setup runs are in `bin`, running neither.
+    ///
+    /// # Errors
+    /// A message naming the one missing.
+    pub fn check_programs(&self) -> Result<(), String> {
+        self.tool("initdb")?;
+        self.tool("pg_ctl")?;
+        Ok(())
     }
 
     /// `initdb` for this cluster, its superuser's password in `pwfile`.
@@ -303,8 +315,8 @@ fn hide_window(command: &mut Command) {
 fn hide_window(_command: &mut Command) {}
 
 /// A file holding the superuser's password for `initdb --pwfile`, readable only by this user
-/// (Unix mode 0600; on Windows inside a folder [`check_private_folder`] passed), deleted when
-/// dropped.
+/// (Unix mode 0600; on Windows by its own access list, [`pwfile_sddl`], inside a folder
+/// [`check_private_folder`] passed), deleted when dropped.
 struct PwFile {
     path: PathBuf,
 }
@@ -315,15 +327,7 @@ impl PwFile {
         getrandom::fill(&mut bytes).map_err(|e| format!("cannot draw a random file name: {e}"))?;
         let name: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let path = folder.join(format!(".initdb-{name}.pw"));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&path)
+        let mut file = create_pwfile(&path)
             .map_err(|e| format!("cannot write in {}: {}", folder.display(), e.kind()))?;
         // From here on the file is deleted however this ends.
         let pwfile = PwFile { path };
@@ -335,23 +339,68 @@ impl PwFile {
     }
 }
 
+/// The new password file `path`, readable by this user only (mode 0600).
+#[cfg(not(windows))]
+fn create_pwfile(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// The permissions of the password file on Windows: SYSTEM and Administrators, and this user
+/// reading (final review C2). `initdb` run elevated restarts itself with a restricted token in
+/// which Administrators only denies, so it reads the file as this user; what the folder would
+/// pass on gives this user nothing there. Owned by Administrators when elevated, otherwise by
+/// this user.
+#[cfg(windows)]
+fn pwfile_sddl(user: &str, elevated: bool) -> String {
+    let owner = if elevated { "O:BA" } else { "" };
+    format!("{owner}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user})")
+}
+
+/// The new password file `path`, made with the permissions of [`pwfile_sddl`] from the start.
+#[cfg(windows)]
+fn create_pwfile(path: &Path) -> std::io::Result<std::fs::File> {
+    let user = crate::settings_file::acl_windows::current_user_sid()?;
+    let sddl = pwfile_sddl(&user, crate::install_windows::is_elevated());
+    crate::install_windows::create_private_file(path, &sddl)
+}
+
 impl Drop for PwFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
 }
 
+/// The Windows service the installer runs ShareCraft's own PostgreSQL as; its account
+/// (`NT SERVICE\ShareCraftPostgreSQL`) has full control of the cluster's folder.
+pub const POSTGRES_SERVICE: &str = "ShareCraftPostgreSQL";
+
 /// On Windows, refuses a folder (or, if it is not made yet, the nearest folder above it that
 /// exists) that others can read: setup sets no permissions itself (ruling P5); the installer
-/// narrows `C:\ProgramData\ShareCraft`. On Unix `initdb` makes the cluster's folder 0700 and the
-/// password file is 0600.
+/// narrows `C:\ProgramData\ShareCraft`. Besides SYSTEM, Administrators, ShareCraft's service
+/// and this user, the accounts of the services `also_allowed` may read it: the cluster's own
+/// folder passes [`POSTGRES_SERVICE`] (final review C1). On Unix `initdb` makes the cluster's
+/// folder 0700 and the password file is 0600.
 ///
 /// # Errors
 /// A message naming the folder and who else may read it.
-pub fn check_private_folder(folder: &Path) -> Result<(), String> {
+pub fn check_private_folder(folder: &Path, also_allowed: &[&str]) -> Result<(), String> {
     #[cfg(windows)]
     if let Some(folder) = folder.ancestors().find(|above| above.is_dir()) {
-        match crate::settings_file::other_reader(folder) {
+        let mut also = Vec::with_capacity(also_allowed.len());
+        for name in also_allowed {
+            also.push(
+                crate::settings_file::acl_windows::service_sid(name)
+                    .map_err(|e| format!("cannot work out the account of service {name}: {e}"))?,
+            );
+        }
+        match crate::settings_file::acl_windows::other_reader(folder, true, &also) {
             Ok(None) => {}
             Ok(Some(who)) => {
                 return Err(format!(
@@ -371,7 +420,7 @@ pub fn check_private_folder(folder: &Path) -> Result<(), String> {
         }
     }
     #[cfg(not(windows))]
-    let _ = folder;
+    let _ = (folder, also_allowed);
     Ok(())
 }
 
@@ -522,9 +571,57 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        // Final review C2: whatever the folder passes on, SYSTEM and Administrators, and this
+        // user reading, which initdb's restricted token still is.
+        #[cfg(windows)]
+        {
+            let me = crate::settings_file::acl_windows::current_user_sid().unwrap();
+            assert_eq!(
+                crate::install_windows::dacl_entries(&pwfile.path).unwrap(),
+                vec![
+                    ("S-1-5-18".to_owned(), 0x001f_01ff, 0),
+                    ("S-1-5-32-544".to_owned(), 0x001f_01ff, 0),
+                    (me, 0x0012_0089, 0),
+                ]
+            );
+        }
         let path = pwfile.path.clone();
         drop(pwfile);
         assert!(!path.exists(), "the password file is left behind");
+    }
+
+    // Final review C1: the cluster's folder, where PostgreSQL's service has full control, passes
+    // only when that service is allowed; anyone else still fails it.
+    #[cfg(windows)]
+    #[test]
+    fn the_cluster_folder_may_be_postgres_services() {
+        let temp = if Path::new(r"H:\").is_dir() {
+            tempfile::tempdir_in(r"H:\").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
+        let db = temp.path().join("db");
+        std::fs::create_dir(&db).unwrap();
+        let me = crate::settings_file::acl_windows::current_user_sid().unwrap();
+        let postgres = crate::settings_file::acl_windows::service_sid(POSTGRES_SERVICE).unwrap();
+        // The service need not be installed: only its identifier is written.
+        let mut sddl = format!(
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})(A;OICI;FA;;;{postgres})"
+        );
+        crate::install_windows::apply_for_tests(&db, &sddl).unwrap();
+        let error = check_private_folder(&db, &[]).unwrap_err();
+        assert!(
+            error.contains("ShareCraftPostgreSQL") || error.contains(&postgres),
+            "{error}"
+        );
+        check_private_folder(&db, &[POSTGRES_SERVICE]).unwrap();
+        sddl.push_str("(A;OICI;FR;;;S-1-5-32-545)");
+        crate::install_windows::apply_for_tests(&db, &sddl).unwrap();
+        let error = check_private_folder(&db, &[POSTGRES_SERVICE]).unwrap_err();
+        assert!(
+            error.contains("Users") || error.contains("S-1-5-32-545"),
+            "{error}"
+        );
     }
 
     #[test]

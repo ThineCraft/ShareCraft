@@ -13,11 +13,12 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
-use super::content::create_blank_external;
+use super::content::{Created, create_blank_external, create_uploaded};
 use super::nodes::require_reading_manager;
 use super::{ApiError, JsonBody, parse_id, to_completion};
 use crate::AppState;
 use crate::auth::Signed;
+use crate::blank_pdf::blank_pdf;
 use crate::source_write::{Place, writable_place};
 use crate::tree;
 use crate::write_queue::QueueKind;
@@ -62,11 +63,60 @@ fn refused(code: &str, message: &str) -> Response {
     (StatusCode::BAD_REQUEST, body).into_response()
 }
 
+/// Whether `name` is more than `editor`'s extension and ends with it, in any ASCII case.
+fn has_extension(name: &str, editor: Editor) -> bool {
+    let extension = editor.native_extension().unwrap_or_default();
+    name.len()
+        .checked_sub(extension.len())
+        .filter(|start| *start > 0)
+        .and_then(|start| name.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(extension))
+}
+
+fn wrong_extension(editor: Editor) -> Response {
+    let message = format!(
+        "the name of a {} document must end with {}",
+        editor.id(),
+        editor.native_extension().unwrap_or_default()
+    );
+    refused("wrong_extension", &message)
+}
+
+/// A new PDF named `name` in `parent` of a library stored in ShareCraft: the blank page is its
+/// first revision, as if uploaded.
+async fn create_pdf(
+    state: AppState,
+    user: records::User,
+    parent: NodeId,
+    name: String,
+) -> Result<Response, ApiError> {
+    let held = state
+        .blobs()
+        .write_bytes(blank_pdf())
+        .await
+        .map_err(|e| ApiError::unavailable(&e))?;
+    to_completion(async move {
+        let editor = Editor::PdfCraft;
+        match create_uploaded(&state, &user, parent, &name, editor, held, false).await? {
+            Created::Done { body, .. } => {
+                state.library_events().announce(state.db(), vec![parent]);
+                Ok((StatusCode::CREATED, Json(body)).into_response())
+            }
+            Created::Failed(response) => Ok(response),
+        }
+    })
+    .await
+}
+
 /// `POST /api/docs {parent, name?, editor?}`: creates a document in the library or folder
 /// `parent`, of which the caller must be an editor. The document inherits its access from
 /// there. `201` with the document and the caller's access to it. Its name is checked against
-/// the file policies there (`422 blocked_file_type {extension}`). An empty PDF, or an empty
-/// file no editor opens (`other`), is `400 upload_required`.
+/// the file policies there (`422 blocked_file_type {extension}`). An empty file no editor
+/// opens (`other`) is `400 upload_required`.
+///
+/// A new document has no content, which its editor opens as an empty document; a PDF is instead
+/// written as a blank one-page file (see [`blank_pdf`]), stored as an upload of it would be, and
+/// its name must end with `.pdf` (`400 wrong_extension`).
 ///
 /// In a read-and-write S3 library (writes not blocked) or a read-and-write SharePoint library
 /// (away or not), the document is an empty file sent through the upload path (see
@@ -86,12 +136,6 @@ pub(crate) async fn create(
             None => return Ok(refused("unknown_editor", "that editor does not exist")),
         },
     };
-    if editor == Editor::PdfCraft {
-        return Ok(refused(
-            "upload_required",
-            "an empty PDF is not a file: upload a PDF instead",
-        ));
-    }
     if editor == Editor::Other {
         return Ok(refused(
             "upload_required",
@@ -114,20 +158,8 @@ pub(crate) async fn create(
                      upload a text file instead",
                 ));
             }
-            let extension = editor.native_extension().unwrap_or_default();
-            // More than the extension, ending with it in any ASCII case.
-            let ends = name
-                .len()
-                .checked_sub(extension.len())
-                .filter(|start| *start > 0)
-                .and_then(|start| name.get(start..))
-                .is_some_and(|tail| tail.eq_ignore_ascii_case(extension));
-            if !ends {
-                let message = format!(
-                    "the name of a {} document must end with {extension}",
-                    editor.id()
-                );
-                return Ok(refused("wrong_extension", &message));
+            if !has_extension(&name, editor) {
+                return Ok(wrong_extension(editor));
             }
             return create_blank_external(state, actor, parent, store, name, editor).await;
         }
@@ -135,6 +167,12 @@ pub(crate) async fn create(
         // made there.
         Err(ApiError::SourceWriteBlocked) => return Err(ApiError::SourceActionUnavailable),
         Err(e) => return Err(e),
+    }
+    if editor == Editor::PdfCraft {
+        if !has_extension(&name, editor) {
+            return Ok(wrong_extension(editor));
+        }
+        return create_pdf(state, actor, parent, name).await;
     }
     let created =
         to_completion({
@@ -146,14 +184,7 @@ pub(crate) async fn create(
         .await?;
     let document = match created {
         Ok(document) => document,
-        Err(AccessError::WrongExtension) => {
-            let message = format!(
-                "the name of a {} document must end with {}",
-                editor.id(),
-                editor.native_extension().unwrap_or_default()
-            );
-            return Ok(refused("wrong_extension", &message));
-        }
+        Err(AccessError::WrongExtension) => return Ok(wrong_extension(editor)),
         Err(e) => return Err(e.into()),
     };
     let access = state

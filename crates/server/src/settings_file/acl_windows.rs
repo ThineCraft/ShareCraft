@@ -48,7 +48,7 @@ fn entry_kind(ace_type: u8) -> EntryKind {
 /// The identifier of the account of the service `name` (`NT SERVICE\name`), known from the name
 /// alone, so the check works before the service is installed: `S-1-5-80-` and the SHA-1 of the
 /// upper-case name in UTF-16LE, as five numbers.
-fn service_sid(name: &str) -> io::Result<String> {
+pub(crate) fn service_sid(name: &str) -> io::Result<String> {
     let bytes: Vec<u8> = name
         .to_uppercase()
         .encode_utf16()
@@ -65,14 +65,17 @@ fn service_sid(name: &str) -> io::Result<String> {
     Ok(sid)
 }
 
-/// Whether `sid` may own or read the file: SYSTEM, Administrators, ShareCraft's service or the
-/// user of this process.
-fn may_read(sid: &str, service: &str, user: &str) -> bool {
-    matches!(sid, "S-1-5-18" | "S-1-5-32-544") || sid == service || sid == user
+/// Whether `sid` may own or read the file: SYSTEM, Administrators, ShareCraft's service, the
+/// user of this process or one of the accounts `also` (identifiers as text).
+fn may_read(sid: &str, service: &str, user: &str, also: &[String]) -> bool {
+    matches!(sid, "S-1-5-18" | "S-1-5-32-544")
+        || sid == service
+        || sid == user
+        || also.iter().any(|other| other == sid)
 }
 
 /// Memory Windows allocated, freed when dropped.
-struct Local(*mut c_void);
+pub(crate) struct Local(pub(crate) *mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -82,13 +85,18 @@ impl Drop for Local {
     }
 }
 
-/// Who else than SYSTEM, Administrators, ShareCraft's service and the user of this process owns
-/// or may read `path` (or change who may), if anyone does. For a `folder`, entries that only
-/// what it holds inherits count too: files made in it later would be readable by them.
+/// Who else than SYSTEM, Administrators, ShareCraft's service, the user of this process and the
+/// accounts `also` (identifiers as text) owns or may read `path` (or change who may), if anyone
+/// does. For a `folder`, entries that only what it holds inherits count too: files made in it
+/// later would be readable by them.
 ///
 /// # Errors
 /// If the file's access list or this process's user cannot be read.
-pub(super) fn other_reader(path: &Path, folder: bool) -> io::Result<Option<String>> {
+pub(crate) fn other_reader(
+    path: &Path,
+    folder: bool,
+    also: &[String],
+) -> io::Result<Option<String>> {
     let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     if name.iter().filter(|&&unit| unit == 0).count() > 1 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -126,7 +134,7 @@ pub(super) fn other_reader(path: &Path, folder: bool) -> io::Result<Option<Strin
         return Ok(Some("an unknown owner".to_owned()));
     }
     let owner_text = sid_text(owner)?;
-    if !may_read(&owner_text, &service, &user) {
+    if !may_read(&owner_text, &service, &user, also) {
         return Ok(Some(account_name(owner).unwrap_or(owner_text)));
     }
     // SAFETY: `dacl` is a non-null access list inside the live descriptor.
@@ -165,7 +173,7 @@ pub(super) fn other_reader(path: &Path, folder: bool) -> io::Result<Option<Strin
         let sid: PSID = unsafe { &raw mut (*entry).SidStart }.cast();
         let text = sid_text(sid)?;
         // Creator owner stands for the owner, checked above.
-        if text == "S-1-3-0" || may_read(&text, &service, &user) {
+        if text == "S-1-3-0" || may_read(&text, &service, &user, also) {
             continue;
         }
         return Ok(Some(account_name(sid).unwrap_or(text)));
@@ -214,8 +222,16 @@ fn current_user() -> io::Result<User> {
     result
 }
 
+/// The identifier of the user this process runs as, as text.
+///
+/// # Errors
+/// If the process's token cannot be read.
+pub(crate) fn current_user_sid() -> io::Result<String> {
+    sid_text(current_user()?.sid())
+}
+
 /// The identifier as text (`S-1-5-18`).
-fn sid_text(sid: PSID) -> io::Result<String> {
+pub(crate) fn sid_text(sid: PSID) -> io::Result<String> {
     let mut text: *mut u16 = null_mut();
     // SAFETY: `sid` is a valid identifier and `text` is valid for a write.
     if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
@@ -234,7 +250,7 @@ fn sid_text(sid: PSID) -> io::Result<String> {
 }
 
 /// The account's name (`BUILTIN\Users`), if Windows knows it.
-fn account_name(sid: PSID) -> Option<String> {
+pub(crate) fn account_name(sid: PSID) -> Option<String> {
     let mut name = [0_u16; 257];
     let mut domain = [0_u16; 257];
     let (mut name_length, mut domain_length) = (257_u32, 257_u32);
@@ -281,7 +297,7 @@ mod tests {
     fn only_system_administrators_the_service_and_the_process_user_may_read() {
         let user = "S-1-5-21-1-2-3-1001";
         for sid in ["S-1-5-18", "S-1-5-32-544", SHARECRAFT, user] {
-            assert!(may_read(sid, SHARECRAFT, user), "{sid}");
+            assert!(may_read(sid, SHARECRAFT, user, &[]), "{sid}");
         }
         for sid in [
             "S-1-1-0",
@@ -290,8 +306,19 @@ mod tests {
             "S-1-5-80-3951239711-1671533544-1416304335-3763227691-3930497994",
             "S-1-5-21-1-2-3-1002",
         ] {
-            assert!(!may_read(sid, SHARECRAFT, user), "{sid}");
+            assert!(!may_read(sid, SHARECRAFT, user, &[]), "{sid}");
         }
+    }
+
+    // Final review C1: the cluster's folder also lets PostgreSQL's service in, and only it.
+    #[test]
+    fn accounts_given_may_read_too_and_no_others() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let postgres = service_sid("ShareCraftPostgreSQL").unwrap();
+        let also = [postgres.clone()];
+        assert!(!may_read(&postgres, SHARECRAFT, user, &[]));
+        assert!(may_read(&postgres, SHARECRAFT, user, &also));
+        assert!(!may_read("S-1-5-32-545", SHARECRAFT, user, &also));
     }
 
     #[test]

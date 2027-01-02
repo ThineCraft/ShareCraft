@@ -83,12 +83,12 @@ pub fn run_package(args: &[String]) -> Result<()> {
     let sources = Sources {
         root,
         server: release.join("sharecraft-server.exe"),
-        xtask: release.join("xtask.exe"),
+        xtask: Some(release.join("xtask.exe")),
         postgres,
         editors,
         version,
     };
-    stage(&sources, &folder)?;
+    stage(&sources, &folder, Layout::Zip)?;
     compress(&folder, &zip)?;
     let size = std::fs::metadata(&zip)
         .map_err(|e| format!("cannot read {}: {e}", zip.display()))?
@@ -112,7 +112,7 @@ fn parse_args(args: &[String]) -> Result<PathBuf> {
 }
 
 /// The PostgreSQL installation to copy.
-fn postgres_dir() -> Result<PathBuf> {
+pub(crate) fn postgres_dir() -> Result<PathBuf> {
     match std::env::var_os(PG_DIR_VARIABLE) {
         Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir)),
         _ => Ok(PathBuf::from(DEFAULT_PG_DIR)),
@@ -120,7 +120,7 @@ fn postgres_dir() -> Result<PathBuf> {
 }
 
 /// Refuses a PostgreSQL folder without the programs the scripts run.
-fn check_postgres(dir: &Path) -> Result<()> {
+pub(crate) fn check_postgres(dir: &Path) -> Result<()> {
     let missing: Vec<&str> = PG_REQUIRED
         .into_iter()
         .filter(|exe| !dir.join("bin").join(exe).is_file())
@@ -139,21 +139,21 @@ fn check_postgres(dir: &Path) -> Result<()> {
 
 /// What the package is built from, for its name and its `VERSION` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Version {
+pub(crate) struct Version {
     /// The name used in the folder and the zip: the release version when the commit is tagged
     /// with it, otherwise the server's version and the short commit id, with `-modified` when the
     /// checkout has uncommitted changes.
-    name: String,
+    pub(crate) name: String,
     /// The full commit id.
-    commit: String,
-    branch: String,
+    pub(crate) commit: String,
+    pub(crate) branch: String,
     /// The build date, `YYYY-MM-DD`, in UTC.
-    date: String,
+    pub(crate) date: String,
     /// Whether tracked files had uncommitted changes.
-    modified: bool,
+    pub(crate) modified: bool,
 }
 
-fn version_info(root: &Path) -> Result<Version> {
+pub(crate) fn version_info(root: &Path) -> Result<Version> {
     let manifest_path = root.join("crates").join("server").join("Cargo.toml");
     let manifest = std::fs::read_to_string(&manifest_path)
         .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
@@ -416,33 +416,65 @@ fn forbidden_entries(dir: &Path) -> Result<Vec<PathBuf>> {
 // Assembling the folder
 
 /// Everything a package is made from.
-struct Sources {
+pub(crate) struct Sources {
     /// The workspace root: `web`, `editors`, `packaging\windows` and the licence texts.
-    root: PathBuf,
-    /// The release builds.
-    server: PathBuf,
-    xtask: PathBuf,
+    pub(crate) root: PathBuf,
+    /// The release builds. [`Layout::Zip`] needs `xtask`; the installer has none (ruling Q3).
+    pub(crate) server: PathBuf,
+    pub(crate) xtask: Option<PathBuf>,
     /// The PostgreSQL installation to copy.
-    postgres: PathBuf,
+    pub(crate) postgres: PathBuf,
     /// The ids of the editors to copy, all checked against `editors.toml`.
-    editors: Vec<String>,
-    version: Version,
+    pub(crate) editors: Vec<String>,
+    pub(crate) version: Version,
 }
 
-/// Fills `folder`, which must not exist yet, with the package. Refuses, leaving what it wrote,
-/// if anything that must never be copied ends up in it.
-fn stage(sources: &Sources, folder: &Path) -> Result<()> {
+/// How the staged folder is laid out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// The zip's: `bin\sharecraft-server.exe` and `bin\xtask.exe`, and the contents of
+    /// `packaging\windows` (the install scripts and the guide).
+    Zip,
+    /// The Windows installer's program folder: `sharecraft-server.exe` at the root (ruling Q6),
+    /// no `xtask.exe` (ruling Q3), nothing from `packaging\windows`, and the editors only when
+    /// `editors` is true (a test build has none, ruling Q14).
+    Installer { editors: bool },
+}
+
+/// Fills `folder`, which must not exist yet, with the package laid out as `layout`. Refuses,
+/// leaving what it wrote, if anything that must never be copied ends up in it.
+pub(crate) fn stage(sources: &Sources, folder: &Path, layout: Layout) -> Result<()> {
     if folder.exists() {
         return Err(format!("{} already exists", folder.display()));
     }
-    let bin = folder.join("bin");
-    std::fs::create_dir_all(&bin).map_err(|e| format!("cannot create {}: {e}", bin.display()))?;
-    for (exe, name) in [
-        (&sources.server, "sharecraft-server.exe"),
-        (&sources.xtask, "xtask.exe"),
-    ] {
-        std::fs::copy(exe, bin.join(name))
-            .map_err(|e| format!("cannot copy {}: {e}", exe.display()))?;
+    let (programs, editors): (Vec<(&PathBuf, &str)>, &[String]) = match layout {
+        Layout::Zip => {
+            let xtask = sources
+                .xtask
+                .as_ref()
+                .ok_or("the zip needs xtask.exe, and none was built")?;
+            (
+                vec![
+                    (&sources.server, "bin\\sharecraft-server.exe"),
+                    (xtask, "bin\\xtask.exe"),
+                ],
+                &sources.editors,
+            )
+        }
+        Layout::Installer { editors } => (
+            vec![(&sources.server, "sharecraft-server.exe")],
+            if editors { &sources.editors } else { &[] },
+        ),
+    };
+    for (exe, rel) in programs {
+        let to = rel
+            .split('\\')
+            .fold(folder.to_path_buf(), |path, part| path.join(part));
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(exe, &to).map_err(|e| format!("cannot copy {}: {e}", exe.display()))?;
     }
 
     let web = sources.root.join("web");
@@ -454,7 +486,7 @@ fn stage(sources: &Sources, folder: &Path) -> Result<()> {
     }
     copy_project_dir(&web, &folder.join("web"))?;
 
-    for id in &sources.editors {
+    for id in editors {
         let from = sources.root.join("editors").join(id);
         copy_project_dir(&from, &folder.join("editors").join(id))?;
     }
@@ -474,18 +506,25 @@ fn stage(sources: &Sources, folder: &Path) -> Result<()> {
     let packaging = PACKAGING_DIR
         .iter()
         .fold(sources.root.clone(), |path, part| path.join(part));
-    if packaging.is_dir() {
-        copy_project_dir(&packaging, folder)?;
-    } else {
-        println!(
-            "xtask: {} does not exist; the package has no install scripts or guide",
-            packaging.display()
-        );
+    // The installer does the scripts' work itself, so only the zip has them.
+    if layout == Layout::Zip {
+        if packaging.is_dir() {
+            copy_project_dir(&packaging, folder)?;
+        } else {
+            println!(
+                "xtask: {} does not exist; the package has no install scripts or guide",
+                packaging.display()
+            );
+        }
     }
 
+    let programs = match layout {
+        Layout::Zip => "The programs in <code>bin</code> are",
+        Layout::Installer { .. } => "The program <code>sharecraft-server.exe</code> is",
+    };
     write(
         &folder.join("LICENCES.html"),
-        &licences_html(&sources.root, &sources.postgres, &sources.editors)?,
+        &licences_html(&sources.root, &sources.postgres, editors, programs)?,
     )?;
     write(&folder.join("VERSION"), &version_file(&sources.version))?;
 
@@ -551,7 +590,13 @@ fn postgres_licence_files(postgres: &Path) -> Result<Vec<PathBuf>> {
 
 /// `LICENCES.html`: ShareCraft's licence texts, PostgreSQL's (as its installation ships them),
 /// where the editors' licences are, and a pointer to the build guide for the Rust crates.
-fn licences_html(root: &Path, postgres: &Path, editors: &[String]) -> Result<String> {
+/// `programs` begins the sentence about the Rust crates: which programs were built from them.
+fn licences_html(
+    root: &Path,
+    postgres: &Path,
+    editors: &[String],
+    programs: &str,
+) -> Result<String> {
     let mut sections = String::new();
     let pre = |title: &str, text: &str| {
         format!(
@@ -609,7 +654,7 @@ fn licences_html(root: &Path, postgres: &Path, editors: &[String]) -> Result<Str
     sections.push_str("</tbody>\n</table>\n");
 
     sections.push_str(&format!(
-        "<h2>The Rust crates</h2>\n<p>The programs in <code>bin</code> are built from \
+        "<h2>The Rust crates</h2>\n<p>{programs} built from \
          ShareCraft's source and the Rust crates it depends on, none of them under a copyleft \
          licence. The crates and their licences are described in the Licences section of \
          <code>BUILDING.html</code> in the source: \
@@ -680,24 +725,24 @@ fn compress(folder: &Path, zip: &Path) -> Result<()> {
     clippy::panic,
     clippy::indexing_slicing
 )]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(crate) fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("xtask-package-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn touch(base: &Path, rel: &str) {
+    pub(crate) fn touch(base: &Path, rel: &str) {
         let path = base.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, rel).unwrap();
     }
 
     /// Every file under `dir`, relative to it, with `/` separators, sorted.
-    fn listing(dir: &Path) -> Vec<String> {
+    pub(crate) fn listing(dir: &Path) -> Vec<String> {
         fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -814,7 +859,7 @@ mod tests {
 
     /// A stand-in workspace, PostgreSQL installation and release builds, with files that must
     /// not reach the package mixed in.
-    fn fake_sources(base: &Path, with_packaging: bool) -> Sources {
+    pub(crate) fn fake_sources(base: &Path, with_packaging: bool) -> Sources {
         let root = base.join("repo");
         for rel in [
             ".env",
@@ -883,7 +928,7 @@ mod tests {
         Sources {
             root,
             server: base.join("release").join("sharecraft-server.exe"),
-            xtask: base.join("release").join("xtask.exe"),
+            xtask: Some(base.join("release").join("xtask.exe")),
             postgres,
             editors: vec!["gridcraft".to_owned()],
             version: Version {
@@ -901,7 +946,7 @@ mod tests {
         let base = scratch("stage");
         let sources = fake_sources(&base, true);
         let folder = base.join("out").join(package_name(&sources.version.name));
-        stage(&sources, &folder).unwrap();
+        stage(&sources, &folder, Layout::Zip).unwrap();
         assert_eq!(
             folder.file_name().unwrap().to_string_lossy(),
             "ShareCraft-0.1.0-d0a75ec-windows"
@@ -955,7 +1000,7 @@ mod tests {
             assert!(licences.contains(expected), "{expected}");
         }
         // A second run into the same folder is refused; the command removes it first.
-        assert!(stage(&sources, &folder).is_err());
+        assert!(stage(&sources, &folder, Layout::Zip).is_err());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -964,7 +1009,7 @@ mod tests {
         let base = scratch("public-address");
         let sources = fake_sources(&base, true);
         let folder = base.join("out").join("p");
-        stage(&sources, &folder).unwrap();
+        stage(&sources, &folder, Layout::Zip).unwrap();
         let files = listing(&folder);
         assert!(files.contains(&"Set public address.cmd".to_owned()));
         assert!(files.contains(&"scripts/public-address.ps1".to_owned()));
@@ -976,7 +1021,7 @@ mod tests {
         let base = scratch("stage-bare");
         let sources = fake_sources(&base, false);
         let folder = base.join("out").join("p");
-        stage(&sources, &folder).unwrap();
+        stage(&sources, &folder, Layout::Zip).unwrap();
         let files = listing(&folder);
         assert!(files.contains(&"bin/sharecraft-server.exe".to_owned()));
         assert!(!files.iter().any(|f| f.starts_with("scripts/")));
@@ -988,7 +1033,7 @@ mod tests {
         let base = scratch("stage-nopkg");
         let sources = fake_sources(&base, false);
         std::fs::remove_dir_all(sources.root.join("web").join("pkg")).unwrap();
-        let error = stage(&sources, &base.join("out").join("p")).unwrap_err();
+        let error = stage(&sources, &base.join("out").join("p"), Layout::Zip).unwrap_err();
         assert!(error.contains("cargo xtask web"), "{error}");
         std::fs::remove_dir_all(&base).unwrap();
     }

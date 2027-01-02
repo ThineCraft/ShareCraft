@@ -11,6 +11,7 @@ import {
   peopleIn,
   previewKind,
   sizeFromAnswer,
+  sizeUrl,
 } from './details.js';
 
 const UTC = { language: 'en-GB', timeZone: 'UTC' };
@@ -147,6 +148,11 @@ test('accessSummary counts by role and names the first few', () => {
   const hidden = accessSummary({ assignments: [{ principal: { kind: 'group', hidden: true }, role: { name: 'Viewer' } }] });
   assert.equal(hidden.names[0].name, 'A group you cannot see');
   assert.equal(hidden.headline, '1 person or group');
+});
+
+test('the size probe reads as the editor does, so a download manager leaves it alone', () => {
+  // Without for=editor the answer is an attachment named after the file, which IDM takes over.
+  assert.equal(sizeUrl('a b'), '/api/docs/a%20b/content?for=editor');
 });
 
 test('countText and sizeFromAnswer', () => {
