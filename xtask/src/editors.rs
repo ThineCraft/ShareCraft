@@ -1529,12 +1529,7 @@ build_sha_env = "GRIDCRAFT_BUILD_SHA"
         let editors = parse_editors(&text).unwrap();
         let ids: Vec<&str> = editors.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["gridcraft", "pdfcraft", "solidcraft", "wordcraft"]);
-        // During the desktop co-editing trial an editor may be built from `desktop-live`
-        // (WordCraft, PdfCraft) or `desktop-coediting` (GridCraft).
-        assert!(editors.iter().all(|e| matches!(
-            e.branch.as_str(),
-            "sharecraft" | "desktop-live" | "desktop-coediting"
-        )));
+        assert!(editors.iter().all(|e| e.branch == "sharecraft"));
     }
 
     fn fixed_manifest() -> ManifestData {
